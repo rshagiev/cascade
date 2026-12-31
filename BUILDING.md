@@ -5,16 +5,16 @@
 
 Cascade настраивает WireGuard или AmneziaWG на роутере Keenetic или Netcraze. Можно выбрать отдельные сервисы, добавить маршруты или заменить профиль. После настройки VPN работает на самом роутере.
 
-Это снимок кода линии **0.1.0 BETA**. Интерфейс на русском языке. В этом дереве убраны пути к рабочей папке разработчика и заменён адрес в синтетических тестах. В локальную сборку включены уведомления о сторонних компонентах. Сборка из кода по умолчанию не получает обновления. Официальные пакеты выходят на [странице загрузок](https://github.com/rshagiev/cascade/releases/latest).
+Это снимок кода линии **0.1.1 BETA**. Интерфейс на русском языке. В этом дереве убраны пути к рабочей папке разработчика и заменён адрес в синтетических тестах. В локальную сборку включены уведомления о сторонних компонентах. Сборка из кода по умолчанию не получает обновления. Официальные пакеты выходят на [странице загрузок](https://github.com/rshagiev/cascade/releases/latest).
 
-Для сборки используйте [снимок source-v0.1.0](https://github.com/rshagiev/cascade/tree/source-v0.1.0). В автоматических архивах GitHub «Source code» у релиза v0.1.0 сохранилась только документация.
+Для сборки используйте [тег v0.1.1](https://github.com/rshagiev/cascade/tree/v0.1.1).
 
 ## Собрать на Mac с Apple Silicon
 
 Нужны [Blood](https://blood-lang.org/) **0.0.25**, его пакеты из `package.lock`, Xcode Command Line Tools и Bash. Если Blood установлен в другом месте, задайте `BLOOD` как полный путь к компилятору. Используйте новую папку вывода.
 
 ```sh
-git clone --branch source-v0.1.0 https://github.com/rshagiev/cascade.git
+git clone --branch v0.1.1 https://github.com/rshagiev/cascade.git
 cd cascade
 mkdir -p build
 bash scripts/build-compact.sh build/local
@@ -43,13 +43,13 @@ CASCADE_OFFSCREEN_SMOKE=1 "$PWD/build/local/Cascade.app/Contents/MacOS/Cascade" 
 
 ## Где что лежит
 
-- [Состояние и переходы](cascade.blood), [сессия роутера](session.blood), [вход](rci-login.blood).
-- [Выбор маршрутов](route-resolution.blood), [память сервисов](route-memory.blood), [объединение подтверждённых сетей](compact.blood).
-- [Упаковка кадров](pack-frames.blood), [ресурсы приложения](assets/), [сборка](scripts/build-compact.sh).
+- [Состояние и переходы](src/app/cascade.blood), [сессия роутера](src/router/session.blood), [вход](src/router/rci-login.blood).
+- [Выбор маршрутов](src/flows/routes/route-resolution.blood), [память сервисов](src/flows/routes/route-memory.blood), [объединение подтверждённых сетей](src/core/compact.blood).
+- [Упаковка кадров](src/app/pack-frames.blood), [ресурсы приложения](assets/), [сборка](scripts/build-compact.sh).
 - [Отдельный модуль обновления и сборка с Go](app-update/README.md). [Установщики](packaging/installers/package.sh) используют уже подготовленные пакеты.
 
 ## English
 
-Use the [source-v0.1.0 snapshot](https://github.com/rshagiev/cascade/tree/source-v0.1.0) for builds. The automatic GitHub source archives attached to v0.1.0 contain only the original documentation.
+Build from [tag v0.1.1](https://github.com/rshagiev/cascade/tree/v0.1.1).
 
 Cascade is a native VPN setup app for Keenetic and Netcraze routers. [Download the beta](README.en.md) or build on Apple Silicon with Blood 0.0.25 and Xcode Command Line Tools using the commands above. The app UI is in Russian. The preview runs offline. Local builds omit the optional Go updater. Original Cascade code is available under the [MIT license](LICENSE). See [notices](NOTICE.md) for third-party materials.

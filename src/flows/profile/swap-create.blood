@@ -1,0 +1,63 @@
+namespace cascade
+
+// Native interface creation, with ownership in the same request. /parse
+// resolves the parent before applying a nested description and can reject a
+// nonexistent interface. Never retry a create or claim an unmarked object.
+fn create_tunnel(mut term:RciSession,id:str,marker:str,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let token=std.text.strip_prefix(marker,"Cascade-") ?? return .Rejected
+    let n=std.num.parse_u64(token) ?? return .Rejected
+    if !wg_id(id) || "$n"!=token || !c.accept || !c.apply || c.undo || c.serial==0u64 {return .Rejected}
+    if cancelled(c.id,controls) {return .Cancelled}
+    if term.fixture is .Some(_) {
+        return swap_command(mut term,"interface $id description $marker",c,controls)
+    }
+    let body="{\"name\":\"$id\",\"description\":\"$marker\",\"up\":false}"
+    let raw=rci_http(mut term,"/rci/interface",body) ?? return .Io
+    let doc=std.json.Doc.parse(raw) ?? return .Unexpected
+    let root=doc.root()
+    match component_result(root) {
+        .Failed=>{term.swapCode=swap_error_code(raw);.Rejected}
+        .Ready=>.None
+        _=>.Unexpected
+    }
+}
+fn empty_claim(n:SwapRead) -> bool {
+    n.newSeen && !n.newUp && n.newPriority==0u16 && n.after.len()==0u64 && n.migrated.len()==0u64 &&
+        n.newAddress=="" && n.newEndpoint=="" && same_stamp(n.newPeer,std.crypto.sha256("absent"))
+}
+
+// Only these locally defined stage labels and bounded numeric counters can
+// reach the diagnostic file. Never include requests, server text or paths.
+struct SwapTrace { stage:str="create",item:u64=0u64,code:u64=0u64,unchanged:bool=false }
+fn swap_error_code(raw:str) -> u64 {
+    let doc=std.json.Doc.parse(raw) ?? return 0u64
+    let list=doc.root().get("status") ?? return 0u64
+    if !list.is_array() {return 0u64}
+    for i in 0u64..list.len() {
+        let row=list.at(i) ?? continue
+        if (rd_text(row,"status") ?? "")!="error" {continue}
+        let code=rd_num(row,"code") ?? return 0u64
+        if code<=4294967295u64 {return code}
+    }
+    0u64
+}
+fn swap_debug(home:str,t:SwapTrace,err:Fault,outcome:str) needs {std.sys.Fs} {
+    if home=="" || !std.path.is_abs(home) {return}
+    let dir="$home/.cascade-debug"
+    if !private_dir(dir,true) {return}
+    let reason=match err {
+        .None=>"ok",.Rejected=>"rejected",.Cancelled=>"cancelled",.Timeout=>"timeout",
+        .Eof | .Io=>"transport",.Credentials=>"session",_=>"unverified"
+    }
+    let _=private_write("$dir/replacement.txt","stage=${t.stage}\nitem=${t.item}\ncode=${t.code}\nresult=$reason\noutcome=$outcome\n")
+}
+fn swap_why(t:SwapTrace) -> str {
+    match t.stage {
+        "create" | "claim"=>"Не удалось создать подключение."
+        "profile" | "read-profile"=>"Новый профиль не принят."
+        "probe" | "probe-routes" | "probe-final"=>"Новый VPN не ответил."
+        "add-routes" | "remove-routes"=>"Маршруты не перенесены."
+        "policy" | "priority" | "switch"=>"Сеть не переключилась."
+        _=>"Проверка VPN не пройдена."
+    }
+}

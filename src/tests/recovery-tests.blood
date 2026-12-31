@@ -1,0 +1,189 @@
+namespace cascade
+
+// The peer terminates on ANY write, save, probe or authentication request.
+@target(os:"macos")
+test "lost acknowledgements reconcile through normal reducer and read only fixture" {
+    provide {std.sys.Host} {
+        let requests=std.sync.Channel.new<DiscoveryRequest>(2u64)
+        let results=std.sync.Channel.new<DiscoveryResult>(2u64)
+        let jobs=std.sync.Channel.new<ProfileJob>(1u64)
+        let returns=std.sync.Channel.new<ProfileJob>(1u64)
+        let authjobs=std.sync.Channel.new<AuthJob>(1u64)
+        let authresults=std.sync.Channel.new<AuthResult>(4u64)
+        let controls=std.sync.Channel.new<AuthControl>(4u64)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move results)
+        defer std.sync.Channel.release(move jobs)
+        defer std.sync.Channel.release(move returns)
+        defer std.sync.Channel.release(move authjobs)
+        defer std.sync.Channel.release(move authresults)
+        defer std.sync.Channel.release(move controls)
+        for mode in ["before","partial","after","unsaved","other","cancel","incomplete","denied"] {
+            let s=State {device:preview_device(),stage:.Choice}
+            s.device.authRequest=7u64;s.device.snapshot.model="Giga"
+            s.device.snapshot.routeMappingKnown=true;s.device.snapshot.auditConfig.known=true
+            s.routeCatalog=RouteCatalog {commit:"0123456789012345678901234567890123456789",packs:[
+                ServicePack {id:"one",name:"One",scope:"all",popular:true,ranges:["8.8.8.8/32","1.1.1.1/32"]},
+                ServicePack {id:"two",name:"Two",scope:"all",popular:true,ranges:["9.9.9.9/32"]}]}
+            choose_task(mut s,.AddRoutes)
+            toggle_pack(mut s.work,s.routeCatalog,0u64)
+            review_routes(mut s)
+            assert route_review(s)
+            s.swapSerial=8u64;s.work.swap=.Routing
+            let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,readback:.Lost,serial:7u64})
+            let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,readback:.Lost,serial:8u64})
+            let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+            assert s.recovery.waiting && s.recovery.ticket==1u64 && !can_continue(s)
+            let read=AuthControl {id:0u64,accept:false}
+            if controls.try_recv() is .Ok(c) {read=move c}
+            assert read.inspect==1u64 && read.checkSaved && read.accept && !read.apply && read.path==""
+            s.routeCatalog.packs=[s.routeCatalog.packs[1].clone(),s.routeCatalog.packs[0].clone()]
+            let script="mode=$mode\nwhile read -r cmd; do\ncase \"$$cmd\" in\n'show version') echo 'release: 5.2'; echo 'components: base,wireguard'; echo 'device: Giga';;\n'show interface') echo 'id: Wireguard1'; echo ' type: Wireguard'; echo ' state: up';;\n'show components status') echo 'state: idle';;\n'show running-config'|'more startup-config')\n echo '! $$$$$$ Model: Giga'; echo '! $$$$$$ Version: 5.2'; echo 'interface Wireguard1'\n if [ \"$$mode\" != before ]; then echo 'ip route 8.8.8.8 Wireguard1 auto'; fi\n if [ \"$$mode\" = after ] || { [ \"$$mode\" = unsaved ] && [ \"$$cmd\" = 'show running-config' ]; }; then echo 'ip route 1.1.1.1 Wireguard1 auto'; fi\n if [ \"$$mode\" != incomplete ]; then echo '!'; fi;;\n'show ip name-server') echo 'server:';echo ' address: 8.8.8.8';;\n'show ip route') echo '0.0.0.0/0 192.0.2.1 ISP U 10';;\n'show ipv6 route') echo 'route6:';;\n*) exit 7;;\nesac\nprintf '(config)> '\ndone"
+            let term=fixture_session(script)?
+            term.lost=true
+            if mode=="denied" {term.denied=true}
+            if mode=="other" {s.device.snapshot.model="Beta"}
+            if mode=="cancel" {let _=on(mut s,.Back,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)}
+            let r=read_again(mut term,s.device.snapshot,read,.Remembered,controls)
+            rci_close(move term)
+            if mode=="cancel" {assert r.fault==.Cancelled && s.stage==.Welcome && s.device.authRequest!=7u64;continue}
+            if mode=="other" {assert r.fault==.DeviceChanged}
+            if mode=="denied" {assert r.fault==.Credentials}
+            let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,readback:.Incomplete,inspect:9u64})
+            let _=authresults.try_send(move r)
+            let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+            assert !s.recovery.waiting && controls.try_recv() is .Err(.Empty) && authjobs.try_recv() is .Err(.Empty)
+            if mode=="denied" || mode=="other" {assert s.stage==.Router && s.recovery.login;continue}
+            if mode=="incomplete" || mode=="unsaved" {
+                assert s.recovery.blocked && route_review(s) && s.work.selectedPacks.len()==1u64
+                // The normal trip from Welcome has already ended on the search frame.
+                s.earth.ready=true;s.earth.p=1.0;s.earth.elapsed=8890000000u64
+                let _=on(mut s,.Back,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+                assert at_home(s) && !s.earth.active && s.earth.p==0.0 && s.earth.elapsed==0u64
+                assert !s.recovery.blocked && requests.try_recv() is .Err(.Empty)
+                if controls.try_recv() is .Ok(stop) {assert !stop.accept && !stop.apply} else {assert false}
+                let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+                assert s.stage==.Searching && requests.try_recv() is .Ok(.Scan {id:2u64})
+                continue
+            }
+            assert s.work.selectedPacks[0]==1u64 && s.work.target=="Wireguard1"
+            if mode=="after" {assert s.work.swap==.Applied && s.work.catalogRangeCount==0u64}
+            else {assert s.stage==.Routes && s.work.swap==.Idle && s.work.catalogRangeCount==(if mode=="before" {2u64} else {1u64})}
+        }
+    }
+}
+
+test "recovery keeps the file mode and selected tunnel but never replays their write" {
+    let controls=std.sync.Channel.new<AuthControl>(4u64)
+    defer std.sync.Channel.release(move controls)
+    for intent in [Intent.Initial,Intent.Replace,Intent.Optimize] {
+        let s=State {device:preview_device(),stage:.Connection,swapSerial:9u64}
+        s.device.authRequest=10u64;s.device.snapshot.routeMappingKnown=true;s.device.snapshot.auditConfig.known=true
+        s.device.snapshot.stamp=std.crypto.sha256("base")
+        s.profile=ProfilePicker {selectedName:"sample.conf",selectedPath:"/example/sample.conf",kind:.Amnezia}
+        s.work=Work {intent,mode:.Except,swap:.Preparing,backup:false}
+        if intent==.Initial {
+            s.device.snapshot.inventory=Inventory {typed:1u64,records:1u64};s.device.snapshot.vpn=0u64
+            s.work.swap=.Idle;s.first.exceptions=true
+            set_domain_line(mut s,0u64,"example.org")
+            s.first.exceptions=false;s.work.swap=.Preparing
+        }
+        if intent==.Replace {s.work.target="Wireguard1"}
+        if intent==.Optimize {s.stage=.Optimize;s.work.swap=.Idle;s.auditSerial=3u64;s.auditUi.selected=[2u64];s.auditUi.applying=true}
+        let loss=AuthResult {id:10u64,phase:.Verified,readback:.Lost,serial:if intent==.Optimize {0u64} else {9u64}}
+        assert recovery_event(mut s,loss,controls) && s.recovery.waiting
+        if controls.try_recv() is .Ok(c) {
+            assert !c.apply && c.inspect==1u64 && c.checkSaved && c.path=="" && c.serial==0u64 && !c.undo
+            if intent==.Optimize {assert c.inspectAudit==4u64 && s.recovery.audit.len()==1u64}
+        } else {assert false}
+        let result=AuthResult {id:10u64,phase:.Verified,identity:.Remembered,readback:.Saved,inspect:1u64,snapshot:s.device.snapshot.clone()}
+        let stale=result.clone();stale.id=9u64
+        assert recovery_event(mut s,stale,controls) && s.recovery.waiting
+        let changed=s.clone()
+        let altered=result.clone();altered.snapshot.stamp=std.crypto.sha256("foreign")
+        assert recovery_event(mut changed,altered,controls)
+        if intent!=.Optimize {assert changed.recovery.blocked}
+        assert recovery_event(mut s,result,controls) && !s.recovery.blocked
+        assert !s.work.backup && s.profile.selectedPath=="/example/sample.conf" && s.work.mode==.Except && s.work.swap==.Idle
+        if intent==.Initial {assert s.first.exceptions && s.first.domains[0]=="example.org"}
+        if intent==.Replace {assert s.work.target=="Wireguard1"}
+        if intent==.Optimize {assert audit_ready(s) && !s.auditUi.applying && !contains_pack(s.auditUi.selected,1u64)}
+        assert controls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "renewed session cannot attach a draft to another device or stale reply" {
+    let controls=std.sync.Channel.new<AuthControl>(4u64)
+    defer std.sync.Channel.release(move controls)
+    let s=State {device:preview_device(),stage:.Connection}
+    s.device.authRequest=5u64;s.recovery.pin="device-A";s.work.intent=.Replace;s.work.target="Wireguard1"
+    s.profile.selectedName="sample.conf"
+    assert recovery_event(mut s,failed(5u64,.Credentials),controls) && s.recovery.login
+    assert s.stage==.Router && controls.try_recv() is .Err(.Empty) && s.authSecret.len()==0u64
+    s.device.authRequest=6u64
+    let wrong=AuthResult {id:6u64,phase:.Verified,identity:.Interactive,sessionPin:"device-B",snapshot:s.device.snapshot.clone()}
+    assert recovery_event(mut s,wrong,controls) && s.recovery.pin=="" && s.stage==.Router && s.profile.selectedName=="sample.conf"
+    if controls.try_recv() is .Ok(stop) {assert !stop.accept && !stop.apply} else {assert false}
+    assert controls.try_recv() is .Err(.Empty)
+}
+
+test "exact saved profile can complete only the outstanding operation on the same target" {
+    let controls=std.sync.Channel.new<AuthControl>(4u64)
+    defer std.sync.Channel.release(move controls)
+    for intent in [Intent.Replace,Intent.Initial] {
+        let s=State {device:preview_device(),stage:.Connection,swapSerial:42u64}
+        s.device.authRequest=7u64;s.work=Work {intent,swap:.Saving}
+        if intent==.Replace {s.work.target="Wireguard1"}
+        s.device.snapshot.routeMappingKnown=true;s.device.snapshot.auditConfig.known=true
+        query_work(mut s,controls)
+        if controls.try_recv() is .Ok(c) {assert !c.apply && c.operation==42u64 && c.checkSaved} else {assert false}
+        let result=AuthResult {id:7u64,phase:.Verified,identity:.Remembered,readback:.Goal,
+            swapTarget:"Wireguard0",inspect:1u64,snapshot:s.device.snapshot.clone()}
+        result.snapshot.stamp=std.crypto.sha256("expected after save")
+        let wrong=s.clone()
+        restore_work(mut wrong,result,controls)
+        assert wrong.recovery.blocked && wrong.work.swap!=.Applied
+        result.snapshot.inventory=Inventory {targets:["Wireguard0"],typed:1u64,records:1u64}
+        restore_work(mut s,result,controls)
+        assert !s.recovery.blocked && s.work.swap==.Applied && s.work.target=="Wireguard0"
+        assert controls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "meter session loss keeps the finished screen and Done never opens a stale menu" {
+    let requests=std.sync.Channel.new<DiscoveryRequest>(2u64)
+    let results=std.sync.Channel.new<DiscoveryResult>(2u64)
+    let jobs=std.sync.Channel.new<ProfileJob>(1u64)
+    let returns=std.sync.Channel.new<ProfileJob>(1u64)
+    let authjobs=std.sync.Channel.new<AuthJob>(1u64)
+    let replies=std.sync.Channel.new<AuthResult>(4u64)
+    let controls=std.sync.Channel.new<AuthControl>(4u64)
+    for standalone in [false,true] {
+        let s=State {device:preview_device(),stage:if standalone {.Choice} else {.Connection},
+            work:Work {intent:.Initial,target:"Wireguard0",swap:if standalone {.Idle} else {.Applied}},
+            first:FirstUI {returning:true,standalone},meterSerial:1u64}
+        s.device.authRequest=7u64;s.recovery.pin="fixture-A"
+        s.first.sample.phase=.Checking
+        let _=replies.try_send(AuthResult {id:7u64,phase:.Verified,meter:1u64,sample:ExitSample {phase:.Unknown}})
+        let _=replies.try_send(failed(7u64,.Io))
+        let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+        assert meter_disconnected(s) && !s.recovery.login && !s.recovery.blocked && s.first.sample.phase==.Unknown
+        if !standalone {assert s.stage==.Connection && s.work.swap==.Applied}
+        let _=on(mut s,.MeasureExit,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+        let _=on(mut s,.UndoProfile,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+        let scene=ui.Scene.new<Msg>(840.0,620.0)
+        let shell=ui.FakeShell {}
+        let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        let footer=ui.Id.root().child("window-frame").child("root").child("welcome").child("success").child("footer")
+        assert scene.rect_of(footer.child("again")) is .None
+        assert scene.rect_of(footer.child("notice").child("undo")) is .None
+        for ev in [ui.Input.Down {x:136.0,y:576.0},.Up {x:136.0,y:576.0}] {
+            scene.input_with(mut s,ev,draw,{mut state,move msg,move cmds=>on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,replies,controls)})
+        }
+        assert s.stage==.Welcome && !s.first.returning && s.device.authRequest>7u64
+        assert requests.try_recv() is .Err(.Empty) && controls.try_recv() is .Err(.Empty) && authjobs.try_recv() is .Err(.Empty)
+    }
+    std.sync.Channel.release(move requests);std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs);std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs);std.sync.Channel.release(move replies);std.sync.Channel.release(move controls)
+}

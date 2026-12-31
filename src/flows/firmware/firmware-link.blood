@@ -1,0 +1,145 @@
+namespace cascade
+
+// Only tunnels carrying service before reboot are required. The disabled
+// interface retained for profile rollback must never be brought up here.
+fn prior_links(inv:Inventory) -> Vec<str> {
+    let ids=Vec.new<str>()
+    for item in inv.details {
+        if item.active && wg_id(item.id) {ids.push(item.id.clone())}
+    }
+    move ids
+}
+fn link_note(step:str) -> str {
+    match step {
+        "wan"=>"Ждём основной маршрут в интернет."
+        "protected"=>"Ждём ответа защищённого DNS."
+        "dns"=>"Ждём ответа DNS роутера."
+        "vpn"=>"Проверяем трафик через VPN."
+        "client"=>"Проверяем интернет с компьютера."
+        _=>"Проверяем стабильность связи."
+    }
+}
+fn resolver_answer(text:str)->bool {
+    for line in std.text.lines(text) {
+        let p=std.text.split_whitespace(line)
+        if p.len()==0u64 {continue}
+        let address=p[p.len()-1u64]
+        if address=="1.1.1.1" || address=="1.0.0.1" {return true}
+    }
+    false
+}
+fn link_answers(text:str,round:u64)->bool {
+    if round==0u64 {return resolver_answer(text)}
+    for line in std.text.lines(text) {
+        let p=std.text.split_whitespace(line)
+        if p.len()==0u64 {continue}
+        let address=p[p.len()-1u64]
+        let ip=std.sys.Ipv4Addr.parse(address) ?? continue
+        if ip.text()==address && catalog_public_range(address_range(address) ?? continue) {return true}
+    }
+    false
+}
+fn link_dns(term:RciSession,round:u64)->bool needs {std.sys.Process} {
+    let address=term.target.address
+    // Vary the names so a single cached record cannot satisfy every round.
+    let host=if round==0u64 {"one.one.one.one."} else if round==1u64 {"speed.cloudflare.com."} else {"www.cloudflare.com."}
+    if std.os.macos() {
+        let result=capture_catalog(["/usr/bin/dig","+time=2","+tries=1","+short","@$address",host.clone(),"A"],4u64) ?? return false
+        return link_answers(result,round)
+    }
+    if std.os.windows() {
+        let result=capture_catalog(["C:\\Windows\\System32\\nslookup.exe","-timeout=2","-retry=1","-type=A",host.clone(),address.clone()],5u64) ?? return false
+        return link_answers(result,round)
+    }
+    // A minimal Linux desktop may not ship DNS utilities. Its system
+    // resolver and a separate router-originated probe are required instead.
+    let result=capture_catalog(["getent","ahostsv4",host.clone()],4u64) ?? return false
+    for line in std.text.lines(result) {
+        let p=std.text.split_whitespace(line)
+        if p.len()>0u64 && link_answers(p[0],round) {return true}
+    }
+    false
+}
+fn link_client(term:RciSession)->bool needs {std.sys.Process} {
+    let curl=if std.os.windows() {"C:\\Windows\\System32\\curl.exe"} else {"/usr/bin/curl"}
+    let cmd=std.sys.argv_command([curl,"-q","-4","--silent","--noproxy","*","--interface",term.source.clone(),
+        "--max-time","5","--max-filesize","1024","--write-out","%{response_code} %{remote_ip}","https://speed.cloudflare.com/__down?bytes=0"])
+    cmd.stdout=.Capture;cmd.stderr=.Null
+    std.sys.timeout(mut cmd,6000000000u64)
+    let out=std.sys.Process.run(cmd) ?? return false
+    if !(out.status is .Code {code:0u8}) {return false}
+    let p=std.text.split_whitespace(out.stdout)
+    if p.len()!=2u64 || p[0]!="200" || !catalog_public_range(address_range(p[1]) ?? return false) {return false}
+    if std.os.windows() {
+        let ip=std.sys.Ipv4Addr.parse(p[1]) ?? return false
+        if ip.text()!=p[1] {return false}
+        let script="$$r=@(Find-NetRoute -RemoteIPAddress '${ip.text()}');if ($$r.Count -eq 2){$$r[0].IPAddress;$$r[1].NextHop}"
+        let route=capture_catalog(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","-NoProfile","-NonInteractive","-Command",script],5u64) ?? return false
+        let paths=std.text.split_whitespace(route)
+        return paths.len()==2u64 && paths[0]==term.source && paths[1]==term.target.address
+    }
+    exit_gateway(term,p[1])
+}
+fn link_sample(mut term:RciSession,ids:Vec<str>,round:u64,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> str needs {std.sys.Process,std.sys.Clock} {
+    if !(request(mut term,.AuditDefault,c.id,controls) is .AuditDefault {..}) {return "wan"}
+    if !link_dns(term,round) {return "dns"}
+    for id in ids {
+        let probe=AuthControl {id:c.id,target:id.clone(),apply:true,accept:true}
+        let before=exit_counts(mut term,probe,controls) ?? return "vpn"
+        if probe_tunnel(mut term,id,probe,controls)!=.None {return "vpn"}
+        let after=exit_counts(mut term,probe,controls) ?? return "vpn"
+        if after.tx<=before.tx || after.rx<=before.rx {return "vpn"}
+    }
+    if !link_client(term) {return "client"}
+    "stable"
+}
+fn wait_links(mut term:RciSession,prior:Snapshot,c:AuthControl,controls:std.sync.Channel<AuthControl>,replies:std.sync.Channel<AuthResult>,identity:Identity,home:str) -> str needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let ids=prior_links(prior.inventory)
+    let encrypted=prior.auditConfig.doh>0u64 || prior.auditConfig.dot>0u64
+    let baseline:Option<u64> = .None
+    let started=std.sys.Clock.now()
+    let last="wan"
+    let good=0u64
+    for i in 0u64..10u64 {
+        if i>0u64 {
+            let ticks=if good>0u64 {60u64} else {std.num.min<u64>(150u64,30u64*i)}
+            for j in 0u64..ticks {
+                if controls.is_closed() || cancelled(c.id,controls) {return "cancel"}
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+        if std.sys.Clock.now()-started>120000000000u64 {break}
+        if controls.is_closed() || cancelled(c.id,controls) {return "cancel"}
+        // The System proxy publishes stats every 10 s. Sample across the
+        // full 3-round window. Neither cached answers nor Mac HTTPS count.
+        if encrypted && good==0u64 {
+            baseline=link_proxy(mut term)
+            if term.denied || term.lost || term.timedOut {return "session"}
+        }
+        let step=link_sample(mut term,ids,good,c,controls)
+        if encrypted && step=="stable" {
+            if baseline is .None {step="protected"}
+            else if good==2u64 {
+                let current=link_proxy(mut term) ?? 0u64
+                if current<=(baseline ?? 0u64) {step="protected"}
+            }
+        }
+        if term.denied || term.lost || term.timedOut {return "session"}
+        if step=="stable" {good+=1u64} else {good=0u64}
+        if good>=3u64 {return ""}
+        if step!=last || i==0u64 {
+            let _=replies.try_send(AuthResult {id:c.id,identity,phase:.Verified,prep:PrepProgress {phase:.Verify,note:link_note(step)}})
+            firmware_debug(home,step,0u64,if step=="stable" {.None} else {.Timeout})
+        }
+        last=move step
+    }
+    if last=="stable" && encrypted {"protected"} else {move last}
+}
+
+test "network recovery ignores parked rollback tunnel and rejects empty DNS" {
+    let ids=prior_links(Inventory {details:[TunnelDetail {id:"Wireguard0",active:true,link:"В сети"},TunnelDetail {id:"Wireguard1",link:"Отключён"}]})
+    assert ids.len()==1u64 && ids[0]=="Wireguard0"
+    assert !link_answers("Address: 192.168.44.1",1u64) && link_answers("104.16.1.2",2u64)
+    assert resolver_answer("1.0.0.1\n") && resolver_answer("Addresses:  1.1.1.1\n")
+    assert !resolver_answer(";; timeout") && !resolver_answer("11.1.1.1")
+}

@@ -1,0 +1,178 @@
+namespace cascade
+
+// Isolated stateful CLI peer. Reject commands outside the expected transition.
+@target(os: "macos")
+test "initial setup session service full split backup rollback drift and loss" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let input="[Interface]\nPrivateKey = ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ=\nAddress=192.0.2.49/32\n[Peer]\nPublicKey=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ=\nEndpoint=203.0.113.1:51820\nAllowedIPs=0.0.0.0/0\n"
+        let path="${dir.path()}/new.conf"
+        std.sys.Fs.write_atomic(path,input)?
+        for mode in ["services","all","except","reject","drift","lost"] {
+            let script=first_peer(mode)
+            let term=fixture_session(script)?
+            let replies=std.sync.Channel.new<AuthResult>(0u64)
+            let controls=std.sync.Channel.new<AuthControl>(0u64)
+            let s=Snapshot {}
+            assert refresh_audit(mut term,mut s,7u64,controls)==.None
+            let history=SetupHistory {}
+            let c=AuthControl {id:7u64,accept:true,apply:true,serial:1u64,backup:mode!="all",path:path.clone(),digest:std.crypto.sha256(input)}
+            let d=SetupDraft {base:s.stamp,mode:if mode=="all" {.All} else if mode=="except" {.Except} else {.Services},
+                domains:["ru"],commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                packs:[ServicePack {id:"x",name:"X",popular:false,scope:"",ranges:["93.184.216.34/32"]}]}
+            let result=execute_setup(mut term,mut s,mut history,c,d,.Remembered,replies,controls,dir.path())
+            if mode=="drift" {assert result.swap==.Drift}
+            else if mode=="lost" {assert result.swap==.Attention}
+            else if mode=="reject" {assert result.swap==.Restored}
+            else {
+                assert result.swap==.Applied && history.available
+                assert result.backupPath==""
+                assert s.routes==if mode=="services" {6u64} else {5u64}
+                c.undo=true;c.serial=2u64;d.base=s.stamp
+                let undo=execute_setup(mut term,mut s,mut history,c,d,.Remembered,replies,controls,dir.path())
+                assert undo.swap==.Restored && !history.available && s.routes==0u64
+            }
+            rci_close(move term)
+            std.sync.Channel.release(move replies)
+            std.sync.Channel.release(move controls)
+        }
+    }
+}
+
+test "initial setup requires explicit final action and isolates the catalog selection" {
+    let controls=std.sync.Channel.new<AuthControl>(2u64)
+    let s=State {stage:.Connection,device:Device {authRequest:7u64,routerName:"Keenetic Alpha",identity:.Remembered,authPhase:.Verified,access:.Active,
+        snapshot:Snapshot {model:"Alpha",version:"5.2",interfaces:1u64,inventory:Inventory {typed:1u64,records:1u64},
+            routeState:.Counted,routeMappingKnown:true,auditConfig:AuditConfig {known:true},wireguard:.Listed,wgComponent:true,
+            update:.Idle,availability:.Current}}}
+    s.profile.selectedPath="/fake/test.conf";s.profile.selectedName="test.conf";s.profile.evidence.compilable=true
+    s.routeCatalog=RouteCatalog {commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",scopeVersion:2u64,
+        packs:[ServicePack {id:"x",name:"X",popular:false,scope:"",ranges:["93.184.216.34/32"]}]}
+    s.work.backup=false
+    assert can_continue(s)
+    start_setup(mut s,false,controls)
+    assert s.stage==.Routes && previous(s)==.Connection && !can_continue(s) && controls.try_recv() is .Err(.Empty)
+    toggle_pack(mut s.work,s.routeCatalog,0u64)
+    assert can_continue(s)
+    start_setup(mut s,false,controls)
+    assert s.stage==.Connection && !can_continue(s)
+    start_setup(mut s,false,controls)
+    assert controls.try_recv() is .Ok(AuthControl {backup:false,apply:true,setup:.Some(_),..})
+    assert controls.try_recv() is .Err(.Empty)
+    accept_setup(mut s,AuthResult {id:8u64,serial:1u64,phase:.Verified,swap:.Applied})
+    assert s.work.swap==.Preparing
+    assert setup_domains("one.ru, two.su, one.ru, test.xn--p1ai").len()==3u64 && setup_domains("one").len()==0u64 && setup_domains("ru; save").len()==0u64
+    std.sync.Channel.release(move controls)
+}
+
+test "initial setup exclusive static route remains exclusive on profile replacement" {
+    let m=SwapRead {old:"Wireguard0",fresh:"Wireguard1"}
+    observe_swap(mut m,"ip route 93.184.216.0 255.255.255.0 Wireguard0 auto reject")
+    assert !m.bad && m.before.len()==1u64
+    assert route_move(m.before[0],"Wireguard1",false)=="ip route 93.184.216.0 255.255.255.0 Wireguard1 auto reject"
+    assert route_move(m.before[0],"Wireguard0",true)=="no ip route 93.184.216.0 255.255.255.0 Wireguard0"
+}
+
+@target(os: "macos")
+test "initial setup component session refuses a changed queue before commit" {
+    provide {std.sys.Host} {
+        for mode in ["ok","drift"] {
+            let script="mode=$mode;true;wg=no;base=yes\nwhile read -r cmd; do\ncase \"$$cmd\" in\n'components list') printf 'firmware:\\n version: 5.2\\n sandbox: stable\\nlocal:\\n version: 5.2\\n sandbox: stable\\ncomponent:\\n name: base\\n version: 1\\n installed: 1\\n queued: %s\\ncomponent:\\n name: wireguard\\n version: 1\\n queued: %s\\n' \"$$base\" \"$$wg\";;\n'components install wireguard') wg=yes;[ \"$$mode\" = drift ] && base=no;;\n'show running-config') echo '! $$$$$$ Model: Alpha';echo '! $$$$$$ Version: 5.2';echo '!';;\n'components commit') [ $$base = yes ] || exit 4;echo 'applying';;\n*) exit 7;;\nesac; printf '(config)> ';done"
+            let term=fixture_session(script)?
+            let controls=std.sync.Channel.new<AuthControl>(0u64)
+            let c=AuthControl {id:7u64,accept:true,apply:true,serial:1u64}
+            let s=Snapshot {stamp:std.crypto.sha256("configuration"),update:.Idle,version:"5.2"}
+            if request(mut term,.List,c.id,controls) is .Catalog {data} {assess_catalog(mut s,data)}
+            assert setup_component(s)
+            let committed=false
+            let result=setup_install(mut committed,mut term,s,c,controls)
+            assert committed==(mode=="ok")
+            assert result==if mode=="ok" {Fault.None} else {Fault.Unexpected}
+            s.availability=.Available
+            assert !setup_component(s)
+            rci_close(move term)
+            std.sync.Channel.release(move controls)
+        }
+    }
+}
+
+test "initial setup restores an inert draft only for a trusted matching session after installation" {
+    let s=State {stage:.Connection,device:Device {authRequest:8u64,routerName:"Keenetic Alpha",identity:.Remembered,authPhase:.Verified,access:.Active,
+        snapshot:Snapshot {model:"Alpha",version:"5.2",interfaces:1u64,inventory:Inventory {typed:1u64,records:1u64},
+            routeState:.Counted,routeMappingKnown:true,auditConfig:AuditConfig {known:true},wireguard:.Listed,wgComponent:true,
+            update:.Idle,availability:.Current,updateCatalog:Catalog {parts:[UpdateComponent {id:"wireguard",version:"1",installed:"1",queuedKnown:true,queued:true}]}}}}
+    s.work.reconnect=.Some(SetupReconnect {id:7u64,address:"",port:80u16,model:"Alpha",version:"5.2",base:s.device.snapshot.stamp,commit:""})
+    s.work.selectedPacks=[0u64];s.work.swap=.Attention
+    let stale=s.clone()
+    stale.device.snapshot.stamp=std.crypto.sha256("changed")
+    restore_setup_selection(mut stale)
+    assert stale.stage==.Connection && stale.work.selectedPacks.len()==0u64
+    restore_setup_selection(mut s)
+    assert s.stage==.Routes && s.work.swap==.Idle && s.work.selectedPacks.len()==1u64 && s.work.reconnect is .None
+}
+
+test "initial setup rejects hidden routes and ambiguous gateways" {
+    let b=SwapRead {setup:SetupScan {wan:"GigabitEthernet1"}}
+    let p=SetupPlan {routes:["93.184.216.0 255.255.255.0"]}
+    let server=AddressRange {first:1u64,last:1u64}
+    let client=AddressRange {first:2u64,last:2u64}
+    let active="default 192.0.2.1 GigabitEthernet1 U 10"
+    assert setup_underlay(active,b,p,server,client)
+    assert !setup_underlay("$active\n93.184.216.1/32 0.0.0.0 Bridge0 U 10",b,p,server,client)
+    assert !setup_underlay("$active\ndefault 192.0.2.2 ISP U 20",b,p,server,client)
+}
+
+test "initial approved native flow extras and exceptions return flash key globe menu" {
+    let s=State {device:preview_device(),visualPreview:true,diagnosticStep:7u8,earth:WelcomeMotion {ready:true}}
+    first_preview(mut s,"--preview-setup")
+    assert first_router(s) && can_continue(s)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert setup_screen(s) && !can_continue(s) && !s.first.extra && s.work.mode==.Services
+    let _=preview_reduce(mut s,.ExampleSetup,ui.Cmds.new<Msg>())
+    assert can_continue(s)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage==.Routes
+    let _=preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    assert s.stage==.Connection
+    let _=preview_reduce(mut s,.SetupChoice {mode:.Except},ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.first.exceptions && !can_continue(s)
+    set_domain_line(mut s,0u64,"youtube.com")
+    set_domain_line(mut s,1u64,"telegram.org")
+    assert can_continue(s) && first_site(s)=="ChatGPT"
+    let _=preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    assert !s.first.exceptions && s.profile.selectedName!=""
+    let _=preview_reduce(mut s,.ExtraSetup,ui.Cmds.new<Msg>())
+    assert s.first.extra
+    let _=preview_reduce(mut s,.SetupChoice {mode:.All},ui.Cmds.new<Msg>())
+    assert first_site(s)=="YouTube"
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.first.component && s.updateOpen && s.flash.phase==.Backup && !s.flash.approach
+    s.flash.phase=.Complete;s.flash.elapsed=20800.0
+    first_tick(mut s,1000000000u64)
+    assert !s.updateOpen && s.device.snapshot.wgComponent && s.first.phase==0u64
+    first_tick(mut s,8600000000u64)
+    assert s.work.swap==.Applied && !s.first.returning
+    first_tick(mut s,10000000000u64)
+    assert s.first.returning && s.earth.reverse && s.earth.p==0.665
+    welcome_clock(mut s.earth,10000000000u64)
+    let before=s.earth.elapsed
+    welcome_clock(mut s.earth,10100000000u64)
+    assert before-s.earth.elapsed==124000000u64
+    welcome_clock(mut s.earth,20000000000u64)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage==.Choice && !s.first.returning
+}
+test "initial live UI never advances on preview time or sends backup files" {
+    let s=State {device:preview_device(),stage:.Connection}
+    s.work.swap=.Installing;s.first.phase=1u64
+    first_tick(mut s,200000000000u64)
+    assert !s.first.returning && s.work.swap==.Installing
+    s.device.snapshot.inventory.uncertain=true
+    assert after_inspection(s.device)==.Router
+}
+
+fn first_peer(mode:str) -> str {
+    "mode=$mode; true\nnew=0; ready=0; tag=; np=0; dns=; routes=; ig=0; policy=0; deny=0; bind=0; group=0; direct=0\nwhile read -r cmd; do\ncase \"$$cmd\" in\n'show version') echo 'release: 5.02.B.4.0-0'; echo 'components: base,wireguard'; echo 'device: Alpha';;\n'show components status') echo 'state: idle';;\n'show interface') echo 'id: ISP';echo ' type: GigabitEthernet';echo 'id: Bridge0';echo ' type: Bridge'\nif [ $$new = 1 ];then echo 'id: Wireguard0';echo ' type: Wireguard';echo ' state: up';fi;;\n'show ip name-server') echo 'server:';for ip in $$dns; do echo \" address: $$ip\";done;;\n'show ipv6 route') echo 'route6:';;\n'show ip route') echo '0.0.0.0/0 192.0.2.1 ISP U 10'\nfor ip in $$routes;do echo \"$$ip/32 0.0.0.0 Wireguard0 U 10\";done;;\n'show ip policy') echo 'policy, name = Policy0, description = sample:';echo ' destination: 0.0.0.0/0';echo ' interface: Wireguard0';;\n'show running-config'|'more startup-config')\necho '! $$$$$$ Model: Alpha';echo '! $$$$$$ Version: 5.2'\necho 'interface GigabitEthernet1'; echo '    rename ISP'; echo '    ip global 32767'; [ $$ig = 1 ] && echo '    ip no name-servers';echo '    up'\necho 'interface Bridge0';echo '    up';echo 'ip nat Bridge0'\nif [ $$new = 1 ];then\necho 'interface Wireguard0';echo \"    description $$tag\";echo '    security-level public'\n[ $$np != 0 ] && echo \"    ip global $$np\"\nif [ $$ready = 1 ]; then echo '    ip address 192.0.2.49 255.255.255.255';echo '    wireguard peer ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ='\necho '        endpoint 203.0.113.1:51820';echo '        allow-ips 0.0.0.0 0.0.0.0'; fi\n[ $$ready = 1 ] && echo '    up'\nfi\nfor ip in $$routes;do echo \"ip route $$ip Wireguard0 auto reject\";done\nfor ip in $$dns;do echo \"ip name-server $$ip\";done\nif [ $$group = 1 ];then echo 'object-group fqdn CascadeDirect0';echo '    include ru';fi\nif [ $$policy = 1 ];then echo 'ip policy Policy0';echo '    permit global Wireguard0';[ $$deny = 1 ] && echo '    no permit global ISP';[ $$direct = 1 ] && echo '    dns-proxy route object-group CascadeDirect0 ISP auto';fi\necho 'ip hotspot'; [ $$bind = 1 ] && echo '    policy Bridge0 Policy0'\n[ \"$$mode\" = drift ] && [ \"$$cmd\" = 'more startup-config' ] && echo 'ip name-server 192.0.2.4'\necho '!';;\n'tools ping one.one.one.one count 1 source Wireguard0') echo '96 bytes from 1.1.1.1: icmp_req=1, ttl=110, time=30 ms.';echo '1 packets transmitted, 1 packets received, 0% packet loss,';;\n'show interface Wireguard0') echo 'id: Wireguard0';echo 'connected: yes';echo 'online: yes';echo 'last-handshake: 2';echo 'rxbytes: 120';echo 'txbytes: 180';;\n'interface Wireguard0 description Cascade-'*) tag=$${cmd##* };new=1;;\n'interface Wireguard0 up') ready=1;;\n'interface Wireguard0 ip global '*) np=$${cmd##* };;\n'interface Wireguard0 '*) :;;\n'ip route '*' Wireguard0 auto reject') [ \"$$mode\" = lost ] && exit 6;set -- $$cmd;routes=\"$$routes $$3\";;\n'no ip route '*' Wireguard0') set -- $$cmd;routes=$${routes% *};;\n'ip name-server '*) if [ \"$$mode\" = reject ];then echo '% rejected';else dns=\"$$dns $${cmd##* }\";fi;;\n'no ip name-server '*) dns=$${dns% *};;\n'interface ISP no ip dhcp client name-servers') ig=1;;\n'interface ISP ip dhcp client name-servers') ig=0;;\n'ip policy Policy0 permit global Wireguard0') policy=1;;\n'ip policy Policy0 no permit global ISP') deny=1;;\n'object-group fqdn CascadeDirect0 include ru') group=1;;\n'ip policy Policy0 dns-proxy route object-group CascadeDirect0 ISP auto') direct=1;;\n'ip policy Policy0 no dns-proxy route object-group CascadeDirect0 ISP') direct=0;;\n'no object-group fqdn CascadeDirect0') group=0;;\n'ip hotspot policy Bridge0 Policy0') [ $$deny = 1 ] || exit 5; bind=1;;\n'no ip hotspot policy Bridge0') bind=0;;\n'no ip policy Policy0') [ $$bind = 0 ] || exit 4;policy=0;;\n'no interface Wireguard0') [ $$ig = 0 ] && [ $$policy = 0 ] || exit 3;new=0;;\n'system configuration save') [ \"$$mode\" = reject ] && exit 8;echo 'Saving configuration.';;\n*) exit 7;;\nesac\nprintf '(config)> '\ndone"
+}

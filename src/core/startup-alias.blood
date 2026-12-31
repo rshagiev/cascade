@@ -1,0 +1,122 @@
+namespace cascade
+
+// RCI prints physical interface IDs. The startup export can use names
+// declared by "rename", even in references preceding the declaration.
+// Resolve only interface arguments. Never rewrite a route, declaration,
+// description, password, object name or the file retained for restoration.
+struct StartupAlias {id:str,name:str}
+fn startup_aliases(data:[u8]) -> Option<Vec<StartupAlias>> {
+    let ids=Vec.new<str>()
+    let aliases=Vec.new<StartupAlias>()
+    let id=""
+    let start=0u64
+    for i in 0u64..data.len()+1u64 {
+        if i<data.len() {
+            if data[i]==0u8 || data[i]==27u8 {return .None}
+            if data[i]!=10u8 {continue}
+        }
+        let end=if i>start && data[i-1u64]==13u8 {i-1u64} else {i}
+        let row=data[start..end]
+        start=i+1u64
+        if row.len()==0u64 {continue}
+        if row[0]!=32u8 && row[0]!=9u8 {id=""}
+        if begins(row,"interface ") {
+            id=std.bytes.to_str(row[10u64..]) ?? return .None
+            if id=="" || ids.len()>=1024u64 || swap_contains(ids,id) {return .None}
+            ids.push(id.clone())
+        } else if id!="" && begins(row,"    rename ") {
+            let name=std.bytes.to_str(row[11u64..]) ?? return .None
+            if !web_login_name(name) {continue}
+            for entry in aliases {
+                if entry.id==id || std.text.ascii_lower_str(entry.name)==std.text.ascii_lower_str(name) {return .None}
+            }
+            aliases.push(StartupAlias {id:id.clone(),name})
+        }
+    }
+    for entry in aliases {
+        for other in ids {
+            if entry.id!=other && std.text.ascii_lower_str(entry.name)==std.text.ascii_lower_str(other) {return .None}
+        }
+    }
+    .Some(move aliases)
+}
+fn startup_argument(row:[u8]) -> u64 {
+    if begins(row,"    role inet for ") {return 18u64}
+    if begins(row,"    include ") {return 12u64}
+    if begins(row,"    bind ") {return 9u64}
+    if begins(row,"    no permit global ") {return 21u64}
+    if begins(row,"ip nat ") {return 7u64}
+    if begins(row,"    policy ") {return 11u64}
+    if begins(row,"upnp lan ") {return 9u64}
+    if begins(row,"    dns-proxy route object-group ") {
+        for i in 33u64..row.len() {
+            if row[i]==34u8 || row[i]==9u8 {return 0u64}
+            if row[i]==32u8 && i>33u64 {return i+1u64}
+        }
+    }
+    0u64
+}
+fn startup_lines(mut f:Frame,data:[u8]) -> Fault {
+    if data.len()==0u64 || data.len()>4194304u64 {return .Unexpected}
+    let aliases=startup_aliases(data) ?? return .Unexpected
+    if aliases.len()==0u64 {return rci_lines(mut f,data)}
+    let buf=std.bytes.Bytes.new()
+    let inInterface=false
+    defer buf.truncate_zeroize(0u64)
+    let start=0u64
+    for i in 0u64..data.len()+1u64 {
+        if i<data.len() && data[i]!=10u8 {continue}
+        let row=data[start..i]
+        let at=startup_argument(row)
+        let copied=0u64
+        if row.len()>0u64 && row[0]!=32u8 && row[0]!=9u8 {inInterface=begins(row,"interface ")}
+        // FQDN groups also use include. A matching domain is not an interface.
+        if at>0u64 && (inInterface || !begins(row,"    include ")) {
+            let end=at
+            while end<row.len() && row[end]!=32u8 && row[end]!=13u8 && row[end]!=9u8 {end+=1u64}
+            for entry in aliases {
+                if std.bytes.cmp(row[at..end],std.bytes.of_str(entry.name).view_of()) is .Equal {
+                    buf.push_bytes(row[..at]);buf.push_str(entry.id);copied=end;break
+                }
+            }
+        }
+        buf.push_bytes(row[copied..])
+        if i<data.len() {buf.push_byte(10u8)}
+        if buf.len()>4194304u64 {return .Overflow}
+        start=i+1u64
+    }
+    rci_lines(mut f,buf.view_of())
+}
+
+test "startup aliases reconcile interface slots without hiding changed settings" {
+    let head="! $$$$$$ Model: Alpha\n! $$$$$$ Version: 5.2\ninterface Port1\n    role inet for Ethernet2\ninterface Ethernet2\n    rename Uplink\ninterface Radio0/AP2\n    rename Wifi\ninterface Bridge7\n    rename LocalNet\n    description LocalNet\n    include Radio0/AP2\n"
+    let tail="ip policy Policy1\n    no permit global Ethernet2\n    dns-proxy route object-group Uplink Ethernet2 auto\nip nat Bridge7\nupnp lan Bridge7\nip hotspot\n    policy Bridge7 Policy1\nip dhcp pool Local\n    bind Bridge7\nip route 93.184.216.34 Wireguard1 auto reject\n!\n"
+    let running="$head$tail"
+    let saved=std.text.replace(running," Ethernet2\n"," Uplink\n")
+    saved=std.text.replace(saved,"interface Uplink\n","interface Ethernet2\n")
+    saved=std.text.replace(saved,"Uplink Ethernet2 auto","Uplink Uplink auto")
+    saved=std.text.replace(saved,"include Radio0/AP2","include Wifi")
+    saved=std.text.replace(saved," Bridge7"," LocalNet")
+    saved=std.text.replace(saved,"interface LocalNet","interface Bridge7")
+    let f=Frame {routesOnly:true}
+    assert rci_lines(mut f,std.bytes.of_str(running).view_of())==.None
+    let snapshot=Snapshot {stamp:f.scan.swap.stamp,routes:1u64}
+    assert component_config_matches(std.bytes.of_str(std.text.replace(saved,"\n","\r\n")).view_of(),snapshot)
+    for changed in [std.text.replace(saved,"description LocalNet","description Bridge7"),
+        std.text.replace(saved,"bind LocalNet","bind Wifi"),std.text.replace(saved,"Uplink Uplink","Ethernet2 Uplink"),
+        std.text.replace(saved,"rename Wifi","rename LocalNet"),std.text.replace(saved,"rename Wifi","rename Bridge7"),
+        std.text.replace(saved,"Policy1","Policy2"),std.text.replace(saved,"auto reject","auto"),
+        std.text.replace(saved,"Wireguard1","Wireguard2"),std.text.replace(saved,"nat LocalNet","nat LocalNet2")] {
+        assert !component_config_matches(std.bytes.of_str(changed).view_of(),snapshot)
+    }
+}
+
+test "running and startup DNS policy aliases match without changing domain includes" {
+    let conf="interface Ethernet2\n    rename Uplink\nobject-group fqdn Example\n    include Uplink\nip policy Policy0\n    dns-proxy route object-group Example Uplink auto\n!\n"
+    let expected=std.text.replace(conf,"Example Uplink auto","Example Ethernet2 auto")
+    let a=Frame {routesOnly:true}
+    let b=Frame {routesOnly:true}
+    assert startup_lines(mut a,std.bytes.of_str(conf).view_of())==.None
+    assert rci_lines(mut b,std.bytes.of_str(expected).view_of())==.None
+    assert same_stamp(a.scan.swap.stamp,b.scan.swap.stamp)
+}

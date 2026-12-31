@@ -1,0 +1,125 @@
+namespace cascade
+
+// A legacy router can't produce the 5.2 aggregate backup. Keep its two
+// native restore files, with a manifest only after both files are durable.
+fn component_config_matches(data:[u8],s:Snapshot) -> bool {
+    if data.len()==0u64 || data.len()>4194304u64 {return false}
+    let frame=Frame {routesOnly:true}
+    defer frame.data.truncate_zeroize(0u64)
+    if startup_lines(mut frame,data)!=.None {return false}
+    let scan=frame.scan
+    scan.model && scan.version && scan.ended && !scan.invalid && scan.count==s.routes &&
+        !same_stamp(scan.swap.stamp,std.crypto.sha256("configuration")) && same_stamp(scan.swap.stamp,s.stamp)
+}
+fn component_image(data:[u8]) -> bool {
+    // Sanity filter, not an authenticity check. Reject text error pages and
+    // short/nonsensical payloads before comparing two independent exports.
+    if data.len()<1048576u64 || data.len()>67108864u64 {return false}
+    let binary=false
+    let diverse=false
+    for i in 0u64..4096u64 {
+        if data[i]==0u8 || data[i]>=128u8 {binary=true}
+        if data[i]!=data[0] {diverse=true}
+    }
+    binary && diverse
+}
+fn component_save(path:str,data:[u8]) -> bool needs {std.sys.Fs} {
+    let output=std.sys.AtomicFile.create(path,0o600u32) ?? return false
+    output.write_all(data) ?? {output.abort();return false}
+    output.commit_durable(.Stable) ?? return false
+    let info=std.sys.Fs.lstat(path) ?? return false
+    if info.kind!=.File || (!std.os.windows() && (info.mode & 0o777u16)!=0o600u16) {return false}
+    let check=std.sys.Fs.read_regular_bounded_nofollow(path,data.len()) ?? return false
+    defer check.truncate_zeroize(0u64)
+    std.bytes.cmp(check.view_of(),data) is .Equal
+}
+fn component_export(mut term:RciSession,s:Snapshot,home:str,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Option<str> needs {std.sys.Fs,std.sys.Random,std.sys.Process} {
+    if !std.path.is_abs(home) || term.pin=="" || status_version(s.version)=="" || cancelled(c.id,controls) {return .None}
+    let config=rci_download(mut term,"/ci/startup-config.txt") ?? return .None
+    defer config.truncate_zeroize(0u64)
+    if !component_config_matches(config.view_of(),s) || cancelled(c.id,controls) {return .None}
+    let image=rci_download(mut term,"/ci/firmware") ?? return .None
+    defer image.truncate_zeroize(0u64)
+    if !component_image(image.view_of()) || cancelled(c.id,controls) {return .None}
+    let second=rci_download(mut term,"/ci/firmware") ?? return .None
+    defer second.truncate_zeroize(0u64)
+    if !(std.bytes.cmp(image.view_of(),second.view_of()) is .Equal) || cancelled(c.id,controls) {return .None}
+    second.truncate_zeroize(0u64)
+    let parent="$home/.cascade-backups"
+    if !private_dir(parent,true) {return .None}
+    let token=std.sys.Random.bytes(12u64) ?? return .None
+    let dir="$parent/OS-${s.version}"
+    for b in token {dir="$dir-$b"}
+    std.sys.Fs.create_dir_mode(dir,0o700u32) ?? return .None
+    if !private_dir(dir,false) {return .None}
+    let fw="$dir/firmware.bin"
+    let cfg="$dir/startup-config.txt"
+    let firmwareHash=std.enc.base64_str(std.crypto.sha256(image.view_of()),.Standard)
+    let startupHash=std.enc.base64_str(std.crypto.sha256(config.view_of()),.Standard)
+    let routerHash=std.enc.base64_str(std.crypto.sha256(term.pin),.Standard)
+    let manifest="Cascade OS backup v1\nSHA256 (base64)\nDevice: $routerHash\nOS: ${s.version}\nfirmware.bin $firmwareHash\nstartup-config.txt $startupHash\n"
+    if !component_save(fw,image.view_of()) || !component_save(cfg,config.view_of()) ||
+        !component_save("$dir/manifest.txt",std.bytes.of_str(manifest).view_of()) {
+        std.sys.Fs.remove("$dir/manifest.txt") ?? ()
+        std.sys.Fs.remove(cfg) ?? ()
+        std.sys.Fs.remove(fw) ?? ()
+        return .None
+    }
+    .Some(move dir)
+}
+// Only fixed stage labels and numeric RCI errors, never payloads or device IDs.
+fn firmware_debug(home:str,stage:str,code:u64,err:Fault) needs {std.sys.Fs} {
+    if home=="" || !std.path.is_abs(home) {return}
+    let dir="$home/.cascade-debug"
+    if !private_dir(dir,true) {return}
+    let result=match err {
+        .None=>"ok",.Rejected=>"rejected",.Cancelled=>"cancelled",.Timeout=>"timeout",
+        .Io | .Eof=>"transport",.Credentials=>"session",.DeviceChanged=>"device",_=>"unverified"
+    }
+    let _=private_write("$dir/firmware.txt","stage=$stage\ncode=$code\nresult=$result\n")
+}
+fn component_stop(c:AuthControl,s:Snapshot,identity:Identity,note:str) -> AuthResult {
+    AuthResult {id:c.id,identity,phase:.Verified,snapshot:s.clone(),prep:PrepProgress {phase:.Stopped,note:note.clone()}}
+}
+fn rci_prepare(mut term:RciSession,s:Snapshot,c:AuthControl,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>,home:str) -> AuthResult needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Random} {
+    term.firmwareStep="plan";term.firmwareCode=0u64
+    let d=rci_draft(s,c) ?? return component_stop(c,s,identity,"Состав компонентов изменился. Повторите проверку.")
+    if identity==.Unverified || term.pin=="" || cancelled(c.id,controls) {
+        return component_stop(c,s,identity,"Не удалось подтвердить роутер.")
+    }
+    term.firmwareStep="backup"
+    reboot_status(c,.Backup,replies)
+    let backup=component_export(mut term,s,home,c,controls) ?? return component_stop(c,s,identity,"Не удалось проверить копию ОС и настроек.")
+    term.firmwareStep="snapshot"
+    reboot_status(c,.Check,replies)
+    let current=s.clone()
+    if refresh_audit(mut term,mut current,c.id,controls)!=.None || current.model!=s.model ||
+        current.version!=s.version || current.update!=.Idle || !current.auditConfig.known ||
+        !same_stamp(current.stamp,s.stamp) || !inventory_known(current.inventory) ||
+        !swap_same(current.inventory.targets,s.inventory.targets) || !current.routeMappingKnown ||
+        current.vpn!=s.vpn || current.routeState!=.Counted {
+        return component_stop(c,s,identity,"Параметры роутера изменились. Повторите проверку.")
+    }
+    term.firmwareStep="selection"
+    let stage=rci_stage(mut term,s,d,c,controls)
+    if stage!=.None {
+        firmware_debug(home,term.firmwareStep,term.firmwareCode,stage)
+        let note=match term.firmwareStep {
+            "preview"=>"Роутер не подтвердил размер сборки. Обновление не запускалось."
+            "size"=>"Размер сборки неизвестен или превышает лимит. Обновление не запускалось."
+            "running" | "startup"=>"Настройки изменились или не читаются. Повторите проверку."
+            "unstage"=>"Не удалось восстановить очередь компонентов. Проверьте её в панели роутера."
+            _=>"Проверьте очередь компонентов перед повтором."
+        }
+        return component_stop(c,s,identity,note)
+    }
+    reboot_status(c,.Write,replies)
+    term.firmwareStep="commit";term.firmwareCode=0u64
+    let commit=rci_commit(mut term)
+    firmware_debug(home,"commit",term.firmwareCode,commit)
+    if commit==.Rejected {
+        let restored=rci_unstage(mut term,s,d)
+        return component_stop(c,s,identity,if restored {"Роутер отклонил обновление."} else {"Обновление отклонено. Проверьте очередь компонентов."})
+    }
+    AuthResult {id:c.id,identity,phase:.Verified,componentPending:true,backupPath:move backup,snapshot:s.clone(),prep:PrepProgress {phase:.Reboot}}
+}

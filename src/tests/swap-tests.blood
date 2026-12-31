@@ -1,0 +1,131 @@
+namespace cascade
+
+// Isolated stateful CLI peer. Reject commands outside the expected transition.
+@target(os: "macos")
+test "profile migration session with optional backup automatic rollback explicit undo drift silent failure and EOF" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let input="[Interface]\nPrivateKey = ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ=\nAddress=192.0.2.49/32\n[Peer]\nPublicKey=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ=\nEndpoint=203.0.113.1:51820\nAllowedIPs=0.0.0.0/0\n"
+        let path="${dir.path()}/new.conf"
+        for mode in ["ok","bulk","skip","reject","drift","silent","backup","lost","dual","route6","dual-reject"] {
+            let dual=mode=="dual" || mode=="route6" || mode=="dual-reject"
+            let selected=if dual {std.text.replace(input,"0.0.0.0/0","0.0.0.0/0, ::/0")} else {input.clone()}
+            std.sys.Fs.write_atomic(path,selected)?
+            let script="mode=$mode; true\ntag=; new=0; ready=0; old=1; op=8191; np=0; oroute=1; nroute=0; opermit=1; npermit=0; saved=0\nbulkrows(){\n [ \"$$mode\" = bulk ] || return\n awk -v start=$$1 -v stop=$$2 -v id=$$3 -v kind=$$4 'BEGIN{for(i=start;i<stop;i++){prefix=sprintf(\"10.%d.%d.0\",int(i/256),i%256); if(kind==\"config\")print \"ip route \" prefix (i<508?\" 255.255.255.0 \":\" \") id (i==579?\"\":\" auto\"); else print prefix (i<508?\"/24\":\"/32\") \" 0.0.0.0 \" id \" U 10\"}}'\n}\nremoved=0;added=0\nwhile read -r cmd; do\ncase \"$$cmd\" in\n'show version') echo 'release: 5.02.B.4.0-0'; echo 'components: base,wireguard'; echo 'device: Alpha';;\n'show components status') echo 'state: idle';;\n'show interface') echo 'id: Wireguard1'; echo ' type: Wireguard'; echo ' state: up'\n if [ $$new = 1 ]; then echo 'id: Wireguard0'; echo ' type: Wireguard'; echo ' state: up'; fi;;\n'show ip name-server') echo 'server:';echo ' address: 1.1.1.1';;\n'show ipv6 route') echo 'route6:';;\n'show ip route') echo '0.0.0.0/0 192.0.2.1 ISP U 10'\n bulkrows $$removed 580 Wireguard1 active; bulkrows 0 $$added Wireguard0 active\n [ $$oroute = 1 ] && echo '198.51.100.8/32 0.0.0.0 Wireguard1 U 10'\n [ $$nroute = 1 ] && echo '198.51.100.8/32 0.0.0.0 Wireguard0 U 10';;\n'show ip policy') echo 'policy, name = Policy0, description = sample:'; echo ' destination: 0.0.0.0/0'\n if [ $$opermit = 1 ]; then echo ' interface: Wireguard1'; elif [ $$npermit = 1 ]; then echo ' interface: Wireguard0'; else echo ' interface: ISP'; fi;;\n'show running-config'|'more startup-config')\n echo '! $$$$$$ Model: Alpha';echo '! $$$$$$ Version: 5.2'\n echo 'interface ISP'; echo '    ip global 32767'; echo '    up'\n echo 'interface Wireguard1'; [ $$op != 0 ] && echo \"    ip global $$op\"\n echo '    wireguard peer old'; echo '        allow-ips 0.0.0.0 0.0.0.0'\n if [ $$old = 1 ]; then echo '    up';else echo '    down';fi\n if [ $$new = 1 ]; then\n echo 'interface Wireguard0'; echo \"    description $$tag\"; [ $$np != 0 ] && echo \"    ip global $$np\"\n if [ $$ready = 1 ]; then echo '    ip address 192.0.2.49 255.255.255.255'; echo '    wireguard peer ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ='\n echo '        endpoint 203.0.113.1:51820';echo '        allow-ips 0.0.0.0 0.0.0.0'; fi\n if [ $$ready = 1 ]; then echo '    up';else echo '    down';fi\n fi\n bulkrows $$removed 580 Wireguard1 config; bulkrows 0 $$added Wireguard0 config\n [ $$oroute = 1 ] && echo 'ip route 198.51.100.8 Wireguard1 auto'\n [ $$nroute = 1 ] && echo 'ip route 198.51.100.8 Wireguard0 auto'\n echo 'ip policy Policy0'\n [ $$opermit = 1 ] && echo '    permit global Wireguard1'\n [ $$npermit = 1 ] && echo '    permit global Wireguard0'\n echo '    no permit global ISP'\n echo 'ip hotspot';echo '    policy Bridge2 Policy0'\n if [ \"$$cmd\" = 'more startup-config' ] && [ $$new = 1 ] && [ $$saved = 0 ];then exit 16;fi\n if [ \"$$cmd\" = 'more startup-config' ] && [ \"$$mode\" = drift ];then echo 'ip name-server 192.0.2.5';fi\n echo '!';;\n'tools ping one.one.one.one count 1 source Wireguard'[01])\n echo '96 bytes from 1.1.1.1: icmp_req=1, ttl=110, time=30 ms.'\n echo '1 packets transmitted, 1 packets received, 0% packet loss,';;\n'show interface Wireguard'[01]) echo \"id: $${cmd##* }\";echo 'connected: yes';echo 'online: yes';echo 'last-handshake: 2';echo 'rxbytes: 120';echo 'txbytes: 180';;\n'interface Wireguard0 description Cascade-'*) tag=$${cmd##* }; new=1;;\n'interface Wireguard0 down') [ \"$$mode\" = drift ] && exit 8; new=1;;\n'interface Wireguard0 security-level public'|'interface Wireguard0 ip address 192.0.2.49 255.255.255.255'|'interface Wireguard0 ip mtu 1380'|'interface Wireguard0 ip tcp adjust-mss pmtu'|'interface Wireguard0 wireguard private-key '*|'interface Wireguard0 wireguard peer '*) :;;\n'interface Wireguard0 up') ready=1;;\n'interface Wireguard0 ip global '*) np=$${cmd##* };;\n'interface Wireguard1 ip global 8191') op=8191;;\n'interface Wireguard1 no ip global') op=0;;\n'interface Wireguard1 down') [ $$nroute = 1 ] && [ $$npermit = 1 ] || exit 9;old=0;;\n'interface Wireguard1 up') old=1;;\n'ip route 10.'*' Wireguard0'*) [ \"$$mode\" = bulk ] || exit 17;added=$$((added+1));;\n'no ip route 10.'*' Wireguard1') [ $$added = 580 ] || exit 18;removed=$$((removed+1));;\n'ip route 198.51.100.8 Wireguard0 auto') [ \"$$mode\" = lost ] && exit 10; [ \"$$mode\" != silent ] && nroute=1;;\n'no ip route 198.51.100.8 Wireguard1') [ $$nroute = 1 ] || exit 11;oroute=0;;\n'ip route 198.51.100.8 Wireguard1 auto') oroute=1;;\n'no ip route 198.51.100.8 Wireguard0') [ $$oroute = 1 ] || exit 12;nroute=0;;\n'ip policy Policy0 permit global Wireguard0') if [ \"$$mode\" = reject ];then echo '% rejected';else npermit=1;fi;;\n'ip policy Policy0 no permit global Wireguard1') [ $$npermit = 1 ] || exit 13; opermit=0;;\n'ip policy Policy0 permit global Wireguard1') opermit=1;;\n'ip policy Policy0 no permit global Wireguard0') npermit=0;;\n'no interface Wireguard0') [ $$old = 1 ] && [ $$oroute = 1 ] && [ $$opermit = 1 ] || exit 14; new=0;;\n'system configuration save') [ \"$$mode\" = ok ] || [ \"$$mode\" = skip ] || [ \"$$mode\" = bulk ] || exit 15; saved=1;echo 'Saving configuration.';;\n*) exit 7;;\nesac\nprintf '(config)> '\ndone"
+            if mode=="route6" {script=std.text.replace(script,"echo 'route6:'","echo 'route6:';echo ' destination: 2001:db8::/32'")}
+            if mode=="dual-reject" {script=std.text.replace(script,"mode=dual-reject;","mode=reject;")}
+            if mode=="dual" {script=std.text.replace(script,"mode=dual;","mode=ok;")}
+            let term=fixture_session(script)?
+            let replies=std.sync.Channel.new<AuthResult>(0u64)
+            let controls=std.sync.Channel.new<AuthControl>(0u64)
+            let s=Snapshot {}
+            assert refresh_audit(mut term,mut s,7u64,controls)==.None
+            let history=SwapHistory {}
+            let c=AuthControl {id:7u64,accept:true,apply:true,serial:1u64,target:"Wireguard1",backup:mode!="skip",path:path.clone(),digest:std.crypto.sha256(selected)}
+            let result=execute_swap(mut term,mut s,mut history,c,.Remembered,replies,controls,if mode=="backup" {""} else {dir.path()})
+            if mode=="bulk" {assert result.swap==.Applied && s.routes==581u64 && history.prior.before.len()==581u64}
+            else if mode=="route6" {assert result.swap==.Stopped && !history.available && result.backupPath==""}
+            else if mode=="ok" || mode=="skip" || mode=="dual" {
+                assert result.swap==.Applied && history.available && result.swapTarget=="Wireguard0"
+                if mode=="skip" {assert result.backupPath==""} else {
+                    let file=std.sys.Fs.read_text(result.backupPath) ?? ""
+                    assert std.text.contains(file,"ip route 198.51.100.8 Wireguard1 auto") && !std.text.contains(file,"ABCDEFG")
+                }
+                let undo=AuthControl {id:7u64,accept:true,apply:true,serial:2u64,undo:true,target:"Wireguard0"}
+                let out=execute_swap(mut term,mut s,mut history,undo,.Remembered,replies,controls,dir.path())
+                assert out.swap==.Restored && !history.available && out.swapTarget=="Wireguard1"
+            } else if mode=="lost" {assert result.swap==.Attention && result.phase==.Failed}
+            else if mode=="backup" {assert result.swap==.BackupError}
+            else if mode=="drift" {assert result.swap==.Drift}
+            else {assert result.swap==.Restored && !history.available}
+            rci_close(move term)
+            std.sync.Channel.release(move replies)
+            std.sync.Channel.release(move controls)
+        }
+    }
+}
+
+test "inline backup toggle actual click independent recovery and duplicate submission" {
+    let s=State {device:preview_device(),stage:.Choice,visualPreview:true,profileKey:ui.ImageId {raw:1u32},profileLock:ui.ImageId {raw:2u32}}
+    preview_tunnel(mut s)
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert s.work.backup
+    for ev in [ui.Input.Down {x:773.0,y:296.0},.Up {x:773.0,y:296.0}] {
+        scene.input_with(mut s,ev,draw,{mut ss,move msg,move cmds=>preview_reduce(mut ss,move msg,move cmds)})
+    }
+    assert !s.work.backup && s.stage==.Connection
+    s.visualPreview=false;s.profile.selectedPath="/example.conf";s.profile.evidence.compilable=true
+    s.device.snapshot.wgComponent=true
+    let controls=std.sync.Channel.new<AuthControl>(2u64)
+    assert live_replace_ready(s)
+    start_swap(mut s,false,controls)
+    assert s.work.swap==.Preparing && !can_continue(s)
+    toggle_backup(mut s)
+    start_swap(mut s,false,controls)
+    let c=controls.try_recv()
+    assert c is .Ok(_) && controls.try_recv() is .Err(.Empty) && !s.work.backup
+    if c is .Ok(request) {assert !request.backup && request.apply && !request.undo && request.target=="Wireguard1"}
+    let event=AuthResult {id:s.device.authRequest,phase:.Verified,serial:s.swapSerial,swap:.Routing,confirmed:7u64,total:10u64}
+    accept_swap(mut s,event)
+    assert s.work.profilePercent<100u64 && s.work.keyTurn==0u64 && replacing(s)
+    event.swap=.Applied;event.swapTarget="Wireguard0";event.snapshot=s.device.snapshot.clone()
+    accept_swap(mut s,event)
+    assert s.stage==.Connection && s.work.profilePercent==100u64 && s.work.swap==.Applied && s.work.target=="Wireguard0"
+    start_swap(mut s,true,controls)
+    assert s.work.swap==.Undoing && controls.try_recv() is .Ok(_)
+    accept_swap(mut s,event)
+    assert s.work.swap==.Undoing
+    std.sync.Channel.release(move controls)
+}
+
+test "migration exact host and network routes at scale keep flags and do not accept substitution" {
+    let a=SwapRead {old:"Wireguard1",fresh:"Wireguard0"}
+    let lines=std.bytes.Bytes.new()
+    for i in 0u64..581u64 {
+        let n=i/256u64;let host=i%256u64
+        let net="10.$n.$host.0"
+        let line=if i<508u64 {"ip route $net 255.255.255.0 Wireguard1 auto"} else if i<580u64 {"ip route $net Wireguard1 auto"} else {"ip route $net Wireguard1"}
+        observe_swap(mut a,line)
+        let bits=if i<508u64 {"24"} else {"32"}
+        lines.push_bytes("$net/$bits 0.0.0.0 Wireguard0 U 10\n")
+    }
+    assert !a.bad && a.before.len()==581u64
+    assert route_move(a.before[580],"Wireguard0",false)=="ip route 10.2.68.0 Wireguard0"
+    assert route_move(a.before[0],"Wireguard1",true)=="no ip route 10.0.0.0 255.255.255.0 Wireguard1"
+    let live=lines.to_str() ?? ""
+    assert active_routes_ok(live,a,"Wireguard0")
+    assert !active_routes_ok(std.text.replace(live,"10.2.68.0/32","10.2.69.0/32"),a,"Wireguard0")
+    assert !swap_same(["a","a"],["a","b"])
+}
+
+test "AWG 3.1 typed options and injection rejection" {
+    let key="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ="
+    let input="[Interface]\nPrivateKey = $key\nAddress=192.0.2.49/32\nJc=4\nJmin=40\nJmax=70\nS1=32\nS2=48\nS3=24\nS4=16\nH1=100-199\nH2=200-299\nH3=300-399\nH4=400-499\nI1=<r 2>\nHeaderProtectionKey=$key\nRekeyAfterTime=110-130\nRandomTrailers=true\n[Peer]\nPublicKey=$key\nPresharedKey=$key\nEndpoint=203.0.113.1:51820\nAllowedIPs=0.0.0.0/0\n"
+    let ops=profile_commands(input,"Wireguard2") ?? []
+    let dual=std.text.replace(input,"0.0.0.0/0","0.0.0.0/0, ::/0")
+    let exportText=std.text.replace(dual,"RandomTrailers=true","RandomTrailers=on\nDisableCookies=on\nDNS=1.1.1.1, 8.8.8.8")
+    let extended=profile_commands("${exportText}PersistentKeepalive=20-30","Wireguard2") ?? []
+    assert extended.len()==ops.len()+1u64 && std.text.ends_with(extended[6]," 1 1")
+    assert extended[7]=="interface Wireguard2 wireguard peer $key"
+    assert std.text.ends_with(extended[10]," keepalive-interval 20")
+    for invalid in ["25-15","1-25","20-5000","20-30-40","20-30;up"] {
+        assert profile_commands("${exportText}PersistentKeepalive=$invalid","Wireguard2") is .None
+    }
+    let projected=profile_commands(dual,"Wireguard2") ?? []
+    assert projected.len()==ops.len()
+    for i in 0u64..ops.len() {assert projected[i]==ops[i]}
+    for rule in ["::/0","0.0.0.0/0, ::/1","0.0.0.0/0, ::/0, ::/0","0.0.0.0/0, 2001:db8::/32"] {
+        assert profile_commands(std.text.replace(input,"0.0.0.0/0",rule),"Wireguard2") is .None
+    }
+    assert profile_commands(std.text.replace(dual,"192.0.2.49/32","192.0.2.49/32, fd00::2/128"),"Wireguard2") is .None
+    assert profile_commands(std.text.replace(dual,"203.0.113.1","[2001:db8::1]"),"Wireguard2") is .None
+    assert ops.len()>9u64 && std.text.contains(ops[6],"wireguard asc 4 40 70 32 48 100-199")
+    assert std.text.ends_with(ops[6]," 1 0")
+    assert profile_commands(std.text.replace(input,"<r 2>","<r 2>\"; up"),"Wireguard2") is .None
+    assert profile_commands(input,"Wireguard2 down") is .None
+    assert profile_commands("${input}PostUp=echo unsafe","Wireguard2") is .None
+    assert profile_commands(std.text.replace(input,"0.0.0.0/0","198.51.100.0/24"),"Wireguard2") is .None
+}

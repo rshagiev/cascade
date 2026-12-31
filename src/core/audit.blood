@@ -1,0 +1,282 @@
+namespace cascade
+
+@derive(Copy, Eq) enum AuditScope { None, Interface, Policy, DnsProxy, DomainGroup, Hotspot }
+struct AuditPolicy { denied:Vec<str>=[],denyAll:bool=false,invalid:bool=false,id:str,targets:Vec<str>=[],deniesIsp:bool=false,permitsVpn:u64=0u64,permitsOther:u64=0u64,directGroups:Vec<str>=[] }
+struct AuditDomainGroup { id:str,includes:u64=0u64,ru:bool=false,su:bool=false,rf:bool=false }
+struct AuditPolicySummary { assigned:u64=0u64,full:u64=0u64,uncertain:u64=0u64,withDirect:u64=0u64,withBase:u64=0u64,entries:u64=0u64 }
+struct AuditConfig { currentId:str="",alias:str="",uplinks:Vec<str>=[],uplinkAliases:Vec<str>=[],bindingIds:Vec<str>=[],conform:u64=0u64,permitted:u64=0u64,tunnels:Vec<TunnelEvidence>=[], ambiguous:bool=false, known:bool=false,scope:AuditScope=.None,currentWg:bool=false,
+    manualGuide:Vec<u64>=[],manualOther:u64=0u64,doh:u64=0u64,dot:u64=0u64,
+    vpnDnsRules:u64=0u64,otherDnsRules:u64=0u64,policyCount:u64=0u64,
+    wgPriority:u16=0u16,wanPriority:u16=0u16,dhcpIgnore:u64=0u64,policies:Vec<AuditPolicy>=[],groups:Vec<AuditDomainGroup>=[],assignedPolicies:Vec<str>=[] }
+struct AuditRuntime { attempted:bool=false,dnsKnown:bool=false,dnsGuide:u64=0u64,dnsOther:u64=0u64,
+    ipv6Known:bool=false,ipv6Default:bool=false,defaultKnown:bool=false,defaultVpn:bool=false }
+fn guide_dns() -> Vec<str> { ["8.8.8.8","8.8.4.4","1.1.1.1","1.0.0.1","9.9.9.9"] }
+fn dns_index(ip:str) -> Option<u64> {
+    let list=guide_dns()
+    for i in 0u64..list.len() { if list[i]==ip { return .Some(i) } }
+    .None
+}
+// Parse only narrow non-secret command prefixes. No peer key, host,
+// arbitrary domain-list values, client identifiers, credentials or raw configuration survives this scan.
+// Retain only internal policy/group IDs, counts, and known zone flags.
+fn audit_config_line(mut a:AuditConfig,line:[u8]) {
+    if line.len()==0u64 { return }
+    if line[0]!=32u8 && line[0]!=9u8 {
+        a.scope=.None
+        if begins(line,"interface ") {
+            let text=std.bytes.to_str(line) ?? return
+            let p=std.text.split_whitespace(text)
+            if p.len()==2u64 { a.scope=.Interface;a.currentId=p[1].clone();a.alias="";a.currentWg=wg_id(p[1])
+                if a.currentWg {a.tunnels.push(TunnelEvidence {id:std.text.ascii_lower_str(p[1])})} }
+        } else if begins(line,"ip policy ") {
+            let text=std.bytes.to_str(line) ?? return
+            let p=std.text.split_whitespace(text)
+            if p.len()==3u64 { a.scope=.Policy;a.policyCount=a.policyCount+1u64;a.policies.push(AuditPolicy { id:p[2].clone() }) }
+        } else if begins(line,"object-group fqdn ") {
+            let text=std.bytes.to_str(line) ?? return
+            let p=std.text.split_whitespace(text)
+            if p.len()==3u64 { a.scope=.DomainGroup;a.groups.push(AuditDomainGroup { id:p[2].clone() }) }
+        } else if line.len()==10u64 && begins(line,"ip hotspot") { a.scope=.Hotspot }
+        else if line.len()==9u64 && begins(line,"dns-proxy") { a.scope=.DnsProxy }
+        else if begins(line,"ip name-server ") {
+            let text=std.bytes.to_str(line) ?? return
+            let p=std.text.split_whitespace(text)
+            if p.len()==3u64 && route_is_ip(p[2]) {
+                if dns_index(p[2]) is .Some(i) { if !contains_pack(a.manualGuide,i) { a.manualGuide.push(i) } else {a.ambiguous=true} }
+                else { a.manualOther=a.manualOther+1u64 }
+            }
+        }
+        return
+    }
+    let off=0u64
+    while off<line.len() && (line[off]==32u8 || line[off]==9u8) { off=off+1u64 }
+    let value=line[off..line.len()]
+    if a.scope==.DnsProxy {
+        if begins(value,"https upstream ") { a.doh=a.doh+1u64 }
+        if begins(value,"tls upstream ") { a.dot=a.dot+1u64 }
+    } else if a.scope==.Policy && a.policies.len()>0u64 {
+        let i=a.policies.len()-1u64
+        let rule=std.text.trim(std.bytes.to_str(value) ?? return)
+        let words=std.text.split_whitespace(rule)
+        if rule=="no permit" {
+            if a.policies[i].targets.len()!=0u64 {a.policies[i].invalid=true}
+            a.policies[i].denyAll=true
+        } else if begins(value,"permit global ") {
+            let text=std.bytes.to_str(value) ?? return
+            let p=std.text.split_whitespace(text)
+            if valid_permit(p) {
+                if wg_id(p[2]) { a.policies[i].permitsVpn=a.policies[i].permitsVpn+1u64;a.policies[i].targets.push(std.text.ascii_lower_str(p[2])) }
+                else { a.policies[i].permitsOther=a.policies[i].permitsOther+1u64 }
+            } else {a.policies[i].invalid=true;a.ambiguous=true}
+        } else if words.len()==4u64 && words[0]=="no" && words[1]=="permit" && words[2]=="global" {
+            a.policies[i].denied.push(words[3].clone())
+            if words[3]=="ISP" {a.policies[i].deniesIsp=true}
+        } else if begins(value,"permit ") || begins(value,"no permit ") || rule=="multipath" {a.policies[i].invalid=true}
+        else if begins(value,"dns-proxy route object-group ") {
+            let text=std.bytes.to_str(value) ?? return
+            let p=std.text.split_whitespace(text)
+            if p.len()>=5u64 {
+                if wg_id(p[4]) { a.vpnDnsRules=a.vpnDnsRules+1u64 }
+                else {
+                    a.otherDnsRules=a.otherDnsRules+1u64
+                    if p[4]=="ISP" {
+                        let found=false
+                        for id in a.policies[i].directGroups { if id==p[3] { found=true } }
+                        if !found { a.policies[i].directGroups.push(p[3].clone()) }
+                    }
+                }
+            }
+        }
+    } else if a.scope==.DomainGroup && a.groups.len()>0u64 && begins(value,"include ") {
+        let text=std.bytes.to_str(value) ?? return
+        let p=std.text.split_whitespace(text)
+        if p.len()==2u64 {
+            let i=a.groups.len()-1u64
+            a.groups[i].includes=a.groups[i].includes+1u64
+            let domain=std.text.ascii_lower_str(p[1])
+            if domain=="ru" { a.groups[i].ru=true }
+            if domain=="su" { a.groups[i].su=true }
+            if domain=="xn--p1ai" || domain=="рф" { a.groups[i].rf=true }
+        }
+    } else if a.scope==.Hotspot && begins(value,"host ") {
+        // Count only access modes. Never retain identifiers from host rules.
+        if value.len()>=8u64 && begins(value[value.len()-8u64..value.len()]," conform") {a.conform+=1u64}
+        if value.len()>=7u64 && begins(value[value.len()-7u64..value.len()]," permit") {a.permitted+=1u64}
+    } else if a.scope==.Hotspot && begins(value,"policy ") {
+        let text=std.bytes.to_str(value) ?? return
+        let p=std.text.split_whitespace(text)
+        if p.len()==3u64 {
+            let found=false
+            for id in a.assignedPolicies { if id==p[2] { found=true } }
+            a.bindingIds.push(p[2].clone())
+            if !found { a.assignedPolicies.push(p[2].clone()) }
+        }
+    } else if a.scope==.Interface {
+        if !a.currentWg && begins(value,"rename ") {
+            let names=std.text.split_whitespace(std.bytes.to_str(value) ?? return)
+            if names.len()==2u64 {
+                a.alias=names[1].clone()
+                for i in 0u64..a.uplinks.len() {
+                    if a.uplinks[i]==a.currentId {a.uplinkAliases[i]=a.alias.clone()}
+                }
+            }
+        }
+        if a.currentWg && a.tunnels.len()>0u64 {
+            let i=a.tunnels.len()-1u64
+            if begins(value,"wireguard peer ") {a.tunnels[i].peers+=1u64}
+            if begins(value,"wireguard asc ") {a.tunnels[i].asc=true}
+            if begins(value,"allow-ips 0.0.0.0 0.0.0.0") || begins(value,"allow-ips 0.0.0.0/0") {a.tunnels[i].full=true}
+        }
+        if begins(value,"ip global ") {
+            let text=std.bytes.to_str(value) ?? return
+            let p=std.text.split_whitespace(text)
+            if p.len()==3u64 {
+                let pr=std.num.parse_u16(p[2]) ?? return
+                if a.currentWg { if a.tunnels.len()>0u64 {a.tunnels[a.tunnels.len()-1u64].priority=pr};a.wgPriority=std.num.max<u16>(a.wgPriority,pr) }
+                else { a.wanPriority=std.num.max<u16>(a.wanPriority,pr);a.uplinks.push(a.currentId.clone());a.uplinkAliases.push(a.alias.clone()) }
+            }
+        }
+        if begins(value,"ip no name-servers") || begins(value,"no ip dhcp client name-servers") || begins(value,"ip dhcp client no name-servers") {
+            if !a.currentWg { a.dhcpIgnore=a.dhcpIgnore+1u64 }
+        }
+    }
+}
+// Detect only concrete attached policies. Mixed egress cannot establish the
+// default from permit lines alone; report uncertainty, not a false result.
+fn audit_policy_summary(a:AuditConfig) -> AuditPolicySummary {
+    let result=AuditPolicySummary {}
+    for p in a.policies {
+        let attached=false
+        for binding in a.assignedPolicies { if binding==p.id { attached=true } }
+        if !attached { continue }
+        result.assigned=result.assigned+1u64
+        if p.permitsVpn==0u64 { continue }
+        if p.permitsOther>0u64 { result.uncertain=result.uncertain+1u64;continue }
+        result.full=result.full+1u64
+        let n=0u64;let ru=false;let su=false;let rf=false
+        for id in p.directGroups {
+            for group in a.groups {
+                if id!=group.id { continue }
+                n=n+group.includes
+                ru=ru || group.ru;su=su || group.su;rf=rf || group.rf
+            }
+        }
+        if n>0u64 { result.withDirect=result.withDirect+1u64;result.entries=result.entries+n }
+        if ru && su && rf { result.withBase=result.withBase+1u64 }
+    }
+    move result
+}
+fn audit_runtime_reply(cmd:ReadCommand,body:str) -> Reply {
+    let recognized=false
+    let known=Vec.new<u64>()
+    let other=0u64
+    let defaults=0u64
+    let vpn=false
+    for raw in std.text.lines(body) {
+        let line=std.text.trim(raw)
+        let low=std.text.ascii_lower_str(line)
+        if low=="" || low==command_text(cmd) { continue }
+        if std.text.starts_with(low,"%") || std.text.starts_with(low,"command::") || std.text.contains(low,"unknown command") || std.text.contains(low,"permission denied") || std.text.starts_with(low,"error:") { return .Failure { fault:.Rejected } }
+        if cmd==.AuditDns {
+            if std.text.starts_with(low,"server:") { recognized=true }
+            if std.text.starts_with(low,"address:") {
+                let pair=std.text.split_once(line,":") ?? continue
+                let value=std.text.trim(pair.after)
+                if dns_index(value) is .Some(i) { if !contains_pack(known,i) { known.push(i) } }
+                else { other=other+1u64 }
+            }
+        } else if cmd==.AuditIPv6 {
+            if std.text.starts_with(low,"route6:") { recognized=true }
+            if std.text.starts_with(low,"destination:") {
+                let pair=std.text.split_once(low,":") ?? continue
+                if std.text.trim(pair.after)=="::/0" || std.text.trim(pair.after)=="default" { defaults=defaults+1u64 }
+            }
+        } else if cmd==.AuditDefault {
+            let p=std.text.split_whitespace(line)
+            if p.len()>=4u64 && (p[0]=="0.0.0.0/0" || p[0]=="default") {
+                defaults=defaults+1u64;vpn=wg_id(p[2]);recognized=true
+            }
+        }
+    }
+    if !recognized { return .Failure { fault:.Unexpected } }
+    if cmd==.AuditDns { return .AuditDns { guide:known.len(),other } }
+    if cmd==.AuditIPv6 { return .AuditIPv6 { defaultRoute:defaults>0u64 } }
+    if defaults==1u64 { return .AuditDefault { vpn } }
+    .Failure { fault:.Unexpected }
+}
+fn dns_vpn_coverage(s:Snapshot) -> u64 {
+    if !s.routeMappingKnown { return 0u64 }
+    let covered=0u64
+    for ip in guide_dns() {
+        let r=address_range("$ip/32") ?? continue
+        let size=4294967296u64
+        let target=""
+        let conflict=false
+        for record in s.routeRecords {
+            if !overlap(r,record.range) { continue }
+            let n=record.range.last-record.range.first+1u64
+            if n<size { size=n;target=record.target.clone();conflict=false }
+            else if n==size && record.target!=target { conflict=true }
+        }
+        if !conflict && wg_id(target) { covered=covered+1u64 }
+    }
+    covered
+}
+fn audit_compact_count(s:Snapshot) -> Option<u64> {
+    let saved=s.proof.fold.plan.add.len()
+    if !s.routeMappingKnown || s.routeRecords.len()!=s.routes || saved==0u64 || saved>=s.routes {return .None}
+    .Some(s.routes-saved)
+}
+@derive(Copy, Eq) enum AuditKind { Pass, Review, Info, Unknown }
+struct AuditRow { title:str, value:str, kind:AuditKind, target:str="",note:str="",critical:bool=false }
+fn audit_rows(s:Snapshot) -> Vec<AuditRow> {
+    let a=s.auditConfig;let rt=s.auditRuntime
+    let rows=Vec.new<AuditRow>()
+    rows.push(AuditRow { title:"Профиль VPN",value:if s.wireguard==.Listed && s.vpn>0u64 {"WireGuard"} else {"—"},kind:if s.wireguard==.Listed && s.vpn>0u64 { .Pass } else { .Unknown } })
+    rows.push(AuditRow { title:"DNS-серверы",value:if a.known { "${a.manualGuide.len()}/5" } else { "—" },kind:if !a.known { .Unknown } else if a.manualGuide.len()==5u64 { .Pass } else { .Review },target:if s.proof.eligible && a.known && a.manualGuide.len()<5u64 {"5/5"} else {""},note:if s.proof.via!=31u64 {"Вместе с DNS выберем недостающие маршруты. Сначала направим запросы через VPN."} else {"Добавить недостающие DNS из инструкции. Это проверка конфигурации, не доступности серверов."} })
+    let dns=dns_vpn_coverage(s)
+    rows.push(AuditRow { title:"Маршруты DNS",value:if s.routeMappingKnown { "$dns/5" } else { "—" },kind:if !s.routeMappingKnown { .Unknown } else if dns==5u64 { .Pass } else { .Review },target:if s.proof.eligible && s.routeMappingKnown && dns<5u64 && inventory_known(s.inventory) && s.inventory.targets.len()==1u64 {"5/5"} else {""},critical:true,note:"Направить только недостающие DNS-маршруты через выбранный VPN. Перед записью проверить существующие правила." })
+    rows.push(AuditRow { title:"Активные DNS",value:if rt.dnsKnown { if rt.dnsOther>0u64 {"${rt.dnsGuide}/5 · +${rt.dnsOther}"} else {"${rt.dnsGuide}/5"} } else { "—" },kind:if !rt.dnsKnown { .Unknown } else if rt.dnsGuide==5u64 && rt.dnsOther==0u64 { .Pass } else { .Info } })
+    rows.push(AuditRow { title:"Защищённые DNS",value:if a.known { "${a.doh+a.dot}" } else { "—" },kind:if !a.known { .Unknown } else if a.doh+a.dot>0u64 { .Pass } else { .Info } })
+    rows.push(AuditRow { title:"Основной маршрут IPv4",value:if !rt.defaultKnown { "—" } else if rt.defaultVpn { "VPN" } else { "Провайдер" },kind:if !rt.defaultKnown { .Unknown } else { .Pass } })
+    rows.push(AuditRow { title:"Маршрут IPv6",value:if !rt.ipv6Known { "—" } else if rt.ipv6Default { "Есть" } else { "Нет" },kind:if !rt.ipv6Known { .Unknown } else if rt.ipv6Default { .Info } else { .Pass } })
+    let ps=audit_policy_summary(a)
+    rows.push(AuditRow { title:"VPN-политики",value:if !a.known { "—" } else if ps.uncertain>0u64 { "Неясный приоритет" } else if ps.full==0u64 { "Нет" } else { "VPN ${ps.full} · исключ. ${ps.entries}" },kind:if !a.known || ps.uncertain>0u64 { .Unknown } else if ps.full>0u64 && ps.withBase==ps.full { .Pass } else { .Info } })
+    let compact=audit_compact_count(s)
+    let target=if compact is .Some(n) {"$n"} else {""}
+    let value=if !s.routeMappingKnown {"—"} else if target=="" && s.routes>0u64 {"${s.routes} · без изменений"} else {"${s.routes}"}
+    rows.push(AuditRow { title:"Статические маршруты",value,kind:if target!="" {.Review} else if s.routeMappingKnown {.Info} else {.Unknown},target,
+        note:if compact is .Some(_) {"Объединим соседние сети Cascade и сохраним на роутере. Охват адресов останется прежним."} else {""} })
+    move rows
+}
+test "audit config only records safe known DNS and policy facts" {
+    let a=AuditConfig {}
+    audit_config_line(mut a,"ip name-server 8.8.8.8")
+    audit_config_line(mut a,"ip name-server 8.8.8.8")
+    audit_config_line(mut a,"interface Wireguard1")
+    audit_config_line(mut a,"    ip global 8191")
+    audit_config_line(mut a,"    wireguard private-key secret-never-retained")
+    audit_config_line(mut a,"interface GigabitEthernet1")
+    audit_config_line(mut a,"    ip global 32767")
+    audit_config_line(mut a,"ip policy Policy0")
+    audit_config_line(mut a,"    dns-proxy route object-group test Wireguard1 auto")
+    audit_config_line(mut a,"dns-proxy")
+    audit_config_line(mut a,"    https upstream https://1.1.1.1/dns-query dnsm")
+    assert a.manualGuide.len()==1u64 && a.wgPriority==8191u16 && a.wanPriority==32767u16 && a.vpnDnsRules==1u64 && a.doh==1u64
+    assert audit_runtime_reply(.AuditDns,"server:\n address: 8.8.8.8\n address: 1.1.1.1\n address: 192.0.2.1") is .AuditDns { guide:2u64,other:1u64 }
+    assert audit_runtime_reply(.AuditIPv6,"route6:\n destination: ::/0") is .AuditIPv6 { defaultRoute:true }
+    assert audit_runtime_reply(.AuditDefault,"0.0.0.0/0 192.0.2.1 ISP U 1000") is .AuditDefault { vpn:false }
+}
+
+test "attached VPN policy and explicit ISP direct groups are detected without retaining clients" {
+    let a=AuditConfig {}
+    for line in ["object-group fqdn domain-name-list-0","    include ru","    include xn--p1ai","    include su","    include vk.com","    include yandex.com","ip policy Policy0","    permit global Wireguard1","    no permit global ISP","    dns-proxy route object-group domain-name-list-0 ISP auto","ip policy Policy1","    permit global Wireguard1","ip policy Policy2","    permit global Wireguard1","    permit global ISP","ip hotspot","    policy Bridge2 Policy0","    policy another-device Policy0","    policy Bridge3 Policy2"] { audit_config_line(mut a,line) }
+    let ps=audit_policy_summary(a)
+    assert ps.assigned==2u64 && ps.full==1u64 && ps.uncertain==1u64 && ps.withDirect==1u64 && ps.withBase==1u64 && ps.entries==5u64
+}
+test "unassigned full VPN policies and non-ISP DNS routes do not count as direct exclusions" {
+    let a=AuditConfig {}
+    for line in ["object-group fqdn domestic","    include ru","    include su","    include xn--p1ai","ip policy Policy0","    permit global Wireguard1","    dns-proxy route object-group domestic Wireguard2 auto","ip policy Policy1","    permit global Wireguard1","    dns-proxy route object-group domestic ISP auto","ip hotspot","    policy Bridge2 Policy0"] { audit_config_line(mut a,line) }
+    let ps=audit_policy_summary(a)
+    assert ps.assigned==1u64 && ps.full==1u64 && ps.withDirect==0u64 && ps.withBase==0u64 && ps.entries==0u64
+}

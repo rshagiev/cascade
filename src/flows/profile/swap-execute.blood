@@ -1,0 +1,358 @@
+namespace cascade
+
+fn unused_tunnel(s:Snapshot) -> str {
+    if !inventory_known(s.inventory) {return ""}
+    for n in 0u64..16u64 {
+        let id="Wireguard$n"
+        let taken=false
+        for t in s.inventory.targets {if std.text.ascii_lower_str(t)==std.text.ascii_lower_str(id) {taken=true}}
+        for t in s.auditConfig.tunnels {if t.id==std.text.ascii_lower_str(id) {taken=true}}
+        if !taken {return move id}
+    }
+    ""
+}
+fn swap_eligible(s:Snapshot,target:str,f:FileEvidence) -> bool {
+    let v=std.text.split(s.version,".")
+    if v.len()<2u64 || v[0]!="5" || (std.num.parse_u16(v[1]) ?? 0u16)!=2u16 {return false}
+    if s.update!=.Idle || !s.wgComponent || !inventory_known(s.inventory) || !swap_contains(s.inventory.targets,target) {return false}
+    if f.v6Default && !ipv4_only(s) {return false}
+    let check=check_tunnel(s,target,f)
+    swap_supported(check,f) && check.backupRole && unused_tunnel(s)!=""
+}
+fn swap_policy_ok(body:str,b:SwapRead,target:str) -> bool {
+    let current=""
+    let expected=false
+    let count=0u64
+    let complete=false
+    let rows=std.bytes.Bytes.new()
+    for raw in std.text.lines(body) {
+        let line=std.text.trim(raw)
+        if std.text.starts_with(line,"policy, name = ") {
+            let fields=std.text.split(line,",")
+            if fields.len()<2u64 {return false}
+            let pair=std.text.split_once(fields[1],"=") ?? return false
+            current=std.text.trim(pair.after)
+        }
+        let p=std.text.split_whitespace(line)
+        if !swap_contains(b.policies,current) {continue}
+        if line=="effective-ipv4-table" {complete=true;continue}
+        if p.len()==2u64 && p[0]=="destination:" && std.text.contains(p[1],":") {return false}
+        if p.len()==5u64 && wg_id(p[2]) {rows.push_str("$line\n");continue}
+        if p.len()!=2u64 {continue}
+        if p[0]=="destination:" {expected=p[1]=="0.0.0.0/0" || p[1]=="default" || p[1]=="::/0"}
+        if p[0]=="interface:" && expected {
+            if p[1]!=target {return false}
+            count+=1u64;expected=false
+        }
+    }
+    count==b.policies.len() && !expected && ((!complete && rows.len()==0u64) || active_routes_ok(rows.to_str() ?? return false,b,target))
+}
+fn swap_policy(mut term:RciSession,b:SwapRead,target:str,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let table=Frame {}
+    defer table.data.truncate_zeroize(0u64)
+    let e=rci_frame(mut term,"show ip route",mut table,c.id,controls,false)
+    if e!=.None {return e}
+    if !active_routes_ok(table.data.to_str() ?? return .Rejected,b,target) {return .Rejected}
+    if b.policies.len()==0u64 {return .None}
+    let frame=Frame {}
+    defer frame.data.truncate_zeroize(0u64)
+    let err=rci_frame(mut term,"show ip policy",mut frame,c.id,controls,false)
+    if err!=.None {return err}
+    if swap_policy_ok(frame.data.to_str() ?? return .Rejected,b,target) {.None} else {.Rejected}
+}
+fn v6_unchanged(before:Snapshot,now:Snapshot) -> bool {
+    if before.proof.localV6 {return now.proof.localV6 && same_stamp(before.proof.v6Stamp,now.proof.v6Stamp)}
+    !before.proof.emptyV6 || now.proof.emptyV6
+}
+fn ipv4_only(s:Snapshot) -> bool {
+    s.auditRuntime.ipv6Known && !s.auditRuntime.ipv6Default && (s.proof.emptyV6 || s.proof.localV6)
+}
+fn swap_runtime(before:Snapshot,now:Snapshot) -> bool {
+    before.model==now.model && before.version==now.version && now.update==.Idle && now.auditConfig.known && now.routeMappingKnown &&
+    now.routes==before.routes && now.auditRuntime.defaultKnown && !now.auditRuntime.defaultVpn &&
+    v6_unchanged(before,now) && now.auditRuntime.ipv6Known && !now.auditRuntime.ipv6Default && now.auditRuntime.dnsKnown &&
+    now.auditRuntime.dnsGuide==before.auditRuntime.dnsGuide && now.auditRuntime.dnsOther==before.auditRuntime.dnsOther &&
+    now.proof.hasGateway && same_stamp(before.proof.gateway,now.proof.gateway) && same_stamp(before.proof.otherDns,now.proof.otherDns)
+}
+fn swap_inverse(b:SwapRead,n:SwapRead) -> Vec<str> {
+    let plan=Vec.new<str>()
+    if n.oldPriority!=b.oldPriority {plan.push("interface ${b.old} ip global ${b.oldPriority}")}
+    if !n.oldUp {plan.push("interface ${b.old} up")}
+    for p in b.policies {if !swap_contains(n.policies,p) {plan.push("ip policy $p permit global ${b.old}${b.oldOrder}")}}
+    for item in b.before {if !swap_contains(n.before,item) {plan.push(route_move(item,b.old,false))}}
+    move plan
+}
+fn swap_restore_routes(mut term:RciSession,lines:Vec<str>,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let offset=0u64
+    while offset<lines.len() {
+        let end=std.num.min<u64>(offset+32u64,lines.len())
+        let batch=Vec.new<str>()
+        for k in offset..end {batch.push(lines[k].clone())}
+        let err=rci_routes_batch(mut term,batch,c,controls)
+        if err!=.None {return err}
+        offset=end
+    }
+    .None
+}
+fn swap_undo(mut term:RciSession,mut trace:SwapTrace,b:SwapRead,base:Snapshot,mut s:Snapshot,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let n=SwapRead {old:b.old.clone(),fresh:b.fresh.clone()}
+    let fault=swap_read(mut term,mut n,false,c,controls)
+    if fault!=.None {return fault}
+    if !swap_intact(b,n) {return .Rejected}
+    if original_ok(b,n) && !c.undo {trace.unchanged=true;s=base.clone();return .None}
+    for item in n.after {if !swap_contains(b.before,item) {return .Rejected}}
+    for p in n.migrated {if !swap_contains(b.policies,p) {return .Rejected}}
+    let add=Vec.new<str>()
+    for line in swap_inverse(b,n) {
+        if std.text.starts_with(line,"ip route ") {add.push(line.clone());continue}
+        fault=swap_command(mut term,line,c,controls)
+        if fault!=.None {return fault}
+    }
+    fault=swap_restore_routes(mut term,add,c,controls)
+    if fault!=.None {return fault}
+    // Never cut the replacement out from under a user until the old path works.
+    fault=swap_probe(mut term,b.old,c,controls)
+    if fault!=.None {return fault}
+    let restored=SwapRead {old:b.old.clone(),fresh:b.fresh.clone()}
+    fault=swap_read(mut term,mut restored,false,c,controls)
+    if fault!=.None {return fault}
+    if !swap_intact(b,restored) || !restored.oldUp || !swap_same(b.before,restored.before) ||
+        !swap_same(b.policies,restored.policies) {return .Rejected}
+    if restored.newSeen {
+        for p in restored.migrated {
+            if !swap_contains(b.policies,p) {return .Rejected}
+            fault=swap_command(mut term,"ip policy $p no permit global ${b.fresh}",c,controls)
+            if fault!=.None {return fault}
+        }
+        let remove=Vec.new<str>()
+        for item in restored.after {
+            if !swap_contains(b.before,item) {return .Rejected}
+            remove.push(route_move(item,b.fresh,true))
+        }
+        fault=swap_restore_routes(mut term,remove,c,controls)
+        if fault!=.None {return fault}
+        fault=swap_read(mut term,mut restored,false,c,controls)
+        if fault!=.None {return fault}
+        if !swap_intact(b,restored) || !restored.oldUp || !swap_same(b.before,restored.before) ||
+            !swap_same(b.policies,restored.policies) || restored.oldOrder!=b.oldOrder ||
+            restored.after.len()!=0u64 || restored.migrated.len()!=0u64 {return .Rejected}
+        fault=swap_command(mut term,"no interface ${b.fresh}",c,controls)
+        if fault!=.None {return fault}
+    }
+    fault=swap_read(mut term,mut n,false,c,controls)
+    if fault!=.None {return fault}
+    if !original_ok(b,n) {return .Rejected}
+    fault=refresh_audit(mut term,mut s,c.id,controls)
+    if fault!=.None {return fault}
+    if !same_stamp(s.stamp,n.stamp) || !swap_runtime(base,s) {return .Rejected}
+    fault=swap_policy(mut term,b,b.old,c,controls)
+    if fault!=.None {return fault}
+    if c.undo {return swap_save(mut term,n,c,controls)}
+    .None
+}
+fn swap_forward(mut term:RciSession,mut trace:SwapTrace,b:SwapRead,base:Snapshot,mut s:Snapshot,text:str,cmds:Vec<str>,c:AuthControl,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let id=b.fresh
+    let p=b.oldPriority-1u16
+    let fault=Fault.None
+    swap_report(c,.Installing,0u64,0u64,replies)
+    fault=create_tunnel(mut term,id,b.marker,c,controls)
+    if fault!=.None {return fault}
+    trace.stage="claim"
+    let claim=SwapRead {old:b.old.clone(),fresh:id.clone()}
+    fault=swap_read(mut term,mut claim,false,c,controls)
+    if fault!=.None {return fault}
+    if !swap_intact(b,claim) || !empty_claim(claim) || !claim.oldUp {return .Rejected}
+    trace.stage="profile"
+    for line in cmds {
+        trace.item+=1u64
+        fault=swap_command(mut term,line,c,controls)
+        if fault!=.None {return fault}
+    }
+    trace.stage="read-profile";trace.item=0u64
+    let n=SwapRead {old:b.old.clone(),fresh:id.clone()}
+    fault=swap_read(mut term,mut n,false,c,controls)
+    if fault!=.None {return fault}
+    let address=std.text.split(profile_value(text,"address"),"/")
+    let peer=profile_value(text,"publickey")
+    let endpoint=profile_value(text,"endpoint")
+    if !swap_intact(b,n) || !n.newSeen || !n.newUp || !n.oldUp || !n.newAllowed ||
+        !same_stamp(n.newPeer,std.crypto.sha256("wireguard peer $peer")) ||
+        n.newEndpoint!="endpoint $endpoint" || n.newAddress!="ip address ${address[0]} 255.255.255.255" ||
+        n.newAsc!=inspect_replacement_file(text).asc || !swap_same(b.before,n.before) || !swap_same(b.policies,n.policies) {return .Rejected}
+    trace.stage="probe"
+    // Probe before committing even one binding. The source interface is mandatory.
+    fault=swap_probe(mut term,id,c,controls)
+    if fault!=.None {return fault}
+    trace.stage="priority"
+    fault=swap_command(mut term,"interface $id ip global $p",c,controls)
+    if fault!=.None {return fault}
+    let total=b.before.len()*2u64
+    let index=0u64
+    for remove in [false,true] {
+        trace.stage=if remove {"remove-routes"} else {"add-routes"}
+        let offset=0u64
+        while offset<b.before.len() {
+            trace.item=offset+1u64
+            swap_report(c,.Routing,index,total,replies)
+            let end=std.num.min<u64>(offset+32u64,b.before.len())
+            let batch=Vec.new<str>()
+            for k in offset..end {batch.push(route_move(b.before[k],if remove {b.old} else {id},remove))}
+            fault=rci_routes_batch(mut term,batch,c,controls)
+            if fault!=.None {return fault}
+            index+=end-offset
+            offset=end
+        }
+        fault=swap_read(mut term,mut n,false,c,controls)
+        if fault!=.None {return fault}
+        if !swap_intact(b,n) || !swap_same(b.before,n.after) || !n.oldUp || !n.newUp ||
+            (!remove && !swap_same(b.before,n.before)) || (remove && n.before.len()!=0u64) {return .Rejected}
+        if !remove {
+            trace.stage="probe-routes"
+            fault=swap_probe(mut term,id,c,controls)
+            if fault!=.None {return fault}
+        }
+    }
+    trace.stage="policy";trace.item=0u64
+    swap_report(c,.Binding,0u64,0u64,replies)
+    for policy in b.policies {
+        fault=swap_command(mut term,"ip policy $policy permit global $id${b.oldOrder}",c,controls)
+        if fault!=.None {return fault}
+    }
+    fault=swap_read(mut term,mut n,false,c,controls)
+    if fault!=.None {return fault}
+    if !swap_intact(b,n) || n.newOrder!=b.oldOrder || !swap_same(b.policies,n.migrated) || !swap_same(b.policies,n.policies) {return .Rejected}
+    for policy in b.policies {
+        fault=swap_command(mut term,"ip policy $policy no permit global ${b.old}",c,controls)
+        if fault!=.None {return fault}
+    }
+    fault=swap_read(mut term,mut n,false,c,controls)
+    if fault!=.None {return fault}
+    if !swap_intact(b,n) || !n.newUp || !n.oldUp || n.newOrder!=b.oldOrder ||
+        !swap_same(b.policies,n.migrated) || n.policies.len()!=0u64 || !swap_same(b.before,n.after) {return .Rejected}
+    trace.stage="switch"
+    for line in ["interface ${b.old} down","interface ${b.old} no ip global","interface $id ip global ${b.oldPriority}"] {
+        fault=swap_command(mut term,line,c,controls)
+        if fault!=.None {return fault}
+    }
+    trace.stage="runtime"
+    swap_report(c,.DNS,0u64,0u64,replies)
+    fault=swap_read(mut term,mut n,false,c,controls)
+    if fault!=.None {return fault}
+    if !moved_ok(b,n) || !n.newAllowed || n.newEndpoint!="endpoint $endpoint" ||
+        n.newAddress!="ip address ${address[0]} 255.255.255.255" || !same_stamp(n.newPeer,std.crypto.sha256("wireguard peer $peer")) {return .Rejected}
+    fault=refresh_audit(mut term,mut s,c.id,controls)
+    if fault!=.None {return fault}
+    if !same_stamp(n.stamp,s.stamp) || !swap_runtime(base,s) {return .Rejected}
+    trace.stage="verify"
+    swap_report(c,.Verifying,0u64,0u64,replies)
+    fault=swap_policy(mut term,b,id,c,controls)
+    if fault!=.None {return fault}
+    trace.stage="probe-final"
+    fault=swap_probe(mut term,id,c,controls)
+    if fault!=.None {return fault}
+    trace.stage="save"
+    swap_report(c,.Saving,0u64,0u64,replies)
+    swap_save(mut term,n,c,controls)
+}
+
+fn swap_finish(c:AuthControl,step:SwapState,s:Snapshot,identity:Identity) -> AuthResult {
+    AuthResult {id:c.id,phase:.Verified,identity,serial:c.serial,swap:step,snapshot:s.clone()}
+}
+fn swap_lost(c:AuthControl,err:Fault) -> AuthResult {
+    let a=failed(c.id,err)
+    a.serial=c.serial;a.swap=.Attention
+    a.note="Состояние замены неизвестно. Проверьте роутер."
+    move a
+}
+fn swap_stop(c:AuthControl,s:Snapshot,identity:Identity,note:str) -> AuthResult {
+    let result=swap_finish(c,.Stopped,s,identity)
+    result.note=note.clone()
+    move result
+}
+fn execute_swap(mut term:RciSession,mut s:Snapshot,mut history:SwapHistory,c:AuthControl,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>,home:str) -> AuthResult needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if !c.accept || !c.apply || c.serial==0u64 || !wg_id(c.target) || identity==.Unverified {return swap_finish(c,.Stopped,s,identity)}
+    let trace=SwapTrace {}
+    let reviewed=s.stamp
+    let priorV6=s.proof.v6Stamp
+    let checkedV6=ipv4_only(s)
+    let err=refresh_audit(mut term,mut s,c.id,controls)
+    if err!=.None {return failed(c.id,err)}
+    if !same_stamp(s.stamp,reviewed) || !swap_runtime(s,s) {return swap_finish(c,.Drift,s,identity)}
+    let base=s.clone()
+    let startup=SwapRead {}
+    err=swap_read(mut term,mut startup,true,c,controls)
+    if err==.Rejected {return swap_finish(c,.Stopped,s,identity)}
+    if err!=.None {return failed(c.id,err)}
+    if !same_stamp(startup.stamp,s.stamp) {return swap_finish(c,.Drift,s,identity)}
+    if c.undo {
+        if !history.available || c.target!=history.prior.fresh || !same_stamp(s.stamp,history.installed) {return swap_finish(c,.Drift,s,identity)}
+        history.available=false
+        err=swap_undo(mut term,mut trace,history.prior,base,mut s,c,controls)
+        if err!=.None {return swap_lost(c,err)}
+        let result=swap_finish(c,.Restored,s,identity)
+        result.swapTarget=history.prior.old.clone()
+        return move result
+    }
+    if !std.path.is_abs(c.path) || !is_conf(c.path) {return swap_finish(c,.FileError,s,identity)}
+    let file=std.sys.Fs.read_regular_bounded_nofollow(c.path,512000u64) ?? return swap_finish(c,.FileError,s,identity)
+    defer file.truncate_zeroize(0u64)
+    if !same_stamp(c.digest,std.crypto.sha256(file.view_of())) {return swap_finish(c,.FileError,s,identity)}
+    let text=file.to_str() ?? return swap_finish(c,.FileError,s,identity)
+    let evidence=inspect_replacement_file(text)
+    if evidence.v6Default && !ipv4_only(s) {return swap_stop(c,s,identity,"Не подтверждён локальный режим IPv6.")}
+    if evidence.v6Default && checkedV6 && !same_stamp(priorV6,s.proof.v6Stamp) {return swap_finish(c,.Drift,s,identity)}
+    if !swap_eligible(s,c.target,evidence) {return swap_finish(c,.Stopped,s,identity)}
+    let dest=unused_tunnel(s)
+    let cmds=profile_commands(text,dest) ?? return swap_finish(c,.FileError,s,identity)
+    let b=SwapRead {old:c.target.clone(),fresh:dest.clone()}
+    err=swap_read(mut term,mut b,false,c,controls)
+    if err!=.None {return failed(c.id,err)}
+    b.marker="Cascade-${std.sys.Clock.now()}"
+    let check=check_tunnel(s,c.target,evidence)
+    if !same_stamp(b.stamp,s.stamp) || b.bad || b.newSeen || !b.oldSeen || !b.oldUp || b.oldPriority<2u16 ||
+        b.before.len()!=check.routes || b.after.len()!=0u64 || b.policies.len()!=check.policies ||
+        b.migrated.len()!=0u64 || b.policies.len()>1u64 {return swap_stop(c,s,identity,"У VPN есть неподдерживаемые привязки.")}
+    err=swap_policy(mut term,b,b.old,c,controls)
+    if err==.Rejected {return swap_stop(c,s,identity,"Активные маршруты не совпали с политикой VPN.")}
+    if err==.None {err=swap_probe(mut term,b.old,c,controls)}
+    if err==.Rejected {return swap_stop(c,s,identity,"Старый VPN не ответил. Замена отменена.")}
+    if err!=.None {return failed(c.id,err)}
+    let path=if c.backup {"$home/.cascade-profile-${std.os.current_pid()}-${std.sys.Clock.now()}.txt"} else {""}
+    if c.backup && (home=="" || !swap_backup(path,b)) {return swap_finish(c,.BackupError,s,identity)}
+    let gate=SwapRead {}
+    err=swap_read(mut term,mut gate,false,c,controls)
+    if err!=.None {return failed(c.id,err)}
+    if !same_stamp(gate.stamp,b.stamp) {return swap_finish(c,.Drift,s,identity)}
+    history=SwapHistory {}
+    term.swapCode=0u64
+    err=swap_forward(mut term,mut trace,b,base,mut s,text,cmds,c,replies,controls)
+    trace.code=term.swapCode
+    swap_debug(home,trace,err,if err==.None {"saved"} else {"unconfirmed"})
+    if err==.None {
+        history=SwapHistory {available:true,prior:move b,installed:s.stamp}
+        let result=swap_finish(c,.Applied,s,identity)
+        result.swapTarget=dest.clone();result.backupPath=path.clone()
+        return move result
+    }
+    if term.saveGoal is .Some(goal) {
+        // Keep the inverse in the session, inaccessible until exact readback.
+        term.saveTarget=dest.clone()
+        history=SwapHistory {available:true,prior:move b,installed:goal}
+        let lost=swap_lost(c,if err==.Rejected {.Unexpected} else {err})
+        lost.backupPath=path.clone()
+        return move lost
+    }
+    // Transport loss is not a negative acknowledgement. Do not retry on a
+    // lost RCI session, nor undo an indeterminate asynchronous save.
+    if err!=.Rejected {let lost=swap_lost(c,err);lost.backupPath=path.clone();return move lost}
+    swap_report(c,.Undoing,0u64,0u64,replies)
+    let reason=err
+    err=swap_undo(mut term,mut trace,b,base,mut s,c,controls)
+    if err!=.None {swap_debug(home,trace,reason,"rollback-unverified");return swap_lost(c,err)}
+    swap_debug(home,trace,reason,if trace.unchanged {"unchanged"} else {"restored"})
+    let result=swap_finish(c,if trace.unchanged {.Stopped} else {.Restored},s,identity)
+    let detail=swap_why(trace)
+    result.note=if trace.unchanged {"$detail Без изменений."} else {"$detail Старый VPN восстановлен."}
+    result.backupPath=path.clone();result.swapTarget=b.old.clone()
+    move result
+}

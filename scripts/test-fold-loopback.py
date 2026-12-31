@@ -57,9 +57,10 @@ class Local(Panel):
 with HTTPServer(('127.0.0.1',0),Local) as server,tempfile.TemporaryDirectory() as d:
     server.refusals=server.flashed=False
     server.round=server.calls=1
+    server.batches=[]
     server.routes,server.saved,server.adds,server.undos,server.commits,server.calls_log=[],[],[],[],[],[]
     dst=Path(d)
-    for file in [*ROOT.glob('*.blood'),ROOT/'package.lock']:shutil.copyfile(file,dst/file.name)
+    for file in [ROOT/'package.blood', *(ROOT/'src').rglob('*.blood'),ROOT/'package.lock']:shutil.copyfile(file,dst/file.name)
     (dst/'assets').mkdir()
     shutil.copyfile(ROOT/'assets/cascade.ico',dst/'assets/cascade.ico')
     (dst/'packaging').mkdir()

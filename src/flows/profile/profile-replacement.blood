@@ -1,0 +1,264 @@
+namespace cascade
+
+fn replacing(s:State) -> bool {
+    s.stage==.Connection && s.work.intent==.Replace && s.work.previewReplacement>0u64 && s.work.previewReplacement<7u64
+}
+
+// Shared absolute sample for both views of the same key.
+fn key_sample(w:Work) -> u64 {
+    if w.keyTurn>0u64 {176u64+w.keyTurn} else {(176.0*w.keyDepth+0.5).to_u64()}
+}
+
+fn replacement_tick(mut s:State,now:u64) {
+    if !s.visualPreview || s.stage!=.Connection || s.work.intent!=.Replace || s.work.previewReplacement==0u64 {return}
+    if s.work.replacementStart==0u64 {s.work.replacementStart=now}
+    let elapsed=now-s.work.replacementStart
+    s.work.previewReplacement=std.num.min<u64>(7u64,1u64+elapsed/1100000000u64)
+    s.work.profilePercent=std.num.min<u64>(100u64,elapsed/66000000u64)
+    // Seat before the VPN result. Rotate once and hold the final pose.
+    s.work.keyDepth=smooth_unit(elapsed.to_f32()/6410000000.0)
+    if s.work.previewReplacement==7u64 {
+        s.work.keyTurn=(48.0*smooth_unit((elapsed-6600000000u64).to_f32()/920000000.0)+0.5).to_u64()
+    }
+}
+
+// Match the camera in profile-solid.cpp. World X is the plug axis.
+fn lock_project(x:f32,y:f32,z:f32,q:f32) -> ui.canvas.Pt {
+    let a=0.56-0.085*q
+    let e=0.13+0.23*q
+    let r=0.455-0.235*q
+    let u=x*std.f32.cos(a)+y*std.f32.sin(a)
+    let w=(y*std.f32.cos(a)-x*std.f32.sin(a))*std.f32.sin(e)-z*std.f32.cos(e)
+    ui.canvas.Pt.new(246.0+u*std.f32.cos(r)-w*std.f32.sin(r),180.0+u*std.f32.sin(r)+w*std.f32.cos(r))
+}
+
+fn key_offset(advance:f32) -> ui.canvas.Pt {
+    let pt=lock_project(advance,0.0,0.0,0.0)
+    let origin=lock_project(0.0,0.0,0.0,0.0)
+    ui.canvas.Pt.new(pt.x-origin.x,15.0+pt.y-origin.y)
+}
+
+fn draw_replacement(s:State,mut v:ui.View<Msg>) {
+    let first=setup_screen(s)
+    let travel=if first {1.0} else {s.flight.p}
+    let appear=ramp_key(travel,0.29,0.72)
+    let rail=ramp_key(travel,0.4,0.8)
+    let textFade=v.style(ui.Style {opacity:ramp_key(travel,0.34,0.66)})
+    let panelFade=v.style(ui.Style {opacity:ramp_key(travel,0.48,0.83)})
+    let leads=v.style(ui.Style {opacity:ramp_key(travel,0.66,0.8)})
+    let labelsFade=v.style(ui.Style {opacity:ramp_key(travel,0.81,1.0)})
+    let p=s.profile
+    let selected=p.selectedName!="" && p.kind!=.Unselected
+    let busy=s.profileBusy
+    let inlineReady=selected && !busy && p.evidence.scanned && s.device.plan.target==s.work.target && s.device.plan.session==s.device.authRequest
+    let check=s.device.plan.check
+    let config=s.device.snapshot.auditConfig
+    let step=s.work.previewReplacement
+    let done=step==7u64
+    let current=if first {if s.work.swap!=.Idle {38.0+s.first.phase.to_f32()*43.0} else if selected {103.0} else {0.0}} else if step==0u64 {0.0} else {180.5+std.num.min<f32>(5.0,step.to_f32()-1.0)*35.0}
+    let cursor=v.spring("replace-position",current,motion.Token {enter:motion.Spring {duration:0.36,bounce:0.0},exit:motion.Spring {duration:0.3,bounce:0.0}})
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let dim=ui.Color.srgb(162u8,157u8,150u8,1.0)
+    let mono=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(13.0,ui.FACE_MONO)})
+    let hint=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let small=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(11.0,ui.FACE_MONO)})
+    let accent=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(14.0,ui.FACE_MONO)})
+    let heading=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(if first {29.0} else {30.0},ui.FACE_SEMIBOLD)})
+    let title=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(19.0,ui.FACE_SEMIBOLD)})
+    let line=v.style(ui.Style {bg:.Some(ui.Color.srgb(68u8,64u8,59u8,1.0))})
+    let mark=v.style(ui.Style {bg:.Some(red)})
+    let format=if p.kind==.Amnezia {"AmneziaWG"} else {"WireGuard"}
+    let hovered=!s.flight.active && v.hover_within(v.scope_id().child("replacement").child("art").child("mechanism"))
+    let distance=unit(v.spring("profile-insert",if selected && !s.flight.active {1.0} else if hovered {0.12} else {0.0},motion.Token {enter:motion.Spring {duration:0.72,bounce:0.0},exit:motion.Spring {duration:0.44,bounce:0.0}}))
+    let sample=key_sample(s.work)
+    let moving=sample>0u64 && !s.profileSolid.is_none()
+    let depth=if moving {std.num.min<u64>(sample,176u64).to_f32()/176.0} else {0.0}
+    let q=if moving {s.work.keyTurn.to_f32()/48.0} else {0.0}
+    let advance=if moving {48.0+148.0*depth} else if s.flight.active && selected {48.0*ramp_key(travel,0.82,1.0)} else {48.0*distance}
+    let pos=key_offset(advance)
+    let angle=q*1.57079633
+    let co=std.f32.cos(angle)
+    let sn=std.f32.sin(angle)
+    let point=lock_project(-232.0+advance,10.0*co-23.0*sn,10.0*sn+23.0*co,q)
+    let elbow=122.0+advance*0.86
+    let mount=lock_project(-1.0,-29.0,-48.0,q)
+    let clip=v.style(ui.Style {clip_children:true})
+    v.row("replacement",ui.Box {h:.Fixed(406.0)}) {mut v=>
+        v.col("art",ui.Box {w:.Fixed(427.0),h:.Fill}) {mut v=>
+            v.row("title",ui.Box {h:.Fixed(39.0),style:textFade,align:.Center}) {mut v=>v.text("label",if first {first_title(s)} else if done {"Профиль заменён"} else if s.work.swap==.Undoing {"Откатываем замену"} else if step>0u64 {"Заменяем профиль"} else {"Заменить профиль"},heading)}
+            v.row("subtitle",ui.Box {h:.Fixed(27.0),style:textFade,align:.Center}) {mut v=>
+                v.text("label",if first {first_help(s)} else if !s.visualPreview && s.work.swap!=.Idle {swap_message(s)} else if done {"VPN работает. Настройки сохранены."} else if step>0u64 {"Связь может ненадолго прерваться."} else if inlineReady {if s.device.plan.stage==.WaitingForUpdate {"Дождитесь обновления роутера."} else {swap_message(s)}} else if selected {"Профиль выбран."} else {"Понадобится .conf от вашего VPN-сервиса."},mono)
+            }
+            v.stack("mechanism",ui.Box {w:.Fixed(427.0),h:.Fixed(340.0),style:clip}) {mut v=>
+                if !s.flight.active && !busy && step==0u64 && (!first || (s.work.swap==.Idle && !s.first.exceptions)) {v.on_click(.BrowseProfile);v.describe_click_label("Выбрать файл профиля")}
+                if moving {
+                    flash_image(mut v,"cylinder",s.profileSolid,28.0,39.0,396.0,256.0,1.0)
+                } else {
+                    if appear>=1.0 {flash_image(mut v,"lock",s.profileLock,0.0,15.0,424.0,304.0,1.0)}
+                    v.canvas_styled("axis",ui.Size {w:427.0,h:340.0},leads) {mut c,_=>
+                        for i in 0u64..7u64 {
+                            let x=-45.0+i.to_f32()*6.0
+                            if x>advance-49.0 {c.line(lock_project(x,0.0,0.0,0.0),lock_project(x+2.3,0.0,0.0,0.0),ui.canvas.StrokeStyle {width:0.85,ink:red})}
+                        }
+                    }
+                    if !s.flight.active {flash_image(mut v,"key",s.profileKey,pos.x,pos.y,424.0,304.0,1.0)}
+                }
+                if step>0u64 || (first && s.work.swap!=.Idle && s.work.swap!=.Undoing && s.work.swap!=.Restored && s.work.reconnect is .None) {draw_install_percent(mut v,s.work.profilePercent,338.0,1.0)}
+                v.canvas_styled("leaders",ui.Size {w:427.0,h:340.0},leads) {mut c,_=>
+                    key_leader(mut c,point,elbow,32.0,elbow+97.0,red,travel)
+                    key_leader(mut c,mount,151.0,246.0,0.0,ink,travel)
+                }
+                v.col("source",ui.Box {pad:ui.Insets {left:elbow+5.0,top:11.0,specified:true},gap:10.0,style:labelsFade}) {mut v=>
+                    v.text("extension",".CONF",accent)
+                    v.text("label","Новый профиль",small)
+                }
+                v.col("target",ui.Box {w:.Fixed(180.0),pad:ui.Insets {left:0.0,top:226.0,specified:true},gap:10.0,style:labelsFade}) {mut v=>
+                    v.text("name",if first {"Wireguard0"} else {s.work.target.clone()},mono)
+                    v.text("label","Подключение",small)
+                }
+            }
+        }
+        v.stack("rail",ui.Box {w:.Fixed(2.0),h:.Fill,pad:ui.Insets {top:203.0*(1.0-rail),specified:true}}) {mut v=>
+            v.rect("line",ui.Box {w:.Fixed(1.0),h:.Fixed(406.0*rail),style:line})
+            v.col("position",ui.Box {pad:ui.Insets {top:(12.0+cursor)*rail,specified:true}}) {mut v=>v.rect("tick",ui.Box {w:.Fixed(2.0),h:.Fixed(16.0*rail),style:mark})}
+        }
+        v.rect("gutter",ui.Box {w:.Fixed(16.0)})
+        if first {first_panel(s,mut v)} else {v.col("summary",ui.Box {h:.Fill,style:panelFade}) {mut v=>
+            v.row("heading",ui.Box {h:.Fixed(40.0),align:.Center}) {mut v=>
+                v.text("title","ФАЙЛ ПРОФИЛЯ",mono)
+                v.space()
+                if selected {v.text("ok",if p.evidence.malformed || p.evidence.unsupported || p.evidence.peers>1u64 {"!"} else {"✓"},accent)} else if !s.visualPreview {
+                    v.row("recent",ui.Box {h:.Fixed(30.0),align:.Center}) {mut v=>v.on_click(.RecentProfile);v.text("label","Найти в Загрузках ↗",hint)}
+                } else {v.text("shortcut",if std.os.macos() {"⌘ O"} else {"Ctrl + O"},hint)}
+            }
+            v.rect("rule",ui.Box {h:.Fixed(1.0),style:line})
+            let pick=v.style(ui.Style {hover_bg:.Some(ui.Color.srgb(19u8,18u8,17u8,1.0))})
+            v.col("file",ui.Box {h:.Fixed(98.0),justify:.Center,gap:9.0,style:if step==0u64 {pick} else {clip}}) {mut v=>
+                if !s.flight.active && !busy && step==0u64 && (!first || (s.work.swap==.Idle && !s.first.exceptions)) {v.on_click(.BrowseProfile)}
+                v.text_box("name",if busy {"Проверяем файл…"} else if selected {profile_short(p.selectedName,26u64)} else if p.error!="" {"Проверьте файл"} else {"WireGuard / AmneziaWG"},.Fill,.Hug,title)
+                if p.error!="" {v.text_box("error",p.error,.Fill,.Hug,accent)}
+                else if selected {
+                    v.row("details",ui.Box {h:.Fixed(18.0),align:.Center}) {mut v=>
+                        v.text("format",format,hint);if step==0u64 {v.space();v.text("change","Выбрать другой  →",mono)}
+                    }
+                } else {v.text("help","Формат определится автоматически.",hint)}
+            }
+            v.row("note",ui.Box {h:.Fixed(38.0),align:.Center}) {mut v=>
+                v.text("text",if done {"ЗАМЕНА ЗАВЕРШЕНА"} else if s.work.swap==.Undoing {"ВОССТАНОВЛЕНИЕ"} else if step>0u64 {"ХОД ЗАМЕНЫ"} else {"АВТОМАТИЧЕСКИ"},mono)
+            }
+            v.rect("rule-status",ui.Box {h:.Fixed(1.0),style:line})
+            v.rect("gap",ui.Box {h:.Fixed(5.0)})
+            let labels=["РЕЗЕРВНАЯ КОПИЯ","ПРОФИЛЬ","МАРШРУТЫ","СЕТИ И УСТРОЙСТВА","DNS","СВЯЗЬ ЧЕРЕЗ VPN"]
+            let active=["СОЗДАЁМ…","МЕНЯЕМ…","ПЕРЕНОСИМ…","ПОДКЛЮЧАЕМ…","ПРОВЕРЯЕМ…","ПРОВЕРЯЕМ…"]
+            let results=["СОЗДАНА","УСТАНОВЛЕН","ПЕРЕНЕСЕНЫ","ПРИВЯЗАНЫ","СОХРАНЁН","ЕСТЬ"]
+            let initial=["—",inline_profile_status(check,p.evidence),
+                if !check.known || check.uncertain {"НЕИЗВЕСТНО"} else if check.overlapServer {"КОНФЛИКТ"} else if check.missing>0u64 && !p.evidence.malformed {"ВНЕ VPN · ${check.missing}"} else {"${check.routes}"},
+                if check.known {"ПРИВЯЗОК · ${check.bindings}"} else {"—"},
+                if config.known {"IPv4 · ${config.manualGuide.len()+config.manualOther}"} else {"—"},"—"]
+            for i in 0u64..6u64 {
+                let finished=step>i+1u64 && (i!=0u64 || s.work.backup)
+                let value=if s.work.swap==.Undoing {"—"} else if i==0u64 && !s.work.backup {"ПРОПУСК"} else if finished {results[i]} else if step==i+1u64 {active[i]} else if inlineReady && step==0u64 {initial[i]} else {"—"}
+                let lag=i.to_f32()*0.035
+                let a=ramp_key(travel,0.52+lag,0.808+lag)
+                let reveal=v.style(ui.Style {opacity:a})
+                v.row("status-$i",ui.Box {h:.Fixed(35.0),pad:ui.Insets {left:(1.0-a)*10.0,specified:true},style:reveal}) {mut v=>
+                if i==0u64 && step==0u64 {
+                    v.row("backup-toggle",ui.Box {w:.Fixed(331.0),h:.Fixed(35.0),style:pick}) {mut v=>
+                        if !s.flight.active && !busy {v.on_click(.ToggleBackup)}
+                        status_row(mut v,"check-0","01",labels[i],if s.work.backup {"[×] ВКЛ"} else {"[ ] ВЫКЛ"},1.0,false,331.0)
+                    }
+                } else {status_row(mut v,"check-$i","0${i+1u64}",labels[i],value,1.0,finished,331.0)}
+                }
+            }
+        }
+        }
+    }
+}
+
+test "replace profile keeps the key and action on the wizard grid" {
+    let s=State {visualPreview:true,device:preview_device(),stage:.Choice,profileKey:ui.ImageId {raw:1u32},profileLock:ui.ImageId {raw:2u32}}
+    choose_task(mut s,.Replace)
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let body=ui.Id.root().child("window-frame").child("root").child("body")
+    let sheet=body.child("network").child("replacement")
+    for mode in 0u64..3u64 {
+        if mode==1u64 {s.profile.error="В файле нет профиля WireGuard / AmneziaWG."}
+        if mode==2u64 {s.profile=ProfilePicker {selectedName:"Тестовый профиль с достаточно длинным именем.conf",kind:.Amnezia}}
+        scene.invalidate()
+        let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        let bar=scene.rect_of(sheet.child("rail")) ?? fail std.NotFound {}
+        let panel=scene.rect_of(sheet.child("summary")) ?? fail std.NotFound {}
+        let foot=scene.rect_of(body.child("footer").child("action")) ?? fail std.NotFound {}
+        let note=scene.rect_of(sheet.child("summary").child("note")) ?? fail std.NotFound {}
+        assert bar.x==459.0 && bar.h==406.0 && panel.x==477.0 && panel.w==331.0
+        assert note.y+note.h<foot.y && foot.w==208.0 && foot.h==48.0
+        assert can_continue(s)==(mode==2u64)
+    }
+}
+
+test "replace runs inline only in preview and ignores duplicate actions" {
+    let s=State {visualPreview:true,device:preview_device(),stage:.Choice}
+    choose_task(mut s,.Replace)
+    s.profile=ProfilePicker {selectedName:"sample.conf",kind:.Amnezia}
+    s.visualPreview=false
+    assert !can_continue(s)
+    s.visualPreview=true
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert replacing(s) && s.stage==.Connection && !can_continue(s)
+    replacement_tick(mut s,100u64)
+    replacement_tick(mut s,2200000100u64)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.BrowseProfile,ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    assert s.work.previewReplacement==3u64 && !s.profileBusy && s.stage==.Connection
+    replacement_tick(mut s,6600000100u64)
+    assert !replacing(s) && can_continue(s)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert meter_screen(s) && s.stage==.Connection && s.work.swap==.Applied && s.visualPreview
+    assert s.profile.pending is .None && s.meterSerial==0u64
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage==.Choice && s.profile.selectedName=="" && s.work.previewReplacement==0u64
+}
+
+test "key seats before VPN success and turns once after it" {
+    let s=State {visualPreview:true,device:preview_device(),stage:.Choice}
+    choose_task(mut s,.Replace)
+    s.profile=ProfilePicker {selectedName:"sample.conf",kind:.Amnezia}
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    replacement_tick(mut s,100u64)
+    assert s.work.keyDepth==0.0 && s.work.keyTurn==0u64
+    replacement_tick(mut s,3205000100u64)
+    assert s.work.keyDepth>0.49 && s.work.keyDepth<0.51 && s.work.keyTurn==0u64
+    replacement_tick(mut s,6500000100u64)
+    assert s.work.profilePercent==98u64 && s.work.keyDepth==1.0 && s.work.keyTurn==0u64 && replacing(s)
+    replacement_tick(mut s,7060000100u64)
+    assert s.work.profilePercent==100u64 && s.work.previewReplacement==7u64 && s.work.keyTurn==24u64
+    replacement_tick(mut s,9000000100u64)
+    assert s.work.keyTurn==48u64 && can_continue(s)
+}
+
+test "one sample drives blade, cutaway and turning plug across frame skips" {
+    let w=Work {}
+    assert key_sample(w)==0u64
+    for i in 0u64..177u64 {
+        w.keyDepth=i.to_f32()/176.0
+        assert key_sample(w)==i
+        assert key_sample(w)/15u64<15u64 && (i%15u64+1u64)*912384u64<=13685760u64
+    }
+    for i in 1u64..49u64 {
+        w.keyTurn=i
+        assert key_sample(w)==176u64+i
+        assert key_sample(w)/15u64<15u64 && (key_sample(w)%15u64+1u64)*912384u64<=13685760u64
+    }
+}
+
+test "the selected blade and the first insertion frame share the keyway axis" {
+    let offset=key_offset(48.0)
+    let tip=lock_project(-51.0,0.0,0.0,0.0)
+    let contact=lock_project(-3.0,0.0,0.0,0.0)
+    let x=tip.x+offset.x-contact.x
+    let y=tip.y-15.0+offset.y-contact.y
+    assert x> -0.01 && x<0.01 && y> -0.01 && y<0.01
+}

@@ -1,0 +1,184 @@
+namespace cascade
+test "profile handoff accepts explicit single local file and never applies" {
+    provide {std.sys.Host,ui.desktop.Host.Memory} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let downloads=dir.join("Downloads")?
+        std.sys.Fs.make_dir_all(downloads)?
+        let path=std.path.join(downloads,"latest.CONF")
+        let input="[Interface]\nPrivateKey = ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ=\nAddress=192.0.2.49/32\n[Peer]\nPublicKey=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ=\nEndpoint=203.0.113.1:51820\nAllowedIPs=0.0.0.0/0\n"
+        std.sys.Fs.write_atomic(path,input)?
+        let p=ProfilePicker {home:dir.path()}
+        recent_profile(mut p)
+        assert p.selectedName=="latest.CONF" && p.evidence.compilable
+        std.sys.Fs.write_atomic(std.path.join(downloads,"another.conf"),input)?
+        let other=ProfilePicker {home:dir.path()}
+        recent_profile(mut other)
+        assert other.selectedName=="" && other.error!=""
+        let s=State {}
+        receive_document(mut s,"file:///fake.conf")
+        assert s.incoming==""
+        receive_document(mut s,path)
+        assert s.incoming==path && !s.profileBusy
+        s.stage=.Connection
+        receive_document(mut s,"")
+        assert s.profileBusy && s.incoming==""
+        if profile_job(mut s) is .Some(job) {
+            execute_profile_job(mut job)
+            accept_profile(mut s,move job)
+        } else {assert false}
+        assert s.profile.selectedPath==path && s.work.swap==.Idle
+        s.work.swap=.Installing
+        receive_document(mut s,path)
+        assert !s.profileBusy && s.incoming==""
+        s.visualPreview=true;s.work.swap=.Idle
+        receive_document(mut s,path)
+        assert !s.profileBusy && s.incoming==""
+    }
+}
+
+test "tunnel labels status and static route counts stay tied to interface ids" {
+    let a="{\"id\":\"Wireguard1\",\"type\":\"Wireguard\",\"state\":\"up\",\"description\":\"Домашний VPN\",\"connected\":true}"
+    let b="{\"id\":\"Wireguard2\",\"type\":\"Wireguard\",\"state\":\"up\",\"description\":\"bad\\nid: Wireguard9\",\"connected\":false}"
+    if rd_reply(.Interfaces,"[$a,$b]") is .Interfaces {inventory,..} {
+        assert inventory.details.len()==2u64
+        assert inventory.details[0].label=="Домашний VPN" && inventory.details[0].link=="В сети"
+        assert inventory.details[1].label=="" && inventory.details[1].link=="Отключён"
+    } else {assert false}
+    let scan=RouteScan {}
+    route_line(mut scan,"ip route 192.0.2.1 Wireguard1 auto")
+    let snap=Snapshot {routeRecords:move scan.records,routes:1u64,routeMappingKnown:true}
+    assert tunnel_routes(snap,"Wireguard1")=="Маршруты · 1"
+    assert tunnel_routes(snap,"Wireguard2")=="Маршруты · 0"
+    snap.routeMappingKnown=false
+    assert tunnel_routes(snap,"Wireguard2")=="Маршруты · —"
+}
+test "exit measurement needs same connection country active route and tunnel traffic" {
+    let bridge="{\"Bridge0\":{\"id\":\"Bridge0\",\"address\":\"192.0.2.1\",\"state\":\"up\"}}"
+    assert exit_bridge(bridge,"192.0.2.1") && !exit_bridge(bridge,"192.0.2.2")
+    let route="default 192.0.2.1 ISP U 10"
+    let ip="192.0.2.5"
+    assert !exit_table(route,ip,"Wireguard0",false)
+    assert exit_table("$route\n$ip/32 0.0.0.0 Wireguard0 U 1",ip,"Wireguard0",false)
+    assert !exit_table("$route\n$ip/32 0.0.0.0 ISP U 1",ip,"Wireguard0",true)
+    let a=ExitCounters {rx:11u64,tx:22u64}
+    let b=ExitCounters {rx:2199000u64,tx:61002u64}
+    let trace="colo=AMS\nloc=DE\nTRACE $ip 38645 200\n"
+    let ok="SAMPLE $ip 38645 200 0 2097152 0.021 0.221"
+    assert exit_result("$trace$ok",ip,a,b) is .Some(ExitSample {country:"DE",mbps:839u64,latency:21u64,..})
+    assert exit_result("$trace$ok",ip,a,a) is .None
+    assert exit_result("colo=AMS\nTRACE $ip 38645 200\n$ok",ip,a,b) is .None
+    assert exit_result("${trace}SAMPLE $ip 38645 200 1 2097152 0.1 0.2",ip,a,b) is .None
+    assert exit_result("${trace}SAMPLE $ip 38646 200 0 2097152 0.1 0.2",ip,a,b) is .None
+}
+
+
+test "native final meter starts once after setup and ignores stale proof" {
+    let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+    let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+    let returns = std.sync.Channel.new<ProfileJob>(0u64)
+    let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+    let authresults = std.sync.Channel.new<AuthResult>(0u64)
+    let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+    let s=State {stage:.Connection,device:Device {authRequest:7u64,identity:.Remembered,authPhase:.Verified},work:Work {intent:.Initial,target:"Wireguard0",swap:.Applied},first:FirstUI {returning:true}}
+    s.earth.active=true
+    request_exit_meter(mut s,authcontrols,false)
+    s.earth.active=false;s.work.swap=.Preparing
+    request_exit_meter(mut s,authcontrols,false)
+    s.work.swap=.Applied;s.visualPreview=true;s.first.preview=true
+    request_exit_meter(mut s,authcontrols,false)
+    assert authcontrols.try_recv() is .Err(_) && s.first.sample.phase==.Idle
+    s.visualPreview=false;s.first.preview=false
+    request_exit_meter(mut s,authcontrols,false)
+    assert authcontrols.try_recv() is .Ok(AuthControl {meter:1u64,id:7u64,apply:false,target:"Wireguard0",..})
+    assert s.first.sample.phase==.Checking && !meter_ready(s)
+    request_exit_meter(mut s,authcontrols,false)
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let id=ui.Id.root().child("window-frame").child("root").child("welcome").child("success").child("footer").child("again")
+    let rect=scene.rect_of(id) ?? ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    assert rect.x==600.0 && rect.w==208.0 && rect.y==552.0 && rect.h==48.0
+    assert authcontrols.try_recv() is .Err(_)
+    let x=rect.x+rect.w-20.0
+    let y=rect.y+11.0
+    let _=on(mut s,.MeasureExit,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    assert authcontrols.try_recv() is .Err(_)
+    let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,meter:2u64,sample:ExitSample {phase:.Measured,country:"DE"}})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    assert s.first.sample.phase==.Checking
+    let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,meter:1u64,sample:ExitSample {phase:.Unknown}})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    assert s.first.sample.phase==.Unknown && s.first.sample.country==""
+    request_exit_meter(mut s,authcontrols,false)
+    assert authcontrols.try_recv() is .Err(_) && meter_ready(s)
+    scene.invalidate()
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    for ev in [ui.Input.Down {x,y},.Up {x,y}] {
+        scene.input_with(mut s,ev,draw,{mut state,move msg,move cmds=>on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)})
+    }
+    assert authcontrols.try_recv() is .Ok(AuthControl {meter:2u64,id:7u64,apply:false,target:"Wireguard0",..})
+    let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,meter:2u64,sample:ExitSample {phase:.Measured,country:"DE"}})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    request_exit_meter(mut s,authcontrols,false)
+    assert s.first.sample.phase==.Measured && meter_ready(s) && authcontrols.try_recv() is .Err(_)
+    assert s.first.meterAttempt==1u64
+    // Preview is a separate launch, with its own replay counter.
+    s.visualPreview=true;s.first=FirstUI {preview:true,returning:true,meterStart:0.0};s.earth.idle=8000.0
+    scene.invalidate()
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    for ev in [ui.Input.Down {x,y},.Up {x,y}] {
+        scene.input_with(mut s,ev,draw,{mut state,move msg,move cmds=>preview_reduce(mut state,move msg,move cmds)})
+    }
+    assert s.first.meterAttempt==1u64 && !meter_ready(s) && authcontrols.try_recv() is .Err(_)
+    scene.invalidate()
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    for ev in [ui.Input.Down {x:136.0,y:576.0},.Up {x:136.0,y:576.0}] {
+        scene.input_with(mut s,ev,draw,{mut state,move msg,move cmds=>preview_reduce(mut state,move msg,move cmds)})
+    }
+    assert s.stage==.Choice && !s.first.returning && authcontrols.try_recv() is .Err(_)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move authcontrols)
+}
+
+test "Done leaves only the dedicated speed window and keeps the router menu authenticated" {
+    let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+    let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+    let returns = std.sync.Channel.new<ProfileJob>(0u64)
+    let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+    let authresults = std.sync.Channel.new<AuthResult>(0u64)
+    let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+    for mode in ["network","menu","setup","replacement"] {
+        let local=mode=="network"
+        let meter=local || mode=="menu"
+        let s=State {stage:if local {.Welcome} else if meter {.Choice} else {.Connection},
+            first:FirstUI {networkOnly:local,standalone:meter,returning:true},
+            work:Work {intent:if mode=="replacement" {.Replace} else {.Initial},swap:if meter {.Idle} else {.Applied}}}
+        if !local {s.device=preview_device();s.device.authRequest=7u64}
+        s.earth.ready=true
+        s.first.sample.phase=if local {.Busy} else {.Measured}
+        let scene=ui.Scene.new<Msg>(840.0,620.0)
+        let shell=ui.FakeShell {}
+        let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        for ev in [ui.Input.Down {x:136.0,y:576.0},.Up {x:136.0,y:576.0}] {
+            scene.input_with(mut s,ev,draw,{mut state,move msg,move cmds=>on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)})
+        }
+        if local {assert s.first.closeWindow && s.first.networkOnly}
+        else {assert !s.first.closeWindow && s.stage==.Choice && !at_home(s) && s.device.authRequest==7u64 && s.device.authPhase==.Verified}
+        assert requests.try_recv() is .Err(.Empty) && authjobs.try_recv() is .Err(.Empty) && authcontrols.try_recv() is .Err(.Empty)
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move authcontrols)
+}

@@ -1,0 +1,134 @@
+namespace cascade
+
+// Only the RCI worker constructs these commands, from a re-read, pinned file.
+// No user-supplied line is ever forwarded to the CLI.
+fn asc_field(k:str) -> bool {
+    for name in ["jc","jmin","jmax","s1","s2","s3","s4","h1","h2","h3","h4","i1","i2","i3","i4","i5","headerprotectionkey","contentpaddingaddition","rekeyaftertime","rekeytimeout","rejectaftertime","keepalivetimeout","maxhandshakeattempts","randomtrailers","disablecookies"] {
+        if name==k {return true}
+    }
+    false
+}
+fn profile_value(text:str,key:str) -> str {
+    for raw in std.text.lines(text) {
+        let line=std.text.trim(raw)
+        if std.text.starts_with(line,"#") || std.text.starts_with(line,";") {continue}
+        let pair=std.text.split_once(line,"=") ?? continue
+        if std.text.ascii_lower_str(std.text.trim(pair.before))!=key {continue}
+        let v=std.text.split_once(pair.after,"#") ?? return std.text.trim(pair.after)
+        return std.text.trim(v.before)
+    }
+    ""
+}
+fn bounded_number(t:str) -> bool {
+    let n=std.num.parse_u32(t) ?? return false
+    t=="$n"
+}
+fn asc_range(t:str) -> Option<str> {
+    if bounded_number(t) {return .Some("$t $t")}
+    let v=std.text.split_once(t,"-") ?? return .None
+    let a=std.num.parse_u32(v.before) ?? return .None
+    let b=std.num.parse_u32(v.after) ?? return .None
+    if a>b {return .None}
+    .Some("$a $b")
+}
+fn signature_safe(t:str) -> bool {
+    if t.len()>1024u64 {return false}
+    for b in std.bytes.of_str(t).view_of() {
+        if !(b==32u8 || b==60u8 || b==62u8 || (b>=48u8 && b<=57u8) || (b>=65u8 && b<=90u8) || (b>=97u8 && b<=122u8)) {return false}
+    }
+    true
+}
+fn asc_args(text:str) -> Option<str> {
+    let args=""
+    for k in ["jc","jmin","jmax","s1","s2","h1","h2","h3","h4"] {
+        let v=profile_value(text,k)
+        if !bounded_number(v) && (!std.text.starts_with(k,"h") || asc_range(v) is .None) {return .None}
+        if std.text.starts_with(k,"h") && !bounded_number(v) {
+            let pair=asc_range(v) ?? return .None
+            if std.text.replace(pair," ","-")!=v {return .None}
+        }
+        args=if args=="" {v.clone()} else {"$args $v"}
+    }
+    let extended=false
+    for k in ["headerprotectionkey","contentpaddingaddition","rekeyaftertime","rekeytimeout","rejectaftertime","keepalivetimeout","maxhandshakeattempts","randomtrailers","disablecookies"] {
+        if profile_value(text,k)!="" {extended=true}
+    }
+    let signatures=""
+    let extra=extended
+    for k in ["i1","i2","i3","i4","i5"] {
+        let v=profile_value(text,k)
+        if !signature_safe(v) {return .None}
+        if v!="" {extra=true}
+        signatures="$signatures \"$v\""
+    }
+    let s3=profile_value(text,"s3");let s4=profile_value(text,"s4")
+    if !extra && s3=="" && s4=="" {return .Some(move args)}
+    if !bounded_number(s3) || !bounded_number(s4) {return .None}
+    args="$args $s3 $s4$signatures"
+    if extended {
+        let key=profile_value(text,"headerprotectionkey")
+        if !key_shape(key) {return .None}
+        args="$args $key"
+        for k in ["contentpaddingaddition","rekeyaftertime","rekeytimeout","rejectaftertime","keepalivetimeout","maxhandshakeattempts"] {
+            let t=profile_value(text,k)
+            let v=if t=="" {"0 0"} else {asc_range(t) ?? return .None}
+            args="$args $v"
+        }
+        for k in ["randomtrailers","disablecookies"] {
+            let v=std.text.ascii_lower_str(profile_value(text,k))
+            if v=="true" || v=="on" || v=="1" {args="$args 1"}
+            else if v=="" || v=="false" || v=="off" || v=="0" {args="$args 0"} else {return .None}
+        }
+    }
+    .Some(move args)
+}
+// The panel stores a scalar interval (parseInt). Validate both ends of
+// an AWG range before projecting it onto the first value.
+fn keepalive_seconds(raw:str,awg:bool) -> Option<u16> {
+    if raw=="" || raw=="0" {return .Some(0u16)}
+    let parts=std.text.split(raw,"-")
+    if parts.len()!=1u64 && !(awg && parts.len()==2u64) {return .None}
+    let lo=std.num.parse_u16(parts[0]) ?? return .None
+    let hi=std.num.parse_u16(parts[parts.len()-1u64]) ?? return .None
+    if lo<3u16 || hi<lo || hi>3600u16 || !bounded_number(parts[0]) || !bounded_number(parts[parts.len()-1u64]) {return .None}
+    .Some(lo)
+}
+fn swap_supported(c:ReplacementCheck,f:FileEvidence) -> bool {
+    c.known && !c.uncertain && !c.mixed && !c.overlapServer && c.peers==1u64 && c.full &&
+        f.scanned && f.peers==1u64 && f.full && !f.malformed && !f.unsupported && !f.ipv6 && f.server is .Some(_)
+}
+fn profile_commands(text:str,target:str) -> Option<Vec<str>> {
+    if !wg_id(target) {return .None}
+    let f=inspect_replacement_file(text)
+    if f.malformed || f.unsupported || f.ipv6 || !f.full || f.peers!=1u64 || f.server is .None {return .None}
+    let addr=std.text.split(profile_value(text,"address"),"/")
+    if addr.len()!=2u64 || addr[1]!="32" || address_range(addr[0]) is .None || std.text.contains(addr[0],"/") {return .None}
+    let ip=addr[0]
+    let endpoint=profile_value(text,"endpoint")
+    let ep=std.text.split_once(endpoint,":") ?? return .None
+    if !route_is_ip(ep.before) || !bounded_number(ep.after) {return .None}
+    let mtuText=profile_value(text,"mtu")
+    let mtu=if mtuText=="" {1380u16} else {std.num.parse_u16(mtuText) ?? return .None}
+    if mtu<576u16 || mtu>1500u16 || profile_value(text,"listenport")!="" {return .None}
+    let privateKey=profile_value(text,"privatekey")
+    let publicKey=profile_value(text,"publickey")
+    let psk=profile_value(text,"presharedkey")
+    if !key_shape(privateKey) || !key_shape(publicKey) || (psk!="" && !key_shape(psk)) {return .None}
+    let head="interface $target"
+    let peer="$head wireguard peer $publicKey"
+    let cmds:Vec<str>=["$head down","$head security-level public","$head ip address $ip 255.255.255.255","$head ip mtu $mtu","$head ip tcp adjust-mss pmtu","$head wireguard private-key $privateKey"]
+    if f.asc {
+        let args=asc_args(text) ?? return .None
+        if args.len()>1800u64 {return .None}
+        cmds.push("$head wireguard asc $args")
+    }
+    cmds.push(peer.clone())
+    cmds.push("$peer endpoint $endpoint")
+    if psk!="" {cmds.push("$peer preshared-key $psk")}
+    let keep=keepalive_seconds(profile_value(text,"persistentkeepalive"),f.asc) ?? return .None
+    if keep!=0u16 {cmds.push("$peer keepalive-interval $keep")}
+    cmds.push("$peer allow-ips 0.0.0.0 0.0.0.0")
+    cmds.push("$peer connect")
+    cmds.push("$head up")
+    .Some(move cmds)
+}

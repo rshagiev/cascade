@@ -1,4 +1,4 @@
-<p align="right"><a href="https://github.com/rshagiev/cascade/tree/source-v0.1.0">Source code</a> · <a href="BUILDING.md">Build</a> · <a href="README.md">Русский</a></p>
+<p align="right"><a href="https://github.com/rshagiev/cascade/tree/v0.1.1">Source code</a> · <a href="BUILDING.md">Build</a> · <a href="README.md">Русский</a></p>
 <p align="center">
   <img src="media/impulse.png" width="148" height="148" alt="Cascade icon">
 </p>
@@ -10,7 +10,7 @@
   Choose which services use the VPN and which connect directly.
 </p>
 <p align="center">
-  <strong>Download · 0.1.0 BETA</strong><br>
+  <strong>Download · 0.1.1 BETA</strong><br>
   <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
@@ -25,7 +25,7 @@
 
 ## Download
 
-The app and demo use **Russian**. [Cascade source code](https://github.com/rshagiev/cascade/tree/source-v0.1.0) is available under the [MIT license](LICENSE). Third-party components, data and artwork retain [their own terms](NOTICE.md). Notices are also included in the packaged `assets` folder.
+The app and demo use **Russian**. [Cascade source code](https://github.com/rshagiev/cascade/tree/v0.1.1) is available under the [MIT license](LICENSE). Third-party components, data and artwork retain [their own terms](NOTICE.md). Notices are also included in the packaged `assets` folder.
 
 - **[Windows x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe)** — run the EXE. Cascade installs for your account and opens. Use the Start menu next time.
 - **[macOS · Apple Silicon](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg)** — open the DMG, drag Cascade to Applications and open it there.
@@ -56,7 +56,7 @@ Windows Demo simulates setup offline and leaves your network untouched.
 
 ## Beta limitations
 
-We tested the offline interface on Mac and used a simulator for router operations. This release has not been tested on a physical router. On Ubuntu 24.04.3 x64, the installer ran and Cascade rendered its first frame offscreen via Vulkan. Interactive Linux GUI, Linux ARM64 and Windows runtime remain untested. macOS uses an ad hoc signature without notarization. Windows builds lack Authenticode signatures. Keep system protection enabled if the app is blocked.
+We tested the offline interface on Mac and used a simulator for router operations. Route additions, profile replacement and the network check were tested on a Keenetic during development. For 0.1.0 on Ubuntu 24.04.3 x64, the installer ran and Cascade rendered its first frame offscreen via Vulkan. Interactive Linux GUI, Linux ARM64 and Windows runtime remain untested. macOS uses an ad hoc signature without notarization. Windows builds lack Authenticode signatures. Keep system protection enabled if the app is blocked.
 
 Cascade offers updates in the app and checks the signed manifest and package checksum before installation. The demo has no updater.
 

@@ -1,0 +1,107 @@
+namespace cascade
+
+// The navigation position is independent of the worker and its timing.
+fn lit_chapters(s:State) -> u8 {
+    if setup_screen(s) {
+        if s.work.swap==.Idle {return 1u8}
+        return if !s.first.component && s.device.snapshot.wgComponent {3u8} else {2u8}
+    }
+    match s.stage {
+        .Welcome=>0u8
+        .Searching | .NotFound | .Router=>1u8
+        .Review | .Done=>3u8
+        .Connection=>if s.work.previewReplacement>0u64 {3u8} else {2u8}
+        _=>2u8
+    }
+}
+fn chapters_busy(s:State) -> bool {
+    if s.earth.reduced || s.stage==.Welcome || s.stage==.Done || s.stage==.NotFound {return false}
+    if s.recovery.waiting {return true}
+    if s.recovery.blocked && !s.recovery.login {return false}
+    if s.updateOpen {return !s.flash.leaving && (if s.preparation.open {prep_busy(s.device.prep.phase) || flash_finishing(s.flash)} else {flash_busy(s.flash)})}
+    if setup_screen(s) && swap_busy(s.work.swap) {return true}
+    match s.stage {
+        .Searching=>true
+        .Router=>s.device.authPhase==.Connecting || s.device.authPhase==.Authenticated ||
+            (s.device.authPhase==.Verified && s.device.fault==.None && s.device.failedCommand is .None &&
+                (s.device.snapshot.routeState==.Pending || s.device.snapshot.availability==.Pending))
+        .Optimize=>!s.flight.back && (s.auditPending || s.auditUi.applying)
+        .Connection=>s.profileBusy || swap_busy(s.work.swap) || (s.visualPreview && replacing(s))
+        .Routes=>s.catalogRefreshBusy
+        .Review=>swap_busy(s.work.swap)
+        _=>false
+    }
+}
+fn chapter_pulse_tick(mut s:State,now:u64) -> bool {
+    if !chapters_busy(s) {s.pulseStart=0u64;return false}
+    if s.pulseStart==0u64 {s.pulseStart=now}
+    s.pulse=((now-s.pulseStart)%1880000000u64).to_f32()/1880000000.0
+    true
+}
+// Soft trailing edge and short leading edge, confined to the existing 2 pt rule.
+fn chapter_pulse(mut c:ui.canvas.Ctx,w:f32,phase:f32,lit:u8,red:ui.Color,border:ui.Color) {
+    let span=(w-8.0)/3.0
+    let end=(span+4.0)*lit.to_f32()-4.0
+    let head=(end+160.0)*phase-32.0
+    for k in 0u64..3u64 {
+        let left=k.to_f32()*(span+4.0)
+        let right=left+span
+        glyph_line(mut c,left,1.0,right,1.0,ui.canvas.StrokeStyle {width:2.0,ink:if k<lit.to_u64() {red} else {border}})
+        if k>=lit.to_u64() || head+32.0<=left || head-128.0>=right {continue}
+        for i in 0u64..80u64 {
+            let x=head-128.0+i.to_f32()*2.0
+            let t=i.to_f32()/80.0
+            let a=0.78*smooth_unit(t/0.8)*smooth_unit((1.0-t)/0.2)
+            if x+2.0<=left || x>=right {continue}
+            glyph_line(mut c,std.num.max<f32>(left,x),1.0,std.num.min<f32>(right,x+2.0),1.0,
+                ui.canvas.StrokeStyle {width:2.0,ink:ui.Color.srgb(255u8,235u8,224u8,a)})
+        }
+    }
+}
+test "one route pulse continues across worker events and stops on interruption" {
+    let s=State {stage:.Review,work:Work {intent:.AddRoutes,swap:.Preparing}}
+    assert chapter_pulse_tick(mut s,1u64)
+    s.work.swap=.Routing
+    assert chapter_pulse_tick(mut s,470000001u64) && s.pulse==0.25
+    s.work.swap=.Verifying
+    assert chapter_pulse_tick(mut s,940000001u64) && s.pulse==0.5
+    s.work.swap=.Saving
+    assert chapter_pulse_tick(mut s,1410000001u64) && s.pulse==0.75
+    assert chapter_pulse_tick(mut s,1880000001u64) && s.pulse==0.0
+    s.recovery.blocked=true
+    assert !chapter_pulse_tick(mut s,4000000000u64)
+    s.recovery=Recovery {};s.earth.reduced=true
+    assert !chapter_pulse_tick(mut s,4100000000u64)
+    s.earth.reduced=false
+    for step in [SwapState.Drift,.Attention,.Stopped,.Restored,.Idle,.Applied] {
+        s.work.swap=step
+        assert !chapter_pulse_tick(mut s,5000000000u64)
+    }
+    s.stage=.Routes;s.work.swap=.Preparing
+    assert !chapter_pulse_tick(mut s,6000000000u64)
+}
+
+test "navigation pulse follows the illuminated chapters and actual work" {
+    let s=State {stage:.Searching}
+    assert lit_chapters(s)==1u8 && chapters_busy(s)
+    s.stage=.Router;s.device.authPhase=.Connecting
+    assert lit_chapters(s)==1u8 && chapters_busy(s)
+    s.device.authPhase=.Failed
+    assert !chapters_busy(s)
+    s.updateOpen=true;s.flash.phase=.Contact
+    assert chapters_busy(s) && lit_chapters(s)==1u8
+    s.flash.phase=.Complete;s.flash.elapsed=15000.0
+    assert chapters_busy(s)
+    s.flash.elapsed=19800.0
+    assert !chapters_busy(s)
+    s.updateOpen=false;s.stage=.Optimize;s.auditPending=true
+    assert lit_chapters(s)==2u8 && chapters_busy(s)
+    s.auditPending=false
+    assert !chapters_busy(s)
+    s.stage=.Connection;s.work.intent=.Replace;s.work.previewReplacement=2u64;s.work.swap=.Routing
+    assert lit_chapters(s)==3u8 && chapters_busy(s)
+    s.work.swap=.Applied
+    assert !chapters_busy(s)
+    s.stage=.Welcome
+    assert lit_chapters(s)==0u8 && !chapters_busy(s)
+}

@@ -1,0 +1,194 @@
+namespace cascade
+
+// Applied deltas are recomputed by the session owner, from a fresh scan.
+fn route_delta(d:SetupDraft,target:str,b:RouteScan) -> Option<Vec<str>> {
+    if !wg_id(target) || !public_sha(d.commit) || d.install || d.mode!=.Services ||
+        d.packs.len()==0u64 || d.domains.len()!=0u64 || b.mappingUnknown || b.unknownEndpoint ||
+        b.records.len()!=b.count || !same_stamp(d.base,b.swap.stamp) {return .None}
+    let wanted=Vec.new<AddressRange>()
+    let covered=Vec.new<AddressRange>()
+    let blocked=b.endpoints.clone()
+    let owner=std.text.ascii_lower_str(target)
+    for record in b.records {
+        if record.target==owner && record.mode!=.Unknown {covered.push(record.range)}
+        else {blocked.push(record.range)}
+    }
+    let ids=Vec.new<str>()
+    for pack in d.packs {
+        if pack.id=="" || swap_contains(ids,pack.id) || pack.ranges.len()==0u64 {return .None}
+        ids.push(pack.id.clone())
+        for raw in pack.ranges {
+            let item=address_range(raw) ?? return .None
+            if !catalog_public_range(item) {return .None}
+            wanted.push(item)
+        }
+    }
+    let result=Vec.new<str>()
+    for r in subtract_ranges(merge_ranges(wanted),merge_ranges(covered)) {
+        for other in blocked {if overlap(other,r) {return .None}}
+        let at=r.first
+        while at<=r.last {
+            let size=1u64
+            while size<=2147483648u64 && at%(size*2u64)==0u64 && size*2u64<=r.last-at+1u64 {size*=2u64}
+            let ip=setup_ip(at)
+            if size==1u64 {result.push("$ip auto reject")}
+            else {let mask=setup_ip(4294967296u64-size);result.push("$ip $mask auto reject")}
+            at+=size
+        }
+    }
+    .Some(move result)
+}
+fn route_scan_current(mut term:RciSession,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Option<RouteScan> needs {std.sys.Process,std.sys.Clock} {
+    match request(mut term,.Routes,c.id,controls) {
+        .Routes {scan}=>if scan.model && scan.version && scan.ended && !scan.invalid && !scan.mappingUnknown && scan.count==scan.records.len() {return .Some(move scan)}
+        _=>{}
+    }
+    .None
+}
+fn route_key(r:RouteRecord) -> str {
+    let kind=if r.mode==.Auto {"auto"} else if r.mode==.Manual {"manual"} else {"unknown"}
+    let mode=if r.exclusive {"reject"} else {"normal"}
+    "${r.range.first}:${r.range.last}:${r.target}:$kind:$mode"
+}
+fn route_owned(base:RouteScan,now:RouteScan,added:Vec<str>,target:str) -> bool {
+    if !same_stamp(base.other,now.other) || now.count!=base.count+added.len() {return false}
+    let expected=Vec.new<str>()
+    let current=Vec.new<str>()
+    for row in base.records {expected.push(route_key(row))}
+    for row in now.records {current.push(route_key(row))}
+    for item in added {
+        let rec=route_record(std.text.split_whitespace(route_move(item,target,false))) ?? return false
+        expected.push(route_key(rec))
+    }
+    swap_same(expected,current)
+}
+fn routes_lost(c:AuthControl) -> AuthResult {
+    let r=swap_lost(c,.Unexpected)
+    r.note="Проверьте маршруты. Результат записи не подтверждён."
+    move r
+}
+fn execute_routes(mut term:RciSession,mut s:Snapshot,c:AuthControl,d:SetupDraft,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>) -> AuthResult needs {std.sys.Process,std.sys.Clock} {
+    if identity==.Unverified || !c.accept || !c.apply || c.undo || c.serial==0u64 || c.setup is .Some(_) ||
+        !same_stamp(c.digest,s.stamp) || !same_stamp(d.base,s.stamp) {return swap_finish(c,.Stopped,s,identity)}
+    swap_report(c,.Preparing,0u64,0u64,replies)
+    if refresh_audit(mut term,mut s,c.id,controls)!=.None || !same_stamp(c.digest,s.stamp) ||
+        s.update!=.Idle || !inventory_known(s.inventory) || !swap_contains(s.inventory.targets,c.target) {return swap_finish(c,.Drift,s,identity)}
+    let base=route_scan_current(mut term,c,controls) ?? return swap_finish(c,.Stopped,s,identity)
+    let added=route_delta(d,c.target,base) ?? return swap_finish(c,.Stopped,s,identity)
+    let saved=SwapRead {}
+    if swap_read(mut term,mut saved,true,c,controls)!=.None || !same_stamp(saved.stamp,s.stamp) {return swap_finish(c,.Drift,s,identity)}
+    if added.len()==0u64 {return swap_finish(c,.Applied,s,identity)}
+    if swap_probe(mut term,c.target,c,controls)!=.None {return swap_finish(c,.Stopped,s,identity)}
+    let gate=route_scan_current(mut term,c,controls) ?? return swap_finish(c,.Stopped,s,identity)
+    if !same_stamp(gate.swap.stamp,s.stamp) {return swap_finish(c,.Drift,s,identity)}
+    let receipts=s.proof.fold.owned.clone()
+    let done=Vec.new<str>()
+    let failedWrite=false
+    let cursor=0u64
+    while cursor<added.len() {
+        swap_report(c,.Routing,done.len(),added.len(),replies)
+        let end=std.num.min<u64>(cursor+32u64,added.len())
+        let batch=Vec.new<str>()
+        for k in cursor..end {batch.push(route_move(added[k],c.target,false))}
+        let err=rci_routes_batch(mut term,batch,c,controls)
+        if err!=.None && err!=.Rejected && err!=.Unexpected {return routes_lost(c)}
+        let partial=route_scan_current(mut term,c,controls) ?? return routes_lost(c)
+        // Batches are ordered but not atomic. Only undo confirmed additions.
+        for k in cursor..end {
+            let rec=route_record(std.text.split_whitespace(batch[k-cursor])) ?? return routes_lost(c)
+            let key=route_key(rec)
+            for row in partial.records {
+                if row.range.first==rec.range.first && row.range.last==rec.range.last && route_key(row)==key {
+                    done.push(added[k].clone());break
+                }
+            }
+        }
+        if !route_owned(base,partial,done,c.target) {return routes_lost(c)}
+        if err!=.None || done.len()!=end {failedWrite=true;break}
+        cursor=end
+    }
+    swap_report(c,.Verifying,done.len(),added.len(),replies)
+    let now=route_scan_current(mut term,c,controls) ?? return routes_lost(c)
+    if !route_owned(base,now,done,c.target) {return routes_lost(c)}
+    if !failedWrite && swap_policy(mut term,SwapRead {before:done.clone()},c.target,c,controls)==.None &&
+        swap_probe(mut term,c.target,c,controls)==.None {
+        swap_report(c,.Saving,done.len(),added.len(),replies)
+        let refused=false
+        if save_checked(mut term,now.swap,c,controls,mut refused)==.None {
+            if refresh_audit(mut term,mut s,c.id,controls)!=.None || !same_stamp(now.swap.stamp,s.stamp) {return routes_lost(c)}
+            s.proof.fold.owned=receipts.clone()
+            for item in done {s.proof.fold.owned.push(item.clone())}
+            fold_cache(mut s)
+            let result=swap_finish(c,.Applied,s,identity)
+            result.confirmed=done.len();result.total=added.len()
+            return move result
+        }
+        // A missing acknowledgement can still mean the save committed.
+        if !refused {return routes_lost(c)}
+    }
+    // Never roll back across a concurrent save or a changed running table.
+    if swap_read(mut term,mut saved,true,c,controls)!=.None || !same_stamp(saved.stamp,base.swap.stamp) {return routes_lost(c)}
+    let live=route_scan_current(mut term,c,controls) ?? return routes_lost(c)
+    if !same_stamp(live.swap.stamp,now.swap.stamp) {return routes_lost(c)}
+    let rollbackTotal=done.len()
+    while done.len()>0u64 {
+        swap_report(c,.Undoing,rollbackTotal-done.len(),rollbackTotal,replies)
+        let batch=Vec.new<str>()
+        while done.len()>0u64 && batch.len()<32u64 {
+            let item=done.pop() ?? return routes_lost(c)
+            batch.push(route_move(item,c.target,true))
+        }
+        // Never replay a partial undo. Confirm the remaining delta before
+        // removing more, and stop if anyone saved a different configuration.
+        if rci_routes_batch(mut term,batch,c,controls)!=.None {return routes_lost(c)}
+        if done.len()>0u64 {
+            if swap_read(mut term,mut saved,true,c,controls)!=.None || !same_stamp(saved.stamp,base.swap.stamp) {return routes_lost(c)}
+            let remaining=route_scan_current(mut term,c,controls) ?? return routes_lost(c)
+            if !route_owned(base,remaining,done,c.target) {return routes_lost(c)}
+        }
+    }
+    if refresh_audit(mut term,mut s,c.id,controls)!=.None || !same_stamp(s.stamp,base.swap.stamp) {return routes_lost(c)}
+    if swap_read(mut term,mut saved,true,c,controls)!=.None || !same_stamp(saved.stamp,base.swap.stamp) {return routes_lost(c)}
+    swap_finish(c,.Restored,s,identity)
+}
+
+// Only route deltas can share a POST. Save, component commit and credentials
+// always use dedicated requests. No blind resend on a partial response.
+fn route_batch_ack(body:str,count:u64) -> Fault {
+    let doc=std.json.Doc.parse(body) ?? return .Unexpected
+    let list=doc.root()
+    if count==0u64 || !list.is_array() || list.len()!=count {return .Unexpected}
+    let state=Fault.None
+    for i in 0u64..count {
+        let row=list.at(i) ?? return .Unexpected
+        if !web_unique(row,"parse") || row.len()!=1u64 {return .Unexpected}
+        let parsed=row.get("parse") ?? return .Unexpected
+        match component_result(parsed) {
+            .Failed=>state=.Rejected
+            .Ready=>if !web_unique(parsed,"status") {return .Unexpected}
+            _=>return .Unexpected
+        }
+    }
+    state
+}
+fn rci_routes_batch(mut term:RciSession,lines:Vec<str>,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    if !c.accept || !c.apply || c.serial==0u64 || lines.len()==0u64 || lines.len()>32u64 {return .Rejected}
+    if lines.len()==1u64 || term.fixture is .Some(_) {
+        for line in lines {
+            let err=swap_command(mut term,line,c,controls)
+            if err!=.None {return err}
+        }
+        return .None
+    }
+    if cancelled(c.id,controls) {return .Cancelled}
+    let body="["
+    for line in lines {
+        if line.len()>160u64 || !(std.text.starts_with(line,"ip route ") || std.text.starts_with(line,"no ip route ")) {return .Rejected}
+        for b in std.bytes.of_str(line) {if b<32u8 || b>126u8 {return .Rejected}}
+        if body!="[" {body="$body,"}
+        let value=std.json.encode(line)
+        body="$body{\"parse\":$value}"
+    }
+    let raw=rci_http(mut term,"/rci/","$body]") ?? return .Io
+    route_batch_ack(raw,lines.len())
+}

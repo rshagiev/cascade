@@ -11,7 +11,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 (cd app-update && go test -count=1 ./... && go vet ./...)
 export CASCADE_UPDATE_REPO='OWNER/RELEASES-REPOSITORY'
 export CASCADE_UPDATE_PIN="$(cat "$HOME/cascade-verification.pub")"
-version=0.1.0
+version=0.1.1
 root="$PWD"
 python3 app-update/integrate.py . build/integrated "$version"
 (

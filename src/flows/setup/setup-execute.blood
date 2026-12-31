@@ -1,0 +1,256 @@
+namespace cascade
+
+struct SetupHistory { available:bool=false, prior:SwapRead=SwapRead {}, plan:SetupPlan=SetupPlan {}, installed:[u8;32]=std.crypto.sha256("empty") }
+fn setup_component(s:Snapshot) -> bool {
+    if s.wgComponent || s.wgCatalog || s.wireguard==.Listed || s.availability!=.Current ||
+        s.version=="" || s.updateCatalog.local!=s.version || s.updateCatalog.offered!=s.version {return false}
+    let plan=make_update_plan(s,UpdateDraft {changed:["wireguard"]})
+    plan.valid && plan.install.len()==1u64 && plan.remove.len()==0u64
+}
+fn stage_wireguard(mut term:RciSession,s:Snapshot,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    if !setup_component(s) {return .Rejected}
+    if term.fixture is .Some(_) {return fixture_stage(mut term,s,c,controls)}
+    rci_stage(mut term,s,UpdateDraft {changed:["wireguard"]},c,controls)
+}
+fn fixture_stage(mut term:RciSession,s:Snapshot,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    if !setup_component(s) {return .Rejected}
+    let draft=UpdateDraft {changed:["wireguard"]}
+    for staged in [false,true] {
+        match request(mut term,.List,c.id,controls) {
+            .Catalog {data} => if !verify_update_queue(s.updateCatalog,data,draft,staged) {return .Unexpected}
+            .Failure {fault} => return fault
+            _ => return .Unexpected
+        }
+        if !staged {
+            let err=swap_command(mut term,"components install wireguard",c,controls)
+            if err!=.None {return err}
+        }
+    }
+    let live=SwapRead {}
+    let err=swap_read(mut term,mut live,false,c,controls)
+    if err!=.None {return err}
+    if !same_stamp(live.stamp,s.stamp) {return .Unexpected}
+    .None
+}
+fn setup_install(mut committed:bool,mut term:RciSession,s:Snapshot,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    committed=false
+    let err=stage_wireguard(mut term,s,c,controls)
+    if err!=.None {return err}
+    committed=true
+    if term.fixture is .None {
+        let result=rci_commit(mut term)
+        if result==.Rejected {
+            committed=false
+            if !rci_unstage(mut term,s,UpdateDraft {changed:["wireguard"]}) {return .Unexpected}
+        }
+        return result
+    }
+    swap_command(mut term,"components commit",c,controls)
+}
+fn setup_owned(b:SwapRead,n:SwapRead) -> bool {
+    n.newSeen && n.marker==b.marker && b.marker!="" && same_stamp(n.setup.guard,b.setup.guard) && !n.setup.unsafe
+}
+fn setup_restore(mut term:RciSession,b:SwapRead,p:SetupPlan,mut s:Snapshot,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let n=SwapRead {}
+    let err=setup_read(mut term,mut n,c,controls)
+    if err!=.None {return err}
+    if !same_stamp(b.stamp,n.stamp) {
+        if !setup_owned(b,n) || (c.undo && !same_stamp(s.stamp,n.stamp)) {return .Rejected}
+        for e in n.setup.entries {if !swap_contains(p.entries,e) {return .Rejected}}
+        for e in b.setup.entries {if !swap_contains(n.setup.entries,e) {return .Rejected}}
+        for i in 0u64..p.lines.len() {
+            let k=p.lines.len()-1u64-i
+            let line=p.lines[k]
+            if p.inverse[k]=="" {continue}
+            if line=="interface ISP no ip dhcp client name-servers" {
+                if !n.setup.ignored {continue}
+            } else if !swap_contains(n.setup.entries,line) {
+                if !(p.inverse[k]=="no ip policy Policy0" && swap_contains(n.setup.entries,"ip policy Policy0")) {continue}
+            }
+            err=swap_command(mut term,p.inverse[k],c,controls)
+            if err!=.None {return err}
+        }
+        err=setup_read(mut term,mut n,c,controls)
+        if err!=.None {return err}
+        if !setup_owned(b,n) || !swap_same(n.setup.entries,b.setup.entries) || n.setup.ignored!=b.setup.ignored {return .Rejected}
+        err=swap_command(mut term,"no interface Wireguard0",c,controls)
+        if err!=.None {return err}
+    }
+    err=refresh_audit(mut term,mut s,c.id,controls)
+    if err!=.None {return err}
+    if !same_stamp(s.stamp,b.stamp) || !s.proof.hasGateway || s.auditRuntime.defaultVpn {return .Rejected}
+    if c.undo {return swap_save(mut term,b,c,controls)}
+    .None
+}
+fn setup_forward(mut term:RciSession,b:SwapRead,p:SetupPlan,base:Snapshot,mut s:Snapshot,text:str,cmds:Vec<str>,c:AuthControl,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    swap_report(c,.Installing,0u64,0u64,replies)
+    let err=create_tunnel(mut term,"Wireguard0",b.marker,c,controls)
+    if err!=.None {return err}
+    let n=SwapRead {}
+    err=setup_read(mut term,mut n,c,controls)
+    if err!=.None {return err}
+    if !setup_owned(b,n) || !empty_claim(n) || !swap_same(b.setup.entries,n.setup.entries) {return .Rejected}
+    for cmd in cmds {
+        err=swap_command(mut term,cmd,c,controls)
+        if err!=.None {return err}
+    }
+    let priority=base.auditConfig.wanPriority-1u16
+    err=swap_command(mut term,"interface Wireguard0 ip global $priority",c,controls)
+    if err!=.None {return err}
+    err=setup_read(mut term,mut n,c,controls)
+    if err!=.None {return err}
+    let peer=profile_value(text,"publickey")
+    let endpoint=profile_value(text,"endpoint")
+    let addr=std.text.split(profile_value(text,"address"),"/")
+    if !setup_owned(b,n) || !n.newUp || !n.newAllowed || n.newPriority!=priority || n.setup.peers!=1u64 ||
+        n.setup.addresses!=1u64 || !n.setup.publicLevel || !same_stamp(n.newPeer,std.crypto.sha256("wireguard peer $peer")) ||
+        n.newEndpoint!="endpoint $endpoint" || n.newAddress!="ip address ${addr[0]} 255.255.255.255" ||
+        n.newAsc!=inspect_replacement_file(text).asc || !swap_same(n.setup.entries,b.setup.entries) {return .Rejected}
+    err=swap_probe(mut term,"Wireguard0",c,controls)
+    if err!=.None {return err}
+    swap_report(c,.DNS,0u64,0u64,replies)
+    let routing=false
+    let skip=0u64
+    for i in 0u64..p.lines.len() {
+        if i<skip {continue}
+        let line=p.lines[i]
+        let firstRoute=!routing && i>=5u64 && (std.text.starts_with(line,"ip route ") || std.text.starts_with(line,"ip policy "))
+        if firstRoute {routing=true}
+        if firstRoute || (routing && i%16u64==0u64) {swap_report(c,.Routing,i,p.lines.len(),replies)}
+        if line=="ip hotspot policy Bridge0 Policy0" {
+            swap_report(c,.Binding,0u64,0u64,replies)
+            err=setup_read(mut term,mut n,c,controls)
+            if err!=.None {return err}
+            n.setup.entries.push(line.clone())
+            if !setup_owned(b,n) || !n.setup.ignored || !swap_same(p.entries,n.setup.entries) {return .Rejected}
+            err=swap_policy(mut term,SwapRead {before:p.routes.clone(),policies:p.policies.clone()},"Wireguard0",c,controls)
+            if err!=.None {return err}
+        }
+        if std.text.starts_with(line,"ip route ") {
+            let group=Vec.new<str>()
+            skip=i
+            while skip<p.lines.len() && group.len()<32u64 && std.text.starts_with(p.lines[skip],"ip route ") {
+                group.push(p.lines[skip].clone());skip+=1u64
+            }
+            err=rci_routes_batch(mut term,group,c,controls)
+        } else {err=swap_command(mut term,line,c,controls)}
+        if err!=.None {return err}
+    }
+    if p.policies.len()==0u64 {swap_report(c,.Binding,0u64,0u64,replies)}
+    err=setup_read(mut term,mut n,c,controls)
+    if err!=.None {return err}
+    if !setup_owned(b,n) || !n.setup.ignored || !swap_same(p.entries,n.setup.entries) || n.newPriority!=priority || !n.newUp {return .Rejected}
+    swap_report(c,.Verifying,0u64,0u64,replies)
+    err=refresh_audit(mut term,mut s,c.id,controls)
+    if err!=.None {return err}
+    if !same_stamp(n.stamp,s.stamp) || s.version!=base.version || s.model!=base.model || s.update!=.Idle ||
+        repair_target(s)!="Wireguard0" || !s.routeMappingKnown || s.routes!=p.routes.len() ||
+        !s.auditRuntime.dnsKnown || s.proof.active!=31u64 || s.auditRuntime.dnsOther!=0u64 ||
+        !v6_unchanged(base,s) || !s.auditRuntime.ipv6Known || s.auditRuntime.ipv6Default || !s.auditRuntime.defaultKnown || s.auditRuntime.defaultVpn ||
+        !same_stamp(base.proof.gateway,s.proof.gateway) || !s.proof.hasGateway {return .Rejected}
+    err=swap_policy(mut term,SwapRead {before:p.routes.clone(),policies:p.policies.clone()},"Wireguard0",c,controls)
+    if err!=.None {return err}
+    err=swap_probe(mut term,"Wireguard0",c,controls)
+    if err!=.None {return err}
+    swap_report(c,.Saving,0u64,0u64,replies)
+    err=swap_save(mut term,n,c,controls)
+    if err==.Rejected {return .Unexpected}
+    if err!=.None {return err}
+    let live=SwapRead {}
+    err=swap_read(mut term,mut live,false,c,controls)
+    if err!=.None || !same_stamp(live.stamp,n.stamp) {return .Unexpected}
+    .None
+}
+fn setup_lost(c:AuthControl,err:Fault) -> AuthResult {
+    let r=swap_lost(c,err)
+    r.note="Статус настройки неизвестен. Подключитесь снова."
+    move r
+}
+fn execute_setup(mut term:RciSession,mut s:Snapshot,mut history:SetupHistory,c:AuthControl,d:SetupDraft,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>,_home:str) -> AuthResult needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    if !c.accept || !c.apply || c.serial==0u64 || identity==.Unverified || !same_stamp(d.base,s.stamp) {return swap_finish(c,.Stopped,s,identity)}
+    let base=s.clone()
+    let err=refresh_audit(mut term,mut s,c.id,controls)
+    if err!=.None {return setup_lost(c,err)}
+    if d.install {swap_report(c,.Preparing,0u64,0u64,replies)}
+    let startup=SwapRead {}
+    err=swap_read(mut term,mut startup,true,c,controls)
+    if err!=.None {return setup_lost(c,err)}
+    let v=std.text.split(s.version,".")
+    if !same_stamp(d.base,s.stamp) || !same_stamp(s.stamp,startup.stamp) || base.version!=s.version || base.model!=s.model ||
+        v.len()<2u64 || v[0]!="5" || (std.num.parse_u16(v[1]) ?? 0u16)!=2u16 || s.update!=.Idle {return swap_finish(c,.Drift,s,identity)}
+    if c.undo {
+        if !history.available || !same_stamp(history.installed,s.stamp) {return swap_finish(c,.Drift,s,identity)}
+        history.available=false
+        err=setup_restore(mut term,history.prior,history.plan,mut s,c,controls)
+        if err!=.None {return setup_lost(c,err)}
+        return swap_finish(c,.Restored,s,identity)
+    }
+    if !std.path.is_abs(c.path) || !is_conf(c.path) {return swap_finish(c,.FileError,s,identity)}
+    let file=std.sys.Fs.read_regular_bounded_nofollow(c.path,512000u64) ?? return swap_finish(c,.FileError,s,identity)
+    defer file.truncate_zeroize(0u64)
+    if !same_stamp(c.digest,std.crypto.sha256(file.view_of())) {return swap_finish(c,.FileError,s,identity)}
+    let text=file.to_str() ?? return swap_finish(c,.FileError,s,identity)
+    if inspect_replacement_file(text).v6Default && !ipv4_only(s) {return swap_finish(c,.Stopped,s,identity)}
+    let cmds=profile_commands(text,"Wireguard0") ?? return swap_finish(c,.FileError,s,identity)
+    let dns=profile_value(text,"dns")
+    if dns!="" {
+        for ip in std.text.split(dns,",") {
+            if dns_index(std.text.trim(ip)) is .None {return swap_finish(c,.FileError,s,identity)}
+        }
+    }
+    let server=inspect_replacement_file(text).server ?? return swap_finish(c,.FileError,s,identity)
+    let client=address_range(profile_value(text,"address")) ?? return swap_finish(c,.FileError,s,identity)
+    let b=SwapRead {}
+    err=setup_read(mut term,mut b,c,controls)
+    if err!=.None {return setup_lost(c,err)}
+    if !same_stamp(b.stamp,d.base) {return swap_finish(c,.Drift,s,identity)}
+    let p=setup_plan(d,s,b,server,client) ?? {
+        let stop=swap_finish(c,.Stopped,s,identity)
+        stop.note="План не подходит. Смените режим."
+        return move stop
+    }
+    if d.install!=setup_component(s) || (!d.install && !s.wgComponent) {
+        let stop=swap_finish(c,.Stopped,s,identity)
+        stop.note="WireGuard недоступен. Обновите список."
+        return move stop
+    }
+    err=setup_check_underlay(mut term,b,p,server,client,c,controls)
+    if err==.Rejected {return swap_finish(c,.Stopped,s,identity)}
+    if err!=.None {return setup_lost(c,err)}
+    b.marker="Cascade-${std.sys.Clock.now()}"
+    history=SetupHistory {}
+    if d.install {
+        swap_report(c,.Installing,0u64,0u64,replies)
+        let committed=false
+        err=setup_install(mut committed,mut term,s,c,controls)
+        if !committed {return setup_lost(c,err)}
+        let r=setup_lost(c,if err==.None {.Eof} else {err})
+        r.componentPending=err==.None || err==.Eof || err==.Timeout
+        if r.componentPending {r.swap=.Installing;r.phase=.Verified;r.fault=.None}
+        r.note="Проверьте установку WireGuard после перезапуска. Войдите снова."
+        return move r
+    }
+    let gate=SwapRead {}
+    err=swap_read(mut term,mut gate,false,c,controls)
+    if err!=.None {return setup_lost(c,err)}
+    if !same_stamp(gate.stamp,b.stamp) {return swap_finish(c,.Drift,s,identity)}
+    let checked=s.clone()
+    err=setup_forward(mut term,b,p,checked,mut s,text,cmds,c,replies,controls)
+    if err==.None {
+        history=SetupHistory {available:true,prior:move b,plan:move p,installed:s.stamp}
+        let result=swap_finish(c,.Applied,s,identity)
+        result.swapTarget="Wireguard0"
+        return move result
+    }
+    if term.saveGoal is .Some(goal) {
+        term.saveTarget="Wireguard0"
+        history=SetupHistory {available:true,prior:move b,plan:move p,installed:goal}
+        return setup_lost(c,err)
+    }
+    if err!=.Rejected {return setup_lost(c,err)}
+    swap_report(c,.Undoing,0u64,0u64,replies)
+    err=setup_restore(mut term,b,p,mut s,c,controls)
+    if err!=.None {return setup_lost(c,err)}
+    let r=swap_finish(c,.Restored,s,identity)
+    move r
+}

@@ -1,0 +1,22 @@
+namespace cascade
+test "replacement recognises only proved WAN exclusions and keeps the original permit order" {
+    for deny in ["no permit","no permit global ISP","no permit global GigabitEthernet1","no permit global Other","no permit global","permit auto","multipath"] {
+        let a=AuditConfig {}
+        for line in ["interface GigabitEthernet1","    ip global 32767","    rename ISP","ip policy Policy0","    $deny","    permit global Wireguard1 order 1"] {
+            audit_config_line(mut a,line)
+        }
+        let good=deny=="no permit" || deny=="no permit global ISP" || deny=="no permit global GigabitEthernet1"
+        assert policy_excludes_wan(a,a.policies[0])==good
+        assert a.policies[0].targets.len()==1u64
+        for line in ["interface Cellular0","    ip global 500"] {audit_config_line(mut a,line)}
+        assert policy_excludes_wan(a,a.policies[0])==(deny=="no permit")
+    }
+    assert !valid_permit(std.text.split_whitespace("permit global Wireguard1 order 65535"))
+    assert !valid_permit(std.text.split_whitespace("permit global Wireguard1 order unexpected"))
+    let b=SwapRead {policies:["Policy0"],before:["1.1.1.1 auto"]}
+    let header="policy, name = Policy0, description = :\n destination: default\n interface: Wireguard1\n effective-ipv4-table\n"
+    assert !swap_policy_ok(header,b,"Wireguard1")
+    let route="1.1.1.1 0.0.0.0 Wireguard1 UH 0\n"
+    assert swap_policy_ok("$header$route",b,"Wireguard1")
+    assert !swap_policy_ok("$header${route}route6:\n destination: ::/0\n",b,"Wireguard1")
+}

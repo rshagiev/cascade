@@ -1,4 +1,4 @@
-<p align="right"><a href="https://github.com/rshagiev/cascade/tree/source-v0.1.0">Исходный код</a> · <a href="BUILDING.md">Сборка</a> · <a href="README.en.md">English</a></p>
+<p align="right"><a href="https://github.com/rshagiev/cascade/tree/v0.1.1">Исходный код</a> · <a href="BUILDING.md">Сборка</a> · <a href="README.en.md">English</a></p>
 <p align="center">
   <img src="media/impulse.png" width="148" height="148" alt="Знак Cascade — Импульс">
 </p>
@@ -10,7 +10,7 @@
   Выберите, что пойдёт через VPN, а что останется на прямом соединении.
 </p>
 <p align="center">
-  <strong>Скачать · 0.1.0 BETA</strong><br>
+  <strong>Скачать · 0.1.1 BETA</strong><br>
   <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
@@ -67,9 +67,9 @@ Cascade не предоставляет VPN. Для нового подключ�
 
 ## О бета-версии
 
-Интерфейс Cascade и демо на русском языке. [Исходный код Cascade](https://github.com/rshagiev/cascade/tree/source-v0.1.0) открыт под [лицензией MIT](LICENSE). Для сторонних компонентов, данных и изображений действуют [их собственные условия](NOTICE.md). Уведомления также доступны в папке `assets` внутри сборок.
+Интерфейс Cascade и демо на русском языке. [Исходный код Cascade](https://github.com/rshagiev/cascade/tree/v0.1.1) открыт под [лицензией MIT](LICENSE). Для сторонних компонентов, данных и изображений действуют [их собственные условия](NOTICE.md). Уведомления также доступны в папке `assets` внутри сборок.
 
-Проверили автономный интерфейс на Mac и операции на симуляторе. Этот выпуск не испытывали на физическом роутере. На Ubuntu 24.04.3 x64 проверены установщик и первый кадр Vulkan без окна. Полноценный Linux GUI, Linux ARM64 и запуск Windows ещё не проверены. На macOS используется подпись ad hoc без нотариализации, на Windows нет подписи Authenticode. Если система блокирует запуск, не отключайте защиту.
+Проверили автономный интерфейс на Mac и операции на симуляторе. В ходе разработки на Keenetic проверили добавление маршрутов, замену профиля и проверку связи. Для версии 0.1.0 на Ubuntu 24.04.3 x64 проверены установщик и первый кадр Vulkan без окна. Полноценный Linux GUI, Linux ARM64 и запуск Windows ещё не проверены. На macOS используется подпись ad hoc без нотариализации, на Windows нет подписи Authenticode. Если система блокирует запуск, не отключайте защиту.
 
 Когда появится новая версия, Cascade предложит обновление в окне приложения. Перед установкой он проверит подпись манифеста и контрольную сумму пакета. В демо обновлений нет.
 

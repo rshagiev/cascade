@@ -1,0 +1,66 @@
+namespace cascade
+
+// KeeneticOS 5.2 publishes the System resolver separately from filter profiles.
+// Match the local encrypted upstream port to A.Rcvd, never to R.Sent or cache hits.
+fn proxy_answers(raw:str)->Option<u64> {
+    let doc=std.json.Doc.parse(raw) ?? return .None
+    let root=doc.root()
+    if !rd_single(root,"proxy-status") {return .None}
+    let list=root.get("proxy-status") ?? return .None
+    if !list.is_array() {return .None}
+    let it=list.elems()
+    let found=false
+    let total=0u64
+    loop {
+        let row=it.next(list) ?? break
+        if rd_text(row,"proxy-name") is .Some("System") {
+            if found || !rd_single(row,"proxy-config") || !rd_single(row,"proxy-stat") {return .None}
+            found=true
+            let config=row.get("proxy-config") ?? return .None
+            let stats=row.get("proxy-stat") ?? return .None
+            let ports=Vec.new<str>()
+            for line in std.text.lines(config.as_str() ?? return .None) {
+                let p=std.text.split_whitespace(line)
+                if p.len()<6u64 || p[0]!="dns_server" || p[1]!="=" || p[3]!="." || p[4]!="#" {continue}
+                if !std.text.starts_with(p[5],"https://") && !std.text.starts_with(p[5],"tls://") {continue}
+                let port=std.text.strip_prefix(p[2],"127.0.0.1:") ?? continue
+                let _=std.num.parse_u16(port) ?? continue
+                ports.push(port.clone())
+            }
+            let header=false
+            let matched=false
+            for line in std.text.lines(stats.as_str() ?? return .None) {
+                let p=std.text.split_whitespace(line)
+                if p.len()<4u64 {continue}
+                if p[0]=="Ip" && p[1]=="Port" && p[2]=="R.Sent" && p[3]=="A.Rcvd" {header=true;continue}
+                if !header || p[0]!="127.0.0.1" || !swap_contains(ports,p[1]) {continue}
+                let sent=std.num.parse_u32(p[2]) ?? return .None
+                let answers=std.num.parse_u32(p[3]) ?? return .None
+                if answers>sent {return .None}
+                total+=answers.to_u64()
+                matched=true
+            }
+            if !matched {return .None}
+        }
+    }
+    if found {.Some(total)} else {.None}
+}
+
+fn link_proxy(mut term:RciSession)->Option<u64> needs {std.sys.Process} {
+    let raw=rci_http(mut term,"/rci/show/dns-proxy","") ?? return .None
+    defer std.text.zeroize(mut raw)
+    proxy_answers(raw)
+}
+
+test "firmware protected DNS needs the System upstream answer column" {
+    let cfg="dns_server = 127.0.0.1:40508 . # https://1.1.1.1/dns-query@dnsm"
+    let stat="Ip Port R.Sent A.Rcvd NX.Rcvd\\n127.0.0.1 40508 19 4 15"
+    let row="{\"proxy-name\":\"System\",\"proxy-config\":\"$cfg\",\"proxy-stat\":\"$stat\"}"
+    let raw="{\"proxy-status\":[$row]}"
+    assert proxy_answers(raw) is .Some(4u64)
+    assert proxy_answers(std.text.replace(raw,"System","Other")) is .None
+    assert proxy_answers(std.text.replace(raw,"40508 .","40509 .")) is .None
+    assert proxy_answers(std.text.replace(raw,"A.Rcvd","Cached")) is .None
+    assert proxy_answers(std.text.replace(raw,"https://","http://")) is .None
+    assert proxy_answers("{\"proxy-status\":[$row,$row]}") is .None
+}

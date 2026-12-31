@@ -1,0 +1,141 @@
+namespace cascade
+
+// RCI status arrays may contain an error even on HTTP 200. Only positive
+// responses can advance the component queue. A continued operation is polled,
+// never re-submitted.
+@derive(Copy,Eq) enum ComponentResult {Invalid,Failed,Waiting,Ready}
+fn component_result(root:std.json.DocNode) -> ComponentResult {
+    if root.kind()!=.Object || root.len()==0u64 {return .Invalid}
+    if root.get("error") is .Some(_) || root.get("errors") is .Some(_) {return .Failed}
+    if root.get("status") is .Some(list) {
+        if !web_unique(root,"status") || list.kind()!=.Array || list.len()==0u64 {return .Invalid}
+        for i in 0u64..list.len() {
+            let item=list.at(i) ?? return .Invalid
+            if !web_unique(item,"status") {return .Invalid}
+            let f=item.get("status") ?? return .Invalid
+            let status=f.as_str() ?? return .Invalid
+            if status=="error" {return .Failed}
+            if status!="ok" && status!="info" && status!="message" {return .Invalid}
+        }
+    }
+    if root.get("continued") is .Some(next) {
+        if !web_unique(root,"continued") {return .Invalid}
+        if next.as_bool() ?? return .Invalid {return .Waiting}
+    }
+    .Ready
+}
+fn catalog_value(node:std.json.DocNode,key:str) -> Option<str> {
+    if node.kind()!=.Object {return .None}
+    let field=node.get(key) ?? return .Some("")
+    if !web_unique(node,key) {return .None}
+    field.as_str()
+}
+fn catalog_refs(node:std.json.DocNode,key:str) -> Option<Vec<str>> {
+    let list=Vec.new<str>()
+    let value=catalog_value(node,key) ?? return .None
+    if value=="" {return .Some(move list)}
+    if value.len()>8192u64 {return .None}
+    for ref in std.text.split(value,",") {
+        let id=std.text.trim(ref)
+        if !component_id_valid(id) || swap_contains(list,id) {return .None}
+        list.push(id.clone())
+    }
+    .Some(move list)
+}
+fn catalog_entry(node:std.json.DocNode,id:str) -> Option<UpdateComponent> {
+    if !component_id_valid(id) {return .None}
+    let version=catalog_value(node,"version") ?? return .None
+    let installed=catalog_value(node,"installed") ?? return .None
+    let priority=catalog_value(node,"priority") ?? return .None
+    let depends=catalog_refs(node,"depend") ?? return .None
+    let conflicts=catalog_refs(node,"conflict") ?? return .None
+    if installed!="" && !component_version_valid(installed) {return .None}
+    let item=UpdateComponent {id:id.clone(),version:move version,installed:move installed,depends:move depends,conflicts:move conflicts,
+        locked:priority=="critical" || priority=="important"}
+    if node.get("queued") is .Some(flag) {
+        if !web_unique(node,"queued") {return .None}
+        item.queued=flag.as_bool() ?? return .None
+        item.queuedKnown=true
+    }
+    item.invalid=!component_version_valid(item.version) || (node.get("obsolete") is .Some(v) && (v.as_bool() ?? true))
+    .Some(move item)
+}
+fn rci_catalog(body:str) -> Option<Catalog> {
+    rci_catalog_from(body,"","")
+}
+fn rci_catalog_from(body:str,release:str,sandbox:str) -> Option<Catalog> {
+    if body.len()>4194304u64 {return .None}
+    let doc=std.json.Doc.parse(body) ?? return .None
+    let root=doc.root()
+    if component_result(root)!=.Ready || !web_unique(root,"component") ||
+        !web_unique(root,"firmware") {return .None}
+    let version=release.clone()
+    let current=sandbox.clone()
+    if root.get("local") is .Some(local) {
+        if !web_unique(root,"local") {return .None}
+        let localVersion=catalog_value(local,"version") ?? return .None
+        let localChannel=catalog_value(local,"sandbox") ?? return .None
+        if localVersion!="" {
+            if version!="" && localVersion!=version {return .None}
+            version=localVersion.clone()
+        }
+        if localChannel!="" {
+            if current!="" && localChannel!=current {return .None}
+            current=localChannel.clone()
+        }
+    }
+    let fw=root.get("firmware") ?? return .None
+    let items=root.get("component") ?? return .None
+    if items.kind()!=.Object || items.len()==0u64 || items.len()>1024u64 {return .None}
+    let channel=catalog_value(root,"sandbox") ?? return .None
+    let offerChannel=catalog_value(fw,"sandbox") ?? return .None
+    if channel=="" {channel=offerChannel.clone()}
+    if channel=="" || (offerChannel!="" && channel!=offerChannel) {return .None}
+    let base=items.get("base") ?? return .None
+    if version=="" {version=catalog_value(base,"installed") ?? return .None}
+    let offer=catalog_value(fw,"version") ?? return .None
+    if offer=="" {offer=catalog_value(base,"version") ?? return .None}
+    if current=="" || status_version(version)=="" || status_version(offer)=="" {return .None}
+    let c=Catalog {local:move version,offered:move offer,localChannel:move current,channel:move channel}
+    let fields=items.fields()
+    while fields.next(items) is .Some(field) {
+        let id=std.bytes.to_str(field.key()) ?? return .None
+        if component_for(c,id) is .Some(_) {return .None}
+        let entry=catalog_entry(field.value,id) ?? return .None
+        if id=="base" && entry.installed=="" {return .None}
+        if id=="wireguard" && entry.installed!="" {c.wireguardInstalled=true}
+        c.parts.push(move entry)
+    }
+    .Some(move c)
+}
+fn component_poll(mut term:RciSession,path:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    let response=rci_http(mut term,path,"{}") ?? return .None
+    let start=std.sys.Clock.now()
+    for i in 0u64..32u64 {
+        let doc=std.json.Doc.parse(response) ?? return .None
+        if term.firmwareStep!="" {term.firmwareCode=swap_error_code(response)}
+        match component_result(doc.root()) {
+            .Ready=>return .Some(move response)
+            .Waiting=>{}
+            _=>return .None
+        }
+        if std.sys.Clock.now()-start>30000000000u64 {return .None}
+        std.sys.Clock.sleep(std.time.millis(1000))
+        response=rci_http(mut term,path,"") ?? return .None
+    }
+    .None
+}
+fn rci_list(mut term:RciSession) -> Option<Catalog> needs {std.sys.Process,std.sys.Clock} {
+    let body=component_poll(mut term,"/rci/components/list") ?? return .None
+    if rci_catalog(body) is .Some(c) {return .Some(move c)}
+    // Some releases omit local.*. A selected sandbox alone does not establish
+    // the installed channel. Require a second authenticated version read.
+    let version=rci_http(mut term,"/rci/show/version","") ?? return .None
+    let doc=std.json.Doc.parse(version) ?? return .None
+    let root=doc.root()
+    if component_result(root)!=.Ready {return .None}
+    let release=catalog_value(root,"release") ?? return .None
+    let sandbox=catalog_value(root,"sandbox") ?? return .None
+    if sandbox=="" || status_version(release)=="" {return .None}
+    rci_catalog_from(body,release,sandbox)
+}

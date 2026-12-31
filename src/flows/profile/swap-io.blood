@@ -1,0 +1,108 @@
+namespace cascade
+
+@derive(Copy, Eq) enum SwapState { Idle, Preparing, Installing, Routing, Binding, DNS, Verifying, Saving, Undoing, Applied, Restored, Stopped, BackupError, FileError, Drift, Attention }
+struct SwapHistory { available:bool=false, prior:SwapRead=SwapRead {}, installed:[u8;32]=std.crypto.sha256("absent") }
+fn swap_busy(x:SwapState) -> bool {
+    match x {
+        .Preparing | .Installing | .Routing | .Binding | .DNS | .Verifying | .Saving | .Undoing => true
+        _ => false
+    }
+}
+fn swap_report(c:AuthControl,step:SwapState,n:u64,total:u64,replies:std.sync.Channel<AuthResult>) {
+    let _=replies.try_send(AuthResult {id:c.id,phase:.Verified,swap:step,serial:c.serial,confirmed:n,total})
+}
+fn swap_command(mut term:RciSession,line:str,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    if !c.apply || !c.accept || c.serial==0u64 || line=="" || line.len()>2048u64 {return .Rejected}
+    let bytes=std.bytes.of_str(line)
+    defer bytes.truncate_zeroize(0u64)
+    for b in bytes.view_of() {if b<32u8 || b>126u8 {return .Rejected}}
+    if cancelled(c.id,controls) {return .Cancelled}
+    let frame=Frame {}
+    defer frame.data.truncate_zeroize(0u64)
+    let fault=rci_frame(mut term,line,mut frame,c.id,controls,true)
+    if fault!=.None {return fault}
+    for raw in std.text.lines(frame.data.to_str() ?? return .Rejected) {
+        let v=std.text.trim(raw)
+        if v==line || v=="" {continue}
+        let t=std.text.ascii_lower_str(v)
+        if std.text.starts_with(t,"%") || std.text.contains(t,"error[") || std.text.contains(t,"failed") ||
+            std.text.contains(t,"denied") || std.text.contains(t,"invalid") || std.text.contains(t,"no such") ||
+            std.text.contains(t,"unknown command") || std.text.contains(t,"command::") || std.text.contains(t,"cannot") ||
+            std.text.contains(t,"not found") || std.text.contains(t,"already exists") {return .Rejected}
+    }
+    .None
+}
+fn swap_read(mut term:RciSession,mut m:SwapRead,startup:bool,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let line=if startup {"more startup-config"} else {"show running-config"}
+    let frame=Frame {routesOnly:true,scan:RouteScan {swap:SwapRead {old:m.old.clone(),fresh:m.fresh.clone(),setup:SetupScan {enabled:m.setup.enabled}}}}
+    defer frame.data.truncate_zeroize(0u64)
+    let err=rci_frame(mut term,line,mut frame,c.id,controls,false)
+    if err!=.None {return err}
+    if frame.scan.invalid || !frame.scan.model || !frame.scan.version || !frame.scan.ended {return .Rejected}
+    m=move frame.scan.swap
+    .None
+}
+fn swap_save(mut term:RciSession,want:SwapRead,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let refused=false
+    save_checked(mut term,want,c,controls,mut refused)
+}
+// A rejected read (including malformed startup data) is not a refused save.
+fn save_checked(mut term:RciSession,want:SwapRead,c:AuthControl,controls:std.sync.Channel<AuthControl>,mut refused:bool) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    refused=false
+    let live=SwapRead {}
+    let err=swap_read(mut term,mut live,false,c,controls)
+    if err!=.None {return err}
+    if !same_stamp(want.stamp,live.stamp) {return .Rejected}
+    term.saveGoal=.Some(want.stamp);term.saveSerial=c.serial
+    err=swap_command(mut term,"system configuration save",c,controls)
+    refused=err==.Rejected
+    if err!=.None {return err}
+    for i in 0u64..12u64 {
+        std.sys.Clock.sleep(std.time.millis(450))
+        let saved=SwapRead {}
+        err=swap_read(mut term,mut saved,true,c,controls)
+        if err!=.None {return err}
+        if same_stamp(saved.stamp,want.stamp) {return .None}
+    }
+    .Unexpected
+}
+fn swap_probe(mut term:RciSession,target:str,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    for attempt in 0u64..4u64 {
+        let fault=probe_tunnel(mut term,target,c,controls)
+        if fault!=.Rejected && fault!=.None {return fault}
+        if fault==.None {
+            let frame=Frame {}
+            defer frame.data.truncate_zeroize(0u64)
+            fault=rci_frame(mut term,"show interface $target",mut frame,c.id,controls,false)
+            if fault!=.None {return fault}
+            let found=false;let up=false;let online=false;let fresh=false;let rx=false;let tx=false
+            for raw in std.text.lines(frame.data.to_str() ?? return .Rejected) {
+                let p=std.text.split_whitespace(raw)
+                if p.len()!=2u64 {continue}
+                if p[0]=="id:" && p[1]==target {found=true}
+                if p[0]=="connected:" && p[1]=="yes" {up=true}
+                if p[0]=="online:" && p[1]=="yes" {online=true}
+                if p[0]=="last-handshake:" && (std.num.parse_u64(p[1]) ?? 999u64)<180u64 {fresh=true}
+                if p[0]=="rxbytes:" && (std.num.parse_u64(p[1]) ?? 0u64)>0u64 {rx=true}
+                if p[0]=="txbytes:" && (std.num.parse_u64(p[1]) ?? 0u64)>0u64 {tx=true}
+            }
+            if found && up && online && fresh && rx && tx {return .None}
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    .Rejected
+}
+fn swap_backup(path:str,b:SwapRead) -> bool needs {std.sys.Fs} {
+    if path=="" || !wg_id(b.old) || !wg_id(b.fresh) || b.bad || !b.oldSeen || b.newSeen {return false}
+    let data=std.bytes.of_str("Cascade bindings v1\nOriginal interface retained on router: ${b.old}\nReplacement: ${b.fresh}\nOriginal priority: ${b.oldPriority}\n")
+    for p in b.policies {data.push_bytes("ip policy $p permit global ${b.old}${b.oldOrder}\n")}
+    for item in b.before {
+        let row=route_move(item,b.old,false)
+        data.push_bytes("$row\n")
+    }
+    let out=std.sys.AtomicFile.create(path,0o600u32) ?? return false
+    out.write_all(data.view_of()) ?? {out.abort();return false}
+    out.commit_durable(.Stable) ?? return false
+    let saved=std.sys.Fs.read_regular_bounded_nofollow(path,4194304u64) ?? return false
+    std.bytes.cmp(saved.view_of(),data.view_of()) is .Equal
+}

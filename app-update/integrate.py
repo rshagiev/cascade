@@ -4,7 +4,7 @@ import sys,re,shutil
 src,out=map(lambda s:Path(s).resolve(),sys.argv[1:3])
 version=sys.argv[3]
 if not re.fullmatch(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}',version): raise ValueError('stable version required')
-s=(src/'cascade.blood').read_text()
+s=(src/'src/app/cascade.blood').read_text()
 def sub(a,b):
  global s
  if s.count(a)!=1: raise ValueError('Review integration anchor '+a)
@@ -76,7 +76,7 @@ sub('        std.sync.Channel.release(move catalogJobs)','''        std.sync.Cha
         std.sync.Channel.release(move releaseReplies)
         std.sync.Channel.release(move catalogJobs)''')
 out.mkdir(parents=True,exist_ok=False)
-for f in [*src.glob('*.blood'),src/'package.lock']:shutil.copyfile(f,out/f.name)
+for f in [src/'package.blood', *(src/'src').rglob('*.blood'),src/'package.lock']:shutil.copyfile(f,out/f.name)
 # Native document providers are package inputs on all desktop targets.
 (out/'packaging').mkdir()
 for name in ('documents.m','documents-stub.c'):

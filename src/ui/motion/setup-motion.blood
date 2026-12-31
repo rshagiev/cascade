@@ -1,0 +1,172 @@
+namespace cascade
+fn first_begin(mut s:State) {
+    s.stage=.Connection;s.first.phase=0u64;s.first.start=0u64;s.first.successAt=0u64
+    s.first.exceptions=false;s.first.component=setup_component(s.device.snapshot)
+    s.work.keyStamp=0u64;s.work.turnStart=0u64
+    s.work.keyDepth=0.0;s.work.keyTurn=0u64;s.work.profilePercent=0u64;s.work.swap=.Preparing
+    if s.first.component {
+        s.updateOpen=true;s.flash.approach=false;s.flash.leaving=false;s.flash.opened=0u64
+        s.flash.phase=.Backup;s.flash.epoch=0u64;s.flash.elapsed=0.0;s.flash.age=2500.0
+        s.flash.component=true
+    }
+}
+fn first_exit(mut s:State) {
+    s.first.component=false;s.updateOpen=false;s.flash.component=false;s.flash.phase=.Ready;s.flash.epoch=0u64;s.flash.elapsed=0.0
+}
+fn first_navigate(mut s:State) -> bool {
+    if !setup_screen(s) || s.profile.opened {return false}
+    if s.work.swap==.Applied {
+        if !s.first.returning || s.earth.active {return true}
+        finish_vpn(mut s);return true
+    }
+    if s.work.swap==.Attention {
+        first_exit(mut s)
+        if s.visualPreview {s.work.swap=.Idle;s.stage=.Router;s.first.demo="";s.work.keyDepth=0.0;s.work.keyTurn=0u64}
+        else {s.stage=.Router;s.diagnosticStep=3u8;if s.work.reconnect is .None {s.work=Work {}}}
+        return true
+    }
+    if swap_busy(s.work.swap) {return true}
+    if s.work.swap!=.Idle {
+        first_exit(mut s);s.work.swap=.Idle;s.work.keyDepth=0.0;s.work.keyTurn=0u64;s.work.profilePercent=0u64
+        s.work.previewReplacement=0u64;s.first.phase=0u64;s.first.demo="";return true
+    }
+    if !setup_ready(s) {return true}
+    if s.stage==.Connection && s.work.mode==.Except && !s.first.exceptions {s.first.exceptions=true;return true}
+    if s.visualPreview {
+        if s.stage==.Connection && s.work.mode==.Services {s.stage=.Routes;s.work.coverageKnown=true;refresh_pack_counts(mut s.work,s.routeCatalog)}
+        else {first_begin(mut s)}
+        return true
+    }
+    false
+}
+fn first_progress(mut s:State,r:AuthResult) {
+    if s.first.component {
+        if r.swap==.Preparing {s.flash.phase=.Check;s.flash.elapsed=1550.0}
+        if r.swap==.Installing {s.flash.phase=.Write;s.flash.elapsed=2600.0}
+        if !swap_busy(r.swap) {first_exit(mut s)}
+        return
+    }
+    let phase=match r.swap {
+        .Preparing=>0u64,.Installing=>1u64,.DNS=>2u64,.Routing=>3u64,.Binding=>4u64,.Verifying|.Saving=>5u64,.Applied=>6u64
+        _=>s.first.phase
+    }
+    s.first.phase=phase
+    s.work.profilePercent=if phase==6u64 {100u64} else if r.swap==.Saving {98u64} else {phase*16u64+if phase==3u64 && r.total>0u64 {r.confirmed*16u64/r.total} else {0u64}}
+}
+fn first_tick(mut s:State,now:u64) {
+    if !setup_screen(s) || s.first.returning {return}
+    if s.visualPreview && s.first.component && s.flash.phase==.Complete && s.flash.elapsed>=20400.0 {
+        first_exit(mut s)
+        if s.first.demo=="lost" {s.work.swap=.Attention;return}
+        s.device.snapshot.wgComponent=true;s.device.snapshot.wireguard=.Listed
+        s.first.start=0u64
+    }
+    if s.first.component {return}
+    if s.visualPreview && swap_busy(s.work.swap) {
+        if s.first.start==0u64 {s.first.start=now}
+        let ms=(now-s.first.start)/1000000u64
+        let steps=[SwapState.Preparing,SwapState.Installing,SwapState.DNS,SwapState.Routing,SwapState.Binding,SwapState.Verifying,SwapState.Applied]
+        let n=0u64
+        for t in [900u64,2120u64,3240u64,4630u64,5950u64,7500u64] {if ms>=t {n+=1u64}}
+        s.first.phase=n;s.work.swap=steps[n]
+        s.work.profilePercent=std.num.min<u64>(100u64,ms/75u64)
+        if s.first.demo=="rollback" && n==6u64 {s.work.swap=if ms<9760u64 {.Undoing} else {.Restored};s.first.phase=5u64}
+        if s.first.demo=="lost" && n>=5u64 {s.work.swap=.Attention}
+    }
+    if s.work.swap==.Applied {
+        if s.first.successAt==0u64 {s.first.successAt=now}
+        let dt=now-s.first.successAt
+        s.work.keyDepth=1.0;s.work.keyTurn=std.num.min<u64>(48u64,dt/19000000u64)
+        if dt>=1332000000u64 || s.earth.reduced {
+            celebrate_vpn(mut s)
+        }
+    } else if s.work.swap==.Undoing {
+        s.work.keyTurn=0u64;key_follow(mut s.work,now,true)
+    } else if swap_busy(s.work.swap) {
+        key_follow(mut s.work,now,false)
+    }
+}
+fn first_preview(mut s:State,arg:str,now:u64=7000000000u64) {
+    s.first.preview=true;s.stage=.Router
+    let snap=s.device.snapshot.clone()
+    snap.inventory=Inventory {records:1u64,typed:1u64};snap.vpn=0u64;snap.wgComponent=false
+    snap.wireguard=.Absent;snap.auditConfig=AuditConfig {known:true};snap.routeMappingKnown=true;snap.availability=.Current
+    snap.updateCatalog=Catalog {local:snap.version.clone(),offered:snap.version.clone(),parts:[UpdateComponent {id:"wireguard",version:"1",queuedKnown:true}]}
+    s.device.snapshot=move snap
+    if arg=="--preview-setup" {
+        s.routerMotion.start=now;s.routerMotion.generation=s.device.generation
+        s.routerMotion.verified=now-3000000000u64;s.routerMotion.found=now-6000000000u64
+        return
+    }
+    s.stage=.Connection
+    if arg=="--preview-setup-key" {return}
+    s.profile.selectedName="пример.conf";s.profile.kind=.Amnezia
+    if arg=="--preview-setup-except" {s.work.mode=.Except;s.first.exceptions=true;return}
+    if arg=="--preview-setup-picked" {return}
+    if arg=="--preview-setup-all" {s.work.mode=.All;return}
+    if arg=="--preview-setup-services" {s.stage=.Routes;return}
+    if arg!="--preview-setup-flash" {s.device.snapshot.wgComponent=true;s.device.snapshot.wireguard=.Listed}
+    if arg=="--preview-setup-lost" {s.first.demo="lost"}
+    if arg=="--preview-setup-rollback" {s.first.demo="rollback"}
+    for i in 0u64..s.routeCatalog.packs.len() {if s.routeCatalog.packs[i].name=="YouTube" {s.work.selectedPacks.push(i);break}}
+    first_begin(mut s)
+}
+fn first_host(name:str) -> str {
+    match name {
+        "YouTube"=>"www.youtube.com","Telegram"=>"web.telegram.org","ChatGPT"=>"chatgpt.com","Instagram"=>"www.instagram.com",
+        "Discord"=>"discord.com","Spotify"=>"open.spotify.com","Claude"=>"claude.ai","WhatsApp"=>"web.whatsapp.com",
+        "Netflix"=>"www.netflix.com","X (Twitter)"|"X"=>"x.com","GitHub"=>"github.com","Steam"=>"store.steampowered.com",
+        "Twitch"=>"www.twitch.tv","Google"=>"www.google.com","TikTok"=>"www.tiktok.com","Facebook"=>"www.facebook.com",
+        "Microsoft"=>"www.microsoft.com","Gemini"=>"gemini.google.com","Roblox"=>"www.roblox.com",_=>""
+    }
+}
+fn first_site(s:State) -> str {
+    if s.work.mode==.Services {
+        let other=""
+        for i in s.work.selectedPacks {
+            if i>=s.routeCatalog.packs.len() {continue}
+            let name=s.routeCatalog.packs[i].name
+            if name=="YouTube" {return "YouTube"}
+            if other=="" && first_host(name)!="" {other=name.clone()}
+        }
+        return move other
+    }
+    for name in ["YouTube","Telegram","ChatGPT","Instagram","Discord","Spotify","Claude","WhatsApp","Netflix","X"] {
+        let host=first_host(name)
+        let skip=false
+        if s.work.mode==.Except {for d in setup_domains(s.work.input.value) {if host==d || std.text.ends_with(host,".$d") {skip=true}}}
+        if !skip {return name.clone()}
+    }
+    ""
+}
+
+fn celebrate_vpn(mut s:State) {
+    s.first.returning=true;s.earth.celebrate=true;s.earth.fold=0.0
+    s.earth.stamp=0u64;s.earth.reverse=true;s.earth.active=s.earth.ready && !s.earth.reduced
+    s.earth.p=if s.earth.active {0.665} else {0.0}
+    s.earth.elapsed=(earth_time(s.earth.p)*1000000.0).to_u64()
+}
+fn finish_vpn(mut s:State) {
+    if !s.earth.reduced && !s.earth.disk.is_none() && !s.menu.globe.is_none() {
+        s.menu.landing=0.0;s.menu.landingStamp=0u64
+        return
+    }
+    enter_menu(mut s)
+}
+fn enter_menu(mut s:State) {
+    if s.first.standalone {
+        s.first=FirstUI {};s.earth.celebrate=false;s.earth.p=0.0;s.earth.active=false
+        return
+    }
+    s.earth.celebrate=false;s.first=FirstUI {};s.work=Work {};s.device.plan=ChangePlan {}
+    s.profile=ProfilePicker {home:s.profile.home.clone(),configDir:s.profile.configDir.clone()}
+    s.stage=.Choice;s.menu.turn=1.0
+}
+fn replacement_next(mut s:State) {
+    if s.stage!=.Connection || s.work.intent!=.Replace || s.earth.active {return}
+    if s.visualPreview && s.work.previewReplacement==7u64 {s.work.swap=.Applied}
+    if s.work.swap!=.Applied {return}
+    if s.first.returning {finish_vpn(mut s);return}
+    s.first=FirstUI {preview:s.visualPreview}
+    celebrate_vpn(mut s)
+}
