@@ -43,6 +43,8 @@ CASCADE_OFFSCREEN_SMOKE=1 "$PWD/build/local/Cascade.app/Contents/MacOS/Cascade" 
 
 ## Где что лежит
 
+[Документация проекта](docs/README.md) · [Философия](docs/PRODUCT-PHILOSOPHY.md) · [Проверка выпуска](docs/REPOSITORY-ACCEPTANCE.md)
+
 - [Состояние и переходы](src/app/cascade.blood), [сессия роутера](src/router/session.blood), [вход](src/router/rci-login.blood).
 - [Выбор маршрутов](src/flows/routes/route-resolution.blood), [память сервисов](src/flows/routes/route-memory.blood), [объединение подтверждённых сетей](src/core/compact.blood).
 - [Упаковка кадров](src/app/pack-frames.blood), [ресурсы приложения](assets/), [сборка](scripts/build-compact.sh).
