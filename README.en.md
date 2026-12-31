@@ -5,7 +5,7 @@
 <h1 align="center">Cascade</h1>
 <p align="center"><strong>A VPN for your home. One connection for all your devices.</strong></p>
 <p align="center">
-  Set up WireGuard or AmneziaWG on a Keenetic or Netcraze router.<br>
+  A native <a href="https://blood-lang.org/">Blood</a> app for WireGuard and AmneziaWG on Keenetic and Netcraze routers.<br>
   Choose which services use the VPN and which connect directly.
 </p>
 <p align="center">
@@ -55,7 +55,7 @@ Windows Demo simulates setup offline and leaves your network untouched.
 
 ## Beta limitations
 
-We tested the offline interface on Mac and used a simulator for router operations. This release has not been tested on a physical router. The Windows and Linux builds have not been run on their target systems. macOS uses an ad hoc signature without notarization. Windows builds lack Authenticode signatures. Keep system protection enabled if the app is blocked.
+We tested the offline interface on Mac and used a simulator for router operations. This release has not been tested on a physical router. On Ubuntu 24.04.3 x64, the installer ran and Cascade rendered its first frame offscreen via Vulkan. Interactive Linux GUI, Linux ARM64 and Windows runtime remain untested. macOS uses an ad hoc signature without notarization. Windows builds lack Authenticode signatures. Keep system protection enabled if the app is blocked.
 
 Cascade offers updates in the app and checks the signed manifest and package checksum before installation. The demo has no updater.
 
