@@ -28,3 +28,9 @@ Complexity belongs inside the product, not in the user's instructions or in the 
 - Finish the whole intended path through independent acceptance. Distinguish automated tests, simulator execution, real environment execution and public delivery. Say what is still unverified. Report the meaningful result, not the volume of work; use a real screenshot or brief recording when it proves the result, not for routine status.
 
 Based on the [Cascade product philosophy](../../../docs/PRODUCT-PHILOSOPHY.md).
+
+## Cascade release checks
+
+Start with the [release record](../../../docs/RELEASE-0.1.1.md) and [repository checklist](../../../docs/REPOSITORY-ACCEPTANCE.md). Check the second action in the same session, cancellation, lost replies and a restart. Treat a cached DNS answer, a responsive management panel and verified tunnel traffic as different observations.
+
+Before moving source files, compare the entry points, dependency graph and staged files by basename and content. Run a clean application build as well as tests. For an update, identify the installed version, target version and signed repository identity separately. Verify anonymous downloads and the first frame after restart using an isolated previous installation.

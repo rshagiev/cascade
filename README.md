@@ -11,13 +11,13 @@
 </p>
 <p align="center">
   <strong>Скачать · 0.1.1 BETA</strong><br>
-  <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
+  <a href="https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Windows-x64.exe"><strong>Windows x64</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
+  <a href="https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
   &nbsp; · &nbsp;
-  <strong>Linux</strong> <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-x64.run">x64</a> / <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-arm64.run">ARM64</a>
+  <strong>Linux</strong> <a href="https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Linux-x64.run">x64</a> / <a href="https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Linux-arm64.run">ARM64</a>
 </p>
-<p align="center"><a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Demo-Windows-x64.exe">Попробовать без роутера · Windows Demo</a></p>
+<p align="center"><a href="https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Demo-Windows-x64.exe">Попробовать без роутера · Windows Demo</a></p>
 
 ![В Cascade выбраны Telegram, ChatGPT и Discord. На глобусе видны пути через VPN и напрямую](media/services.png)
 
@@ -37,11 +37,13 @@
 
 ## Скачать
 
-- **[Windows x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe)** — откройте EXE. Cascade установится для вашего пользователя и запустится. В следующий раз откройте его из меню «Пуск».
-- **[macOS · Apple Silicon](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg)** — откройте DMG, перетащите Cascade в Applications и запустите оттуда.
-- **Linux · [x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-x64.run) / [ARM64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-arm64.run)** — откройте терминал в папке загрузки и выполните `sh Cascade-Linux-x64.run` или `sh Cascade-Linux-arm64.run`. Запускайте без sudo. После установки Cascade появится в меню приложений.
+- **[Windows x64](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Windows-x64.exe)** — откройте EXE. Cascade установится для вашего пользователя и запустится. В следующий раз откройте его из меню «Пуск».
+- **[macOS · Apple Silicon](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-macOS-arm64.dmg)** — откройте DMG, перетащите Cascade в Applications и запустите оттуда.
+- **Linux · [x64](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Linux-x64.run) / [ARM64](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Linux-arm64.run)** — откройте терминал в папке загрузки и выполните `sh Cascade-Linux-x64.run` или `sh Cascade-Linux-arm64.run`. Запускайте без sudo. После установки Cascade появится в меню приложений.
 
-**[Windows Demo](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Demo-Windows-x64.exe)** открывается одним файлом без установки. 
+**[Windows Demo](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Demo-Windows-x64.exe)** открывается одним файлом без установки.
+
+**Уже пользуетесь 0.1.0?** В официальной сборке нажмите **«Обновить»** вверху окна. Эта кнопка обновляет Cascade на компьютере. Прошивка роутера обновляется отдельно.
 
 ## Первое подключение
 
@@ -50,6 +52,12 @@
 3. Отметьте сервисы или выберите весь интернет. Нажмите **«Настроить VPN»** и дождитесь проверки связи.
 
 Сначала сохраните резервную копию настроек роутера. Вход по локальному IP использует HTTP, поэтому работайте только в доверенной сети. В режиме «Весь интернет» при обрыве VPN доступ в интернет для этой сети остановится.
+
+## Если VPN уже настроен
+
+Откройте **«Добавить маршруты»**, отметьте Telegram и нажмите **«Добавить»**. После подтверждения сохранения можно сразу выбрать следующий сервис. Серые галочки показывают настроенные сервисы, красные — новый выбор. Если подходящих туннелей несколько, сначала выберите нужный.
+
+Для нового файла подключения выберите **«Заменить профиль»**. В **«Оптимизировать VPN»** проверьте предложения по DNS и маршрутам. Применяются только отмеченные изменения. Объединять можно подходящие маршруты, которые Cascade добавил и проверил в текущем сеансе. Старые правила остаются на месте.
 
 ## Частые вопросы
 
@@ -69,22 +77,24 @@ Cascade не предоставляет VPN. Для нового подключ�
 
 Интерфейс Cascade и демо на русском языке. [Исходный код Cascade](https://github.com/rshagiev/cascade/tree/v0.1.1) открыт под [лицензией MIT](LICENSE). Для сторонних компонентов, данных и изображений действуют [их собственные условия](NOTICE.md). Уведомления также доступны в папке `assets` внутри сборок.
 
-Проверили автономный интерфейс на Mac и операции на симуляторе. В ходе разработки на Keenetic проверили добавление маршрутов, замену профиля и проверку связи. Для версии 0.1.0 на Ubuntu 24.04.3 x64 проверены установщик и первый кадр Vulkan без окна. Полноценный Linux GUI, Linux ARM64 и запуск Windows ещё не проверены. На macOS используется подпись ad hoc без нотариализации, на Windows нет подписи Authenticode. Если система блокирует запуск, не отключайте защиту.
+На Mac с Apple Silicon проверили запуск и обновление через приложение с 0.1.0 до 0.1.1, включая перезапуск и сохранность тестовых настроек. При разработке на Keenetic проверили добавление маршрутов, замену профиля и проверку связи. Новые проверки восстановления после прошивки прошли на имитаторе.
 
-Когда появится новая версия, Cascade предложит обновление в окне приложения. Перед установкой он проверит подпись манифеста и контрольную сумму пакета. В демо обновлений нет.
+Пакеты Windows и Linux проверили без запуска 0.1.1 на этих системах. На macOS используется подпись ad hoc без нотариализации, на Windows нет подписи Authenticode. Не отключайте защиту системы. Официальное приложение проверяет подпись манифеста и контрольную сумму обновления. В Windows Demo обновлятора нет.
 
-[Что вошло в выпуск и контрольные суммы](https://github.com/rshagiev/cascade/releases/latest) · [Сообщить об ошибке](https://github.com/rshagiev/cascade/issues)
+[Результаты проверок](docs/RELEASE-0.1.1.md) · [Документация проекта](docs/README.md)
+
+[Что вошло в выпуск и контрольные суммы](https://github.com/rshagiev/cascade/releases/tag/v0.1.1) · [Сообщить об ошибке](https://github.com/rshagiev/cascade/issues)
 
 Вопросы видны всем. Укажите версию Cascade, систему и шаг, на котором возникла проблема. Не прикладывайте пароли, ключи, адреса, файлы конфигурации и резервные копии.
 
 <details>
 <summary>Архивы для ручной установки и проверка файлов</summary>
 
-[ZIP для Windows](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.zip) · [ZIP для Mac](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.zip) · [Linux x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-x64.tar.gz) · [Linux ARM64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-arm64.tar.gz) · [ZIP демо](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Demo-Windows-x64.zip)
+[ZIP для Windows](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Windows-x64.zip) · [ZIP для Mac](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-macOS-arm64.zip) · [Linux x64](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Linux-x64.tar.gz) · [Linux ARM64](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Linux-arm64.tar.gz) · [ZIP демо](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-Demo-Windows-x64.zip)
 
 Распакуйте архив целиком. Сохраните имена папок и файлы рядом с приложением. Для обычной установки достаточно одной ссылки вверху страницы.
 
-[Суммы установщиков](https://github.com/rshagiev/cascade/releases/latest/download/INSTALLER-SHA256SUMS) · [Подпись Ed25519](https://github.com/rshagiev/cascade/releases/latest/download/INSTALLER-SHA256SUMS.sig) · [Суммы архивов](https://github.com/rshagiev/cascade/releases/latest/download/SHA256SUMS) · [Манифест обновлений](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-stable.json)
+[Суммы установщиков](https://github.com/rshagiev/cascade/releases/download/v0.1.1/INSTALLER-SHA256SUMS) · [Подпись Ed25519](https://github.com/rshagiev/cascade/releases/download/v0.1.1/INSTALLER-SHA256SUMS.sig) · [Суммы архивов](https://github.com/rshagiev/cascade/releases/download/v0.1.1/SHA256SUMS) · [Манифест обновлений](https://github.com/rshagiev/cascade/releases/download/v0.1.1/Cascade-stable.json)
 
 Установщики Windows собраны с помощью [NSIS 3.13](https://nsis.sourceforge.io/Download). [Исходники NSIS и модуля LZMA](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/).
 
