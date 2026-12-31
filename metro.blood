@@ -1,0 +1,353 @@
+namespace cascade
+
+// One travelled distance for all parts of the scene, like moving to another metro station.
+// The left viewport clips the outbound computer instead of fading an unrelated screen.
+fn metro_travel(t: f32) -> f32 { 240.0 * std.num.clamp<f32>(t,0.0,1.0) }
+fn metro_panel(t: f32, slide: f32) -> f32 { 216.0 * slide + metro_travel(t) }
+
+// The divider and the choice viewport share the same vertical insets.
+// The existing diagnostics divider retains its approved IP-aligned position.
+fn metro_top(t: f32) -> f32 { 24.0 * t }
+fn metro_bottom(t: f32) -> f32 { 48.0 - 6.0 * t }
+
+fn glyph_line(mut c: ui.canvas.Ctx, x: f32, y: f32, xx: f32, yy: f32, s: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(xx,yy),s)
+}
+fn glyph_box(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, s: ui.canvas.StrokeStyle) {
+    glyph_line(mut c,x,y,x+w,y,s)
+    glyph_line(mut c,x+w,y,x+w,y+h,s)
+    glyph_line(mut c,x+w,y+h,x,y+h,s)
+    glyph_line(mut c,x,y+h,x,y,s)
+}
+fn glyph_arrow(mut c: ui.canvas.Ctx, x: f32, y: f32, span: f32, s: ui.canvas.StrokeStyle) {
+    glyph_line(mut c,x,y,x+span,y,s)
+    glyph_line(mut c,x+span-5.0,y-4.0,x+span,y,s)
+    glyph_line(mut c,x+span,y,x+span-5.0,y+4.0,s)
+}
+fn glyph_file(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, active: bool) {
+    let light = ui.Color.srgb(238u8,236u8,230u8,1.0)
+    let dim = ui.Color.srgb(151u8,148u8,143u8,1.0)
+    let red = ui.Color.srgb(255u8,66u8,88u8,1.0)
+    let edge = ui.canvas.StrokeStyle { width: 1.3, ink: if active { light } else { dim } }
+    let hair = ui.canvas.StrokeStyle { width: 1.0, ink: dim }
+    let accent = ui.canvas.StrokeStyle { width: 1.0, ink: red }
+    let fold = 12.0
+    glyph_line(mut c,x,y+h,x,y,edge)
+    glyph_line(mut c,x,y,x+w-fold,y,edge)
+    glyph_line(mut c,x+w-fold,y,x+w,y+fold,edge)
+    glyph_line(mut c,x+w,y+fold,x+w,y+h,edge)
+    glyph_line(mut c,x+w,y+h,x,y+h,edge)
+    glyph_line(mut c,x+w-fold,y,x+w-fold,y+fold,hair)
+    glyph_line(mut c,x+w-fold,y+fold,x+w,y+fold,hair)
+    for k in 0u64..3u64 {
+        let scale = if k == 0u64 { 0.70 } else if k == 1u64 { 0.48 } else { 0.62 }
+        let yy = y+20.0+6.0*k.to_f32()
+        glyph_line(mut c,x+9.0,yy,x+9.0+(w-17.0)*scale,yy,if active && k == 1u64 { accent } else { hair })
+    }
+}
+
+// The two destinations use a single coordinate system. Never draw independent
+// cables that end at the clip boundary: one continuous fork reaches both controls.
+@derive(Copy) struct BranchGeometry { sourceX: f32, sourceY: f32, trunkX: f32, endX: f32, upperY: f32, lowerY: f32 }
+fn branch_geometry(vp: ui.Size, t: f32, slide: f32) -> BranchGeometry {
+    let w = vp.w - 64.0
+    let x = w - metro_panel(t,slide)
+    let dy = (vp.h-620.0)*0.5
+    // Owner's final composition: the physical side seam, not the top slope.
+    // The lead starts just beyond the enclosure and gently emerges into view.
+    BranchGeometry { sourceX:x-79.0,sourceY:184.0+dy,trunkX:x-15.0,endX:x+30.0,upperY:68.0+dy,lowerY:300.0+dy }
+}
+fn choice_id(name: str) -> ui.Id {
+    ui.Id.root().child("window-frame").child("root").child("body").child("network").child("diagnostic-scene").child("scene-row").child("inspector-reveal").child("choices").child("selection-row").child(name)
+}
+fn branch_hover(s: State, mut v: ui.View<Msg>) -> u8 {
+    if s.stage != .Choice { return 0u8 }
+    let routes = choice_id("routes")
+    let optimize = choice_id("optimize")
+    let replace = choice_id("replace")
+    if v.hover_within(routes) { 1u8 }
+    else if v.hover_within(optimize) { 2u8 }
+    else if v.hover_within(replace) { 3u8 }
+    else if s.focusedControl == routes { 1u8 }
+    else if s.focusedControl == optimize { 2u8 }
+    else if s.focusedControl == replace { 3u8 }
+    else { 0u8 }
+}
+
+// A single path distance is measured in points, not per-segment percentages.
+// The arc is exactly a quarter circle (the Bézier approximation stays tangent).
+// Reaching the router's first corner does not suddenly illuminate a later piece.
+@derive(Copy) struct RouteMeasure { lead: f32, straight: f32, bend: f32, finish: f32, radius: f32, sign: f32, targetY: f32 }
+fn route_measure(g: BranchGeometry, branch: u8) -> RouteMeasure {
+    let targetY = if branch==1u8 { g.upperY } else if branch==2u8 { g.sourceY } else { g.lowerY }
+    let distance = std.f32.abs(g.sourceY-targetY)
+    let radius = std.num.min<f32>(12.0,distance)
+    RouteMeasure { lead:g.trunkX-g.sourceX,straight:distance-radius,bend:radius*1.5707963,finish:g.endX-g.trunkX-radius,
+        radius,sign:if g.sourceY >= targetY { 1.0 } else { -1.0 },targetY }
+}
+fn route_total(m: RouteMeasure) -> f32 { m.lead+m.straight+m.bend+m.finish }
+fn stroke_window(start: f32, length: f32, lo: f32, hi: f32, s: ui.canvas.StrokeStyle) -> Option<ui.canvas.StrokeStyle> {
+    if length <= 0.0001 || hi <= start || lo >= start+length || hi <= lo { return .None }
+    let a = std.num.clamp<f32>((lo-start)/length,0.0,1.0)
+    let b = std.num.clamp<f32>((hi-start)/length,0.0,1.0)
+    .Some(s.sliced(a,b))
+}
+fn route_window(mut c: ui.canvas.Ctx, g: BranchGeometry, branch: u8, lo: f32, hi: f32, s: ui.canvas.StrokeStyle) {
+    let m = route_measure(g,branch)
+    let y = m.targetY+m.sign*m.radius
+    if stroke_window(0.0,m.lead,lo,hi,s) is .Some(st) { glyph_line(mut c,g.sourceX,g.sourceY,g.trunkX,g.sourceY,st) }
+    if stroke_window(m.lead,m.straight,lo,hi,s) is .Some(st) { glyph_line(mut c,g.trunkX,g.sourceY,g.trunkX,y,st) }
+    if stroke_window(m.lead+m.straight,m.bend,lo,hi,s) is .Some(st) {
+        let k = m.radius*0.5522848
+        c.cubic_bezier(ui.canvas.Pt.new(g.trunkX,y),ui.canvas.Pt.new(g.trunkX,y-m.sign*k),ui.canvas.Pt.new(g.trunkX+m.radius-k,m.targetY),ui.canvas.Pt.new(g.trunkX+m.radius,m.targetY),st)
+    }
+    if stroke_window(m.lead+m.straight+m.bend,m.finish,lo,hi,s) is .Some(st) { glyph_line(mut c,g.trunkX+m.radius,m.targetY,g.endX,m.targetY,st) }
+}
+@derive(Copy) struct BranchLight {
+    focus:f32=0.0, upperFlow:f32=0.0,middleFlow:f32=0.0,lowerFlow:f32=0.0,
+    upperEnergy:f32=0.0,middleEnergy:f32=0.0,lowerEnergy:f32=0.0
+}
+// The single animated distance continues past the cable end through the
+// interior accent. Neither the cable nor glyph starts a separate timer.
+fn glyph_length(branch:u8) -> f32 { if branch==1u8 { 85.0 } else if branch==2u8 { 92.0 } else { 64.0 } }
+fn flow_total(g:BranchGeometry,branch:u8) -> f32 { route_total(route_measure(g,branch))+glyph_length(branch) }
+fn branch_progress(light:BranchLight,branch:u8) -> f32 { if branch==1u8 { light.upperFlow } else if branch==2u8 { light.middleFlow } else { light.lowerFlow } }
+fn branch_energy(light:BranchLight,branch:u8) -> f32 { if branch==1u8 { light.upperEnergy } else if branch==2u8 { light.middleEnergy } else { light.lowerEnergy } }
+fn cable_progress(g:BranchGeometry,light:BranchLight,branch:u8) -> f32 {
+    std.num.clamp<f32>(branch_progress(light,branch)*flow_total(g,branch)/route_total(route_measure(g,branch)),0.0,1.0)
+}
+fn glyph_progress(g:BranchGeometry,light:BranchLight,branch:u8) -> f32 {
+    std.num.clamp<f32>((branch_progress(light,branch)*flow_total(g,branch)-route_total(route_measure(g,branch)))/glyph_length(branch),0.0,1.0)
+}
+fn signal_track(g:BranchGeometry,branch:u8) -> motion.Token {
+    motion.Token { enter:motion.Spring { duration:std.num.clamp<f32>(flow_total(g,branch)/260.0,0.48,1.55),bounce:0.0 },exit:motion.Spring { duration:0.75,bounce:0.0 } }
+}
+fn branch_light(hot:u8,g:BranchGeometry,mut v:ui.View<Msg>) -> BranchLight {
+    let quick=motion.Token { enter:motion.Spring { duration:0.31,bounce:0.0 },exit:motion.Spring { duration:0.38,bounce:0.0 } }
+    BranchLight {
+        focus:v.spring("branch-focus",if hot==0u8 { 0.0 } else { 1.0 },quick),
+        upperFlow:v.spring("upper-distance",if hot==1u8 { 1.0 } else { 0.0 },signal_track(g,1u8)),
+        middleFlow:v.spring("middle-distance",if hot==2u8 { 1.0 } else { 0.0 },signal_track(g,2u8)),
+        lowerFlow:v.spring("lower-distance",if hot==3u8 { 1.0 } else { 0.0 },signal_track(g,3u8)),
+        upperEnergy:v.spring("upper-energy",if hot==1u8 { 1.0 } else { 0.0 },quick),
+        middleEnergy:v.spring("middle-energy",if hot==2u8 { 1.0 } else { 0.0 },quick),
+        lowerEnergy:v.spring("lower-energy",if hot==3u8 { 1.0 } else { 0.0 },quick)
+    }
+}
+fn draw_branch(g: BranchGeometry, light: BranchLight, mut c: ui.canvas.Ctx) {
+    let red = ui.Color.srgb(255u8,66u8,88u8,1.0)
+    let idle = ui.Color.srgb(82u8,77u8,75u8,1.0)
+    let dim = ui.Color.srgb(82u8,77u8,75u8,1.0)
+    let pale = ui.Color.srgb(211u8,207u8,197u8,1.0)
+    let baseInk = ui.Color.mix_srgb(idle,dim,light.focus)
+    let base = ui.canvas.StrokeStyle { width:1.15,ink:baseInk,caps:ui.CAP_ROUND }
+    // Underlying cable never vanishes; it smoothly desaturates when one route is chosen.
+    let lead = route_measure(g,1u8).lead
+    // Draw the shared lead once; feather its origin instead of doubling the
+    // brightness where the two paths overlap at the router.
+    let outlet = ui.canvas.StrokeStyle { width:1.15,ink:baseInk,caps:ui.CAP_ROUND,tail_feather_px:16.0 }
+    route_window(mut c,g,1u8,0.0,lead,outlet)
+    for branch in [1u8,2u8,3u8] { route_window(mut c,g,branch,lead,route_total(route_measure(g,branch)),base) }
+    for branch in [1u8,2u8,3u8] {
+        let progress=cable_progress(g,light,branch)
+        let energy=std.num.clamp<f32>(branch_energy(light,branch),0.0,1.0)
+        let length = route_total(route_measure(g,branch))
+        let front = progress*length
+        if front > 0.01 && energy > 0.005 {
+            // Blood's incremental graph uses a dark trailing field and a brighter
+            // front, not uniform neon. Keep a continuous fine stroke underneath a
+            // lightly stippled red trace so the topology is never interrupted.
+            for band in 0u64..8u64 {
+                let fraction = band.to_f32()/8.0
+                let lo = front*fraction
+                let hi = front*(band+1u64).to_f32()/8.0
+                let tint = 0.25+0.75*fraction*fraction
+                let ink = ui.Color.mix_srgb(ui.Color.srgb(120u8,37u8,49u8,1.0),red,tint)
+                let beam = ui.canvas.StrokeStyle { width:1.35,ink:ui.Color.scale_alpha(ink,energy),caps:ui.CAP_ROUND,tail_feather_px:if band == 0u64 { 12.0 } else { 0.0 } }
+                route_window(mut c,g,branch,lo,hi,beam)
+                let grain = ui.canvas.StrokeStyle { width:1.5,ink:ui.Color.scale_alpha(red,energy*(0.16+0.32*fraction)),caps:ui.CAP_ROUND,dash_period:3.2,dash_duty:0.54,tail_feather_px:if band == 0u64 { 12.0 } else { 0.0 } }
+                route_window(mut c,g,branch,lo,hi,grain)
+            }
+            let arrival = std.num.clamp<f32>((1.0-progress)*8.0,0.0,1.0)
+            let head = ui.canvas.StrokeStyle { width:1.6,ink:ui.Color.srgb(255u8,111u8,126u8,energy*arrival),caps:ui.CAP_ROUND,tail_feather_px:7.0 }
+            route_window(mut c,g,branch,std.num.max<f32>(0.0,front-13.0),front,head)
+        }
+    }
+    // The common cable emerges directly from the router engraving, without a port marker.
+    for branch in [1u8,2u8,3u8] {
+        let yy=route_measure(g,branch).targetY
+        let p=cable_progress(g,light,branch)
+        let energy=branch_energy(light,branch)
+        let arrival = std.num.clamp<f32>((p-0.84)/0.16,0.0,1.0)*energy
+        c.arc(ui.canvas.Pt.new(g.endX,yy),3.6,0.0,6.283185,ui.canvas.StrokeStyle { width:1.0,ink:pale })
+        dot(mut c,g.endX,yy,ui.Color.mix_srgb(baseInk,red,arrival))
+    }
+}
+
+test "branch draw on measures one distance through the bend" {
+    let g = branch_geometry(ui.Size { w:840.0,h:620.0 },1.0,1.0)
+    let m = route_measure(g,1u8)
+    let full = route_total(m)
+    let stroke = ui.canvas.StrokeStyle {}
+    let lower = route_measure(g,3u8)
+    assert g.upperY < g.sourceY && g.sourceY < g.lowerY
+    assert m.lead == 64.0 && m.radius == 12.0 && m.straight > 0.0
+    assert std.f32.abs(route_total(m)-route_total(lower)) < 0.001
+    assert stroke_window(m.lead,m.straight,0.0,m.lead*0.5,stroke) is .None
+    assert stroke_window(0.0,m.lead,0.0,m.lead*0.5,stroke) is .Some(part) && part.s1 == 0.5
+    let atBend = m.lead+m.straight+m.bend*0.5
+    assert stroke_window(m.lead+m.straight,m.bend,0.0,atBend,stroke) is .Some(part) && std.f32.abs(part.s1-0.5) < 0.001
+    assert stroke_window(m.lead+m.straight+m.bend,m.finish,0.0,atBend,stroke) is .None
+    assert stroke_window(m.lead+m.straight+m.bend,m.finish,0.0,full,stroke) is .Some(part) && part.s1 == 1.0
+}
+
+fn fill_line(mut c:ui.canvas.Ctx,x:f32,y:f32,xx:f32,yy:f32,start:f32,len:f32,d:f32,st:ui.canvas.StrokeStyle) {
+    if stroke_window(start,len,0.0,d,st) is .Some(part) { glyph_line(mut c,x,y,xx,yy,part) }
+}
+// Exact compact line language of the owner-selected SVG mockup. Coordinates
+// are retained in its 40-unit icon grid and scaled to the native art slot.
+fn choice_icon_line(mut c:ui.canvas.Ctx,x:f32,y:f32,xx:f32,yy:f32,st:ui.canvas.StrokeStyle) {
+    glyph_line(mut c,11.0+1.5*x,11.0+1.5*y,11.0+1.5*xx,11.0+1.5*yy,st)
+}
+fn choice_icon_fill(mut c:ui.canvas.Ctx,x:f32,y:f32,xx:f32,yy:f32,start:f32,len:f32,d:f32,st:ui.canvas.StrokeStyle) {
+    fill_line(mut c,11.0+1.5*x,11.0+1.5*y,11.0+1.5*xx,11.0+1.5*yy,start,len,d,st)
+}
+fn choice_glyph(mut c: ui.canvas.Ctx, branch:u8, fill:f32) {
+    let dim=ui.Color.srgb(171u8,166u8,158u8,1.0)
+    let wire=ui.canvas.StrokeStyle { width:1.15,ink:dim,caps:ui.CAP_ROUND }
+    let hair=ui.canvas.StrokeStyle { width:0.65,ink:dim,caps:ui.CAP_ROUND }
+    let signal=ui.canvas.StrokeStyle { width:1.4,ink:ui.Color.srgb(255u8,66u8,88u8,1.0),caps:ui.CAP_ROUND }
+    if branch==1u8 {
+        for y in [3.0f32,15.0,27.0,39.0] { choice_icon_line(mut c,0.0,y,if y<27.0 { 27.0 } else { 18.0 },y,wire) }
+        for y in [3.0f32,15.0,27.0] { choice_icon_line(mut c,3.0,y-3.0,3.0,y+3.0,hair) }
+        choice_icon_line(mut c,29.0,24.0,29.0,40.0,wire)
+        choice_icon_line(mut c,21.0,32.0,37.0,32.0,wire)
+        let d=std.num.clamp<f32>(fill*85.0-8.0,0.0,77.0)
+        choice_icon_fill(mut c,0.0,39.0,18.0,39.0,0.0,27.0,d,signal)
+        choice_icon_fill(mut c,21.0,32.0,37.0,32.0,30.0,24.0,d,signal)
+        choice_icon_fill(mut c,29.0,24.0,29.0,40.0,54.0,23.0,d,signal)
+    } else if branch==2u8 {
+        service_round_box(mut c,11.0,15.0,60.0,52.5,3.0,wire)
+        glyph_box(mut c,18.5,22.5,45.0,30.0,wire)
+        let grid=ui.canvas.StrokeStyle { width:0.65,ink:ui.Color.srgb(66u8,63u8,60u8,1.0) }
+        for x in [15.0f32,25.0] { glyph_line(mut c,11.0+1.5*x,22.5,11.0+1.5*x,52.5,grid) }
+        glyph_line(mut c,18.5,37.5,63.5,37.5,grid)
+        c.arc(ui.canvas.Pt.new(23.0,60.0),1.8,0.0,6.283185,wire)
+        c.arc(ui.canvas.Pt.new(32.0,60.0),1.8,0.0,6.283185,wire)
+        glyph_line(mut c,48.5,60.0,63.5,60.0,wire)
+        let points=[ui.canvas.Pt.new(5.0,16.0),ui.canvas.Pt.new(11.0,16.0),ui.canvas.Pt.new(15.0,9.0),ui.canvas.Pt.new(20.0,22.0),ui.canvas.Pt.new(25.0,11.0),ui.canvas.Pt.new(29.0,16.0),ui.canvas.Pt.new(35.0,16.0)]
+        let d=std.num.clamp<f32>(fill*92.0-8.0,0.0,84.0)
+        let at=0.0
+        for i in 1u64..points.len() {
+            let a=points[i-1u64];let b=points[i];let len=std.f32.sqrt((b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y))*1.5
+            choice_icon_line(mut c,a.x,a.y,b.x,b.y,wire)
+            choice_icon_fill(mut c,a.x,a.y,b.x,b.y,at,len,d,signal);at=at+len
+        }
+    } else {
+        // Original mockup's overlapping folded files; transfer accent drawn
+        // inside the existing neutral shapes, not a separate flashing icon.
+        let paths=[[0.0f32,0.0,19.0,0.0],[19.0,0.0,26.0,7.0],[26.0,7.0,26.0,33.0],[26.0,33.0,0.0,33.0],[0.0,33.0,0.0,0.0],[19.0,0.0,19.0,7.0],[19.0,7.0,26.0,7.0],[6.0,12.0,19.0,12.0],[6.0,18.0,19.0,18.0],[6.0,24.0,15.0,24.0],[12.0,37.0,12.0,41.0],[12.0,41.0,37.0,41.0],[37.0,41.0,37.0,15.0],[37.0,15.0,30.0,8.0],[30.0,8.0,29.0,8.0],[30.0,8.0,30.0,15.0],[30.0,15.0,37.0,15.0],[28.0,23.0,33.0,23.0],[28.0,29.0,33.0,29.0],[5.0,29.0,10.0,29.0]]
+        for r in paths { choice_icon_line(mut c,r[0],r[1],r[2],r[3],wire) }
+        choice_icon_line(mut c,17.0,24.0,26.0,24.0,wire)
+        choice_icon_line(mut c,23.0,21.0,26.0,24.0,wire)
+        choice_icon_line(mut c,26.0,24.0,23.0,27.0,wire)
+        let d=std.num.clamp<f32>(fill*64.0-8.0,0.0,56.0)
+        choice_icon_fill(mut c,17.0,24.0,26.0,24.0,0.0,13.5,d,signal)
+        choice_icon_fill(mut c,23.0,21.0,26.0,24.0,13.5,6.4,d,signal)
+        choice_icon_fill(mut c,26.0,24.0,23.0,27.0,19.9,6.4,d,signal)
+        choice_icon_fill(mut c,28.0,23.0,33.0,23.0,30.0,7.5,d,signal)
+    }
+}
+
+// Single neutral rim; the directional material replaces it on hover, never
+// paints a smaller red outline inside a still-visible gray outline.
+fn choice_idle_rim(mut c: ui.canvas.Ctx) {
+    let edge = ui.canvas.StrokeStyle { width:1.0,ink:ui.Color.srgb(60u8,56u8,53u8,1.0) }
+    glyph_line(mut c,5.0,0.5,379.0,0.5,edge)
+    glyph_line(mut c,383.5,5.0,383.5,95.0,edge)
+    glyph_line(mut c,379.0,99.5,5.0,99.5,edge)
+    glyph_line(mut c,0.5,95.0,0.5,5.0,edge)
+    c.arc(ui.canvas.Pt.new(5.0,5.0),4.5,3.141593,4.712389,edge)
+    c.arc(ui.canvas.Pt.new(379.0,5.0),4.5,4.712389,6.283185,edge)
+    c.arc(ui.canvas.Pt.new(379.0,95.0),4.5,0.0,1.570796,edge)
+    c.arc(ui.canvas.Pt.new(5.0,95.0),4.5,1.570796,3.141593,edge)
+}
+fn metro_cards(t: f32, active: bool, hot: u8, light: BranchLight,g:BranchGeometry, grain: ui.ImageId, grainMiddle:ui.ImageId, grainBottom: ui.ImageId, mut v: ui.View<Msg>) {
+    let ink = ui.Color.srgb(238u8,236u8,230u8,1.0)
+    let dim = ui.Color.srgb(159u8,154u8,147u8,1.0)
+    let red = ui.Color.srgb(255u8,66u8,88u8,1.0)
+    let label = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(20.0,ui.FACE_SEMIBOLD) })
+    let note = v.style(ui.Style { color:.Some(dim),font:ui.Font.sized(13.0,ui.FACE_MONO) })
+    let fileLabel = v.style(ui.Style { color:.Some(dim),font:ui.Font.sized(6.5,ui.FACE_MONO) })
+    let fileNew = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(6.5,ui.FACE_MONO) })
+    let fade = v.style(ui.Style { opacity:std.num.clamp<f32>((t-0.45)/0.55,0.0,1.0),clip_children:true })
+    let topOffset = 18.0+(v.height()-620.0)*0.5
+    v.col("choices",ui.Box { w:.Fixed(456.0),h:.Fill,style:fade }) { mut v =>
+        v.rect("raised-top",ui.Box { h:.Fixed(topOffset) })
+        v.col("selection-row",ui.Box { w:.Fixed(456.0),h:.Fixed(332.0),gap:16.0,align:.End }) { mut v =>
+            for intent in [Intent.AddRoutes,Intent.Optimize,Intent.Replace] {
+                let routes = intent == .AddRoutes
+                let middle=intent==.Optimize
+                let branch=if routes { 1u8 } else if middle { 2u8 } else { 3u8 }
+                let selected=hot==branch
+                let amt=std.num.clamp<f32>(branch_energy(light,branch),0.0,1.0)
+                let flow=cable_progress(g,light,branch)
+                let fill=glyph_progress(g,light,branch)
+                let neutral = ui.Color.srgb(16u8,16u8,16u8,1.0)
+                let top = ui.Color.mix_srgb(neutral,ui.Color.srgb(31u8,19u8,24u8,1.0),amt)
+                let bottom = ui.Color.mix_srgb(neutral,ui.Color.srgb(17u8,16u8,16u8,1.0),amt)
+                let edge = v.style(ui.Style { bg:.Some(neutral),gradient:.Some(ui.Gradient { from:if routes || middle { top } else { bottom },to:if routes || middle { bottom } else { top },vertical:!middle,rim_alpha:0.0 }),radius:5.0,clip_children:true })
+                let grainStyle = v.style(ui.Style { opacity:amt })
+                let neutralRim = v.style(ui.Style { opacity:if middle { 1.0 } else { 1.0-amt } })
+                let content = v.style(ui.Style { pad:ui.Insets.xy(18.0,0.0) })
+                let arrow = v.style(ui.Style { color:.Some(red),font:ui.Font.sized(21.0,ui.FACE_SEMIBOLD),opacity:std.num.clamp<f32>((flow-0.25)/0.65,0.0,1.0)*amt })
+                v.row(if routes { "routes" } else if middle { "optimize" } else { "replace" },ui.Box { w:.Fixed(426.0),h:.Fixed(100.0),gap:10.0,align:.Center }) { mut v =>
+                    if active && t >= 0.8 { v.on_click(.PickTask { intent }) }
+                    v.stack("block",ui.Box { w:.Fixed(384.0),h:.Fixed(100.0),style:edge }) { mut v =>
+                    v.canvas_styled("neutral-rim",ui.Size { w:384.0,h:100.0 },neutralRim) { mut c, _ => choice_idle_rim(mut c) }
+                    let material = if routes { grain } else if middle { grainMiddle } else { grainBottom }
+                    if !material.is_none() { v.image_styled("surface-grain",ui.Size { w:384.0,h:100.0 },material,grainStyle) }
+                    v.row("content",ui.Box { w:.Fill,h:.Fill,gap:24.0,align:.Center,style:content }) { mut v =>
+                    v.stack("art",ui.Box { w:.Fixed(82.0),h:.Fixed(82.0) }) { mut v =>
+                        v.canvas("glyph",ui.Size { w:82.0,h:82.0 }) { mut c, _ => choice_glyph(mut c,branch,fill) }
+
+                    }
+                    v.col("caption",ui.Box { w:.Fill,gap:7.0,justify:.Center }) { mut v =>
+                        v.text("label",if routes { "Добавить маршруты" } else if middle { "Оптимизировать VPN" } else { "Заменить профиль" },label)
+                        v.text("detail",if routes { "Адреса через VPN" } else if middle { "Исправить конфигурацию" } else { "Новый файл .conf" },note)
+                    }
+                    }
+                    }
+                    v.row("arrow-slot",ui.Box { w:.Fixed(32.0),h:.Fixed(100.0),justify:.Center,align:.Center }) { mut v =>
+                        if selected { v.text("arrow","→",arrow) }
+                    }
+                }
+            }
+        }
+        v.space()
+    }
+}
+
+test "metro transition is a shared distance" {
+    assert metro_travel(0.0) == 0.0
+    assert metro_travel(0.5) == 120.0
+    assert metro_travel(1.0) == 240.0
+    assert metro_panel(0.0,1.0) == 216.0
+    assert metro_panel(1.0,1.0) == 456.0
+    assert metro_top(0.0) == 0.0 && metro_top(1.0) == 24.0
+    assert metro_bottom(0.0) == 48.0 && metro_bottom(1.0) == 42.0
+}
+
+
+test "continuous cable to glyph fill starts only after arrival" {
+    let g=branch_geometry(ui.Size { w:840.0,h:620.0 },1.0,1.0)
+    for branch in [1u8,2u8,3u8] {
+        let start=route_total(route_measure(g,branch))/flow_total(g,branch)
+        let p=start*0.9
+        let early=BranchLight { upperFlow:p,middleFlow:p,lowerFlow:p }
+        assert glyph_progress(g,early,branch)==0.0 && cable_progress(g,early,branch)<1.0
+        let done=BranchLight { upperFlow:1.0,middleFlow:1.0,lowerFlow:1.0 }
+        assert glyph_progress(g,done,branch)>0.999 && cable_progress(g,done,branch)==1.0
+    }
+    assert route_measure(g,2u8).straight==0.0
+}

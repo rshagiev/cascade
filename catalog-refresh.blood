@@ -1,0 +1,183 @@
+namespace cascade
+
+// Public source. No authorization, shell interpolation, batch execution, or
+// router I/O. Archive members are streamed as text, never extracted to disk.
+@derive(std.Json) struct PublicHead { sha:str }
+struct CatalogueJob { old:RouteCatalog, path:str, license:str, temp:str, force:bool = false }
+struct CatalogueReply { ok:bool = false, changed:bool = false, message:str = "Нет связи", catalog:RouteCatalog = RouteCatalog {} }
+fn public_sha(s:str) -> bool {
+    if s.len()!=40u64 { return false }
+    for b in std.bytes.of_str(s) { if !(b>=48u8 && b<=57u8) && !(b>=97u8 && b<=102u8) { return false } }
+    true
+}
+fn capture_catalog(argv:Vec<str>,seconds:u64) -> Option<str> needs { std.sys.Process } {
+    let cmd=std.sys.argv_command(argv)
+    cmd.stdout=.Capture;cmd.stderr=.Capture
+    std.sys.timeout(mut cmd,seconds*1000000000u64)
+    let out=std.sys.Process.run(cmd) ?? return .None
+    .Some(out.stdout)
+}
+fn catalog_public_range(r:AddressRange) -> bool {
+    // At most /16, and no overlap with local, documentation, reserved,
+    // multicast or shared address space. The later router planner must still
+    // validate live protected destinations and policy.
+    for raw in ["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.0.2.0/24","192.88.99.0/24","192.168.0.0/16","198.18.0.0/15","198.51.100.0/24","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4"] {
+        let q=std.text.split(raw,"/")
+        let ip=std.sys.Ipv4Addr.parse(q[0]) ?? return false
+        let bits=std.num.parse_u16(q[1]) ?? return false
+        let b=ip.octets()
+        let start=(b[0].to_u64()<<24u64)|(b[1].to_u64()<<16u64)|(b[2].to_u64()<<8u64)|b[3].to_u64()
+        let n=1u64<<(32u16-bits).to_u64()
+        if overlap(r,AddressRange { first:start,last:start+n-1u64 }) { return false }
+    }
+    true
+}
+fn bat_ranges(text:str) -> Option<Vec<str>> {
+    if text.len()>2000000u64 { return .None }
+    let rows=0u64
+    let values=Vec.new<str>()
+    for raw in std.text.split(text,"\n") {
+        let line=std.text.trim(raw)
+        if line=="" || std.text.starts_with(line,"#") { continue }
+        let parts=std.text.split_whitespace(std.text.ascii_lower_str(line))
+        if parts.len()>0u64 && parts[0]=="rem" { continue }
+        if parts.len()!=6u64 || parts[0]!="route" || parts[1]!="add" || parts[3]!="mask" || parts[5]!="0.0.0.0" { return .None }
+        let ip=std.sys.Ipv4Addr.parse(parts[2]) ?? return .None
+        let bits=if parts[4]=="0.0.0.0" { 0u16 } else { route_mask_prefix(parts[4]) ?? return .None }
+        let b=ip.octets()
+        let first=(b[0].to_u64()<<24u64)|(b[1].to_u64()<<16u64)|(b[2].to_u64()<<8u64)|b[3].to_u64()
+        let size=1u64<<(32u16-bits).to_u64()
+        if first%size!=0u64 { return .None }
+        rows=rows+1u64
+        if bits<16u16 || !catalog_public_range(AddressRange { first,last:first+size-1u64 }) { continue }
+        let cidr="${parts[2]}/$bits"
+        let found=false
+        for v in values { if v==cidr { found=true;break } }
+        if !found { values.push(cidr) }
+    }
+    if rows==0u64 { return .None }
+    values.sort_by { a,b => a.cmp(b) }
+    .Some(move values)
+}
+fn catalog_member(path:str,root:str) -> Option<str> {
+    if path.len()>400u64 || std.text.contains(path,"\\") { return .None }
+    let p=std.text.split(path,"/")
+    if p.len()==3u64 && p[0]==root && (p[1]=="RU" || p[1]=="RU-RU") {
+        return match p[2] { "kino.pub.bat" => .Some("RU/kino.pub"),"rutor.info.bat" => .Some("Global/rutor.info"),"rutracker.org.bat" => .Some("Global/Rutracker"),_ => .None }
+    }
+    if p.len()!=4u64 || p[0]!=root || p[1]!="Global" || !std.text.ends_with(std.text.ascii_lower_str(p[3]),".bat") { return .None }
+    for field in [p[2].clone(),p[3].clone()] {
+        if field=="" || field=="." || field==".." || field==".git" { return .None }
+        for b in std.bytes.of_str(field) { if b<32u8 || b==127u8 { return .None } }
+    }
+    .Some("Global/${p[2]}")
+}
+fn catalog_pack(old:RouteCatalog,id:str,ranges:Vec<str>) -> ServicePack {
+    for p in old.packs { if p.id==id { return ServicePack { id:id.clone(),name:p.name.clone(),scope:p.scope.clone(),popular:p.popular,ranges:ranges.clone() } } }
+    let fields=std.text.split(id,"/")
+    ServicePack { id:id.clone(),name:if id=="RU/kino.pub" { "Kino.pub" } else if id=="Global/Rutracker" { "RuTracker" } else if id=="Global/rutor.info" { "Rutor.info" } else { fields[1].clone() },scope:fields[0].clone(),popular:id=="RU/kino.pub" || id=="Global/Rutracker",ranges:ranges.clone() }
+}
+fn catalog_assemble(old:RouteCatalog,sha:str,packs:Vec<ServicePack>) -> RouteCatalog {
+    let ordered=packs.clone()
+    ordered.sort_by { a,b =>
+        let cmp=std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+        if cmp==.Equal { a.id.cmp(b.id) } else { cmp }
+    }
+    let pop=Vec.new<u64>()
+    for i in old.popularOrder {
+        if i>=old.packs.len() { continue }
+        for j in 0u64..ordered.len() { if old.packs[i].id==ordered[j].id { pop.push(j);break } }
+    }
+    // Keep owner's popular choices even if an old cached catalogue lacked them.
+    for id in ["RU/kino.pub","Global/Rutracker"] {
+        for j in 0u64..ordered.len() {
+            if ordered[j].id==id {
+                ordered[j].popular=true
+                if !contains_pack(pop,j) { pop.push(j) }
+            }
+        }
+    }
+    RouteCatalog { commit:sha.clone(),scopeVersion:2u64,packs:move ordered,popularOrder:move pop }
+}
+fn reload_catalog(job:CatalogueJob) -> CatalogueReply needs { std.sys.Process,std.sys.Fs,std.sys.Clock } {
+    let curl=if std.os.macos() { "/usr/bin/curl" } else if std.os.windows() { "curl.exe" } else { "curl" }
+    let tar=if std.os.macos() { "/usr/bin/tar" } else if std.os.windows() { "tar.exe" } else { "tar" }
+    let json=capture_catalog([curl.clone(),"-q","-fsS","--max-time","15","--max-filesize","1000000","--proto","=https","https://api.github.com/repos/RockBlack-VPN/ip-address/commits/main"],16u64) ?? return CatalogueReply {}
+    let head=std.json.decode<PublicHead>(json) ?? return CatalogueReply { message:"Ошибка источника" }
+    if !public_sha(head.sha) { return CatalogueReply { message:"Ошибка версии" } }
+    if head.sha==job.old.commit && job.old.scopeVersion==2u64 && !job.force { return CatalogueReply { ok:true,message:"Актуально" } }
+    let archive="${job.temp}/cascade-catalog-${std.sys.Clock.now()}.tar.gz"
+    defer { std.sys.Fs.remove(archive) ?? () }
+    let _=capture_catalog([curl.clone(),"-q","-fsS","--max-time","25","--max-filesize","15000000","--proto","=https","-o",archive.clone(),"https://codeload.github.com/RockBlack-VPN/ip-address/tar.gz/${head.sha}"],26u64) ?? return CatalogueReply {}
+    let root="ip-address-${head.sha}"
+    let license=capture_catalog([tar.clone(),"-xOzf",archive.clone(),"--","$root/LICENSE"],5u64) ?? return CatalogueReply { message:"Ошибка лицензии" }
+    if license!=job.license || license.len()==0u64 { return CatalogueReply { message:"Лицензия изменена" } }
+    let list=capture_catalog([tar.clone(),"-tzf",archive.clone()],8u64) ?? return CatalogueReply { message:"Ошибка архива" }
+    let paths=std.text.split(list,"\n")
+    if paths.len()>1000u64 { return CatalogueReply { message:"Ошибка архива" } }
+    let types=capture_catalog([tar.clone(),"-tvzf",archive.clone()],8u64) ?? return CatalogueReply { message:"Ошибка архива" }
+    for raw in std.text.split(types,"\n") {
+        if raw!="" && !std.text.starts_with(raw,"-") && !std.text.starts_with(raw,"d") { return CatalogueReply { message:"Ошибка архива" } }
+    }
+    let packs=Vec.new<ServicePack>()
+    let total=0u64
+    for raw in paths {
+        let path=std.text.trim(raw)
+        if path=="" { continue }
+        if !std.text.starts_with(path,"$root/") || std.text.contains(path,"/../") || std.text.contains(path,"/./") { return CatalogueReply { message:"Ошибка архива" } }
+        let isRu=std.text.starts_with(path,"$root/RU/") || std.text.starts_with(path,"$root/RU-RU/")
+        if !std.text.ends_with(std.text.ascii_lower_str(path),".bat") || (!std.text.starts_with(path,"$root/Global/") && !isRu) { continue }
+        let id=catalog_member(path,root) ?? { if isRu { continue };return CatalogueReply { message:"Ошибка пакета" } }
+        let body=capture_catalog([tar.clone(),"-xOzf",archive.clone(),"--",path.clone()],5u64) ?? return CatalogueReply { message:"Ошибка пакета" }
+        total=total+body.len()
+        if total>25000000u64 { return CatalogueReply { message:"Ошибка объёма" } }
+        let ranges=bat_ranges(body) ?? return CatalogueReply { message:"Ошибка маршрутов" }
+        if ranges.len()==0u64 { continue }
+        let existing=false
+        for i in 0u64..packs.len() {
+            if std.text.ascii_lower_str(packs[i].id)==std.text.ascii_lower_str(id) {
+                if !isRu || (id!="Global/Rutracker" && id!="Global/rutor.info") || packs[i].id!=id { return CatalogueReply { message:"Дубликат пакета" } }
+                let union=packs[i].ranges.clone()
+                for r in ranges {
+                    let seen=false
+                    for v in union { if v==r { seen=true;break } }
+                    if !seen { union.push(r.clone()) }
+                }
+                union.sort_by { a,b => a.cmp(b) }
+                packs[i].ranges=move union
+                existing=true;break
+            }
+        }
+        if !existing { packs.push(catalog_pack(job.old,id,ranges)) }
+    }
+    if packs.len()==0u64 { return CatalogueReply { message:"Пустой каталог" } }
+    let cat=catalog_assemble(job.old,head.sha,packs)
+    let data=std.json.encode(cat)
+    std.sys.Fs.write_atomic(job.path,std.bytes.of_str(data).view_of()) ?? return CatalogueReply { message:"Ошибка сохранения" }
+    CatalogueReply { ok:true,changed:true,message:"Обновлено",catalog:move cat }
+}
+fn install_catalog(mut s:State,reply:CatalogueReply) {
+    s.catalogRefreshBusy=false;s.catalogRefreshNotice=reply.message.clone()
+    if !reply.ok || !reply.changed { return }
+    let ids=Vec.new<str>()
+    for i in s.work.selectedPacks { if i<s.routeCatalog.packs.len() { ids.push(s.routeCatalog.packs[i].id.clone()) } }
+    s.routeCatalog=reply.catalog.clone()
+    s.work.selectedPacks=[]
+    for i in 0u64..s.routeCatalog.packs.len() {
+        for id in ids { if s.routeCatalog.packs[i].id==id { s.work.selectedPacks.push(i);break } }
+    }
+    seed_existing_packs(mut s.work,s.routeCatalog,s.device.snapshot)
+}
+test "public route catalogue strictly parses only inert route rows" {
+    let a=bat_ranges("# comment\r\nroute ADD 8.8.8.0 MASK 255.255.255.0 0.0.0.0\nroute add 8.8.8.0 mask 255.255.255.0 0.0.0.0\nroute add 10.1.0.0 mask 255.255.0.0 0.0.0.0\nroute add 17.0.0.0 mask 255.0.0.0 0.0.0.0") ?? []
+    assert a.len()==1u64 && a[0]=="8.8.8.0/24"
+    assert bat_ranges("route add 8.8.8.0 mask 255.255.255.0 0.0.0.0 & echo x") is .None
+    assert bat_ranges("route add 8.8.8.1 mask 255.255.255.0 0.0.0.0") is .None
+    assert catalog_member("root/Global/YouTube/YouTube.bat","root") is .Some(_)
+    assert catalog_member("root/Global/../YouTube.bat","root") is .None
+    assert catalog_member("root/RU/Yandex/Yandex.bat","root") is .None
+    assert catalog_member("root/RU/sberbank.ru.bat","root") is .None
+    assert catalog_member("root/RU-RU/kino.pub.bat","root") is .Some("RU/kino.pub")
+    assert catalog_member("root/RU-RU/rutor.info.bat","root") is .Some("Global/rutor.info")
+    assert catalog_member("root/RU-RU/rutracker.org.bat","root") is .Some("Global/Rutracker")
+}

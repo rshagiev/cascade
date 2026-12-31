@@ -1,0 +1,264 @@
+namespace cascade
+
+// File browser retains names and paths only. The profile's contents are never printed or displayed.
+@derive(Copy, Eq) enum ProfileSort { Name, Modified }
+struct BrowserItem { name: str, kind: std.sys.FileKind, modified: std.time.Timestamp, date: str }
+struct ProfilePicker {
+    kind: ProfileKind = .Unselected
+    home: str = ""
+    directory: str = ""
+    entries: Vec<BrowserItem> = []
+    past: Vec<str> = []
+    future: Vec<str> = []
+    sort: ProfileSort = .Modified
+    descending: bool = true
+    opened: bool = false
+    selectedPath: str = ""
+    selectedName: str = ""
+    selectedDate: str = ""
+    error: str = ""
+}
+
+fn is_conf(name: str) -> bool { std.text.ends_with(std.text.ascii_lower_str(name), ".conf") }
+
+fn profile_shape(text: str) -> bool {
+    let interface = false
+    let peer = false
+    let privateKey = false
+    let publicKey = false
+    for raw in std.text.lines(text) {
+        let line = std.text.trim(raw)
+        if line == "[Interface]" { interface = true }
+        else if line == "[Peer]" { peer = true }
+        else {
+            let kv = std.text.split_once(line, "=") ?? std.text.Pair { before: "", after: "" }
+            let key = std.text.trim(kv.before)
+            let value = std.text.trim(kv.after)
+            if value.len() > 0u64 && key == "PrivateKey" { privateKey = true }
+            if value.len() > 0u64 && key == "PublicKey" { publicKey = true }
+        }
+    }
+    interface && peer && privateKey && publicKey
+}
+
+fn sort_profiles(mut p: ProfilePicker) {
+    let order = p.sort
+    let desc = p.descending
+    p.entries.sort_by { a, b =>
+        if a.kind == .Dir && b.kind != .Dir { .Less }
+        else if a.kind != .Dir && b.kind == .Dir { .Greater }
+        else {
+            let comparison = if order == .Modified { a.modified.cmp(b.modified) } else { std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+            if comparison == .Equal { a.name.cmp(b.name) }
+            else if desc { if comparison == .Less { .Greater } else { .Less } }
+            else { comparison }
+        }
+    }
+}
+
+fn profile_dir(mut p: ProfilePicker, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.list(path) ?? {
+        p.error = "Не удалось открыть папку."
+        return false
+    }
+    let entries: Vec<BrowserItem> = []
+    for item in raw {
+        if !item.hidden && !std.text.starts_with(item.name, ".") && (item.kind == .Dir || (item.kind == .File && is_conf(item.name))) {
+            let info = std.sys.Fs.stat(std.path.join(path, item.name)) ?? continue
+            let modified = info.modified
+            let date = std.time.format_civil(std.time.local(modified) ?? std.time.utc(modified), "%d.%m.%Y %H:%M")
+            entries.push(BrowserItem { name: item.name.clone(), kind: item.kind, modified, date })
+        }
+    }
+    p.entries = move entries
+    if p.directory != path {
+        p.kind = .Unselected
+        p.selectedPath = ""
+        p.selectedName = ""
+        p.selectedDate = ""
+    }
+    p.directory = path.clone()
+    p.error = ""
+    p.opened = true
+    sort_profiles(mut p)
+    true
+}
+
+fn navigate(mut p: ProfilePicker, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let previous = p.directory.clone()
+    if profile_dir(mut p, path) && previous.len() > 0u64 && previous != path {
+        p.past.push(move previous)
+        p.future = []
+    }
+}
+fn navigate_back(mut p: ProfilePicker) needs { std.sys.Fs, std.sys.Clock } {
+    let target = p.past.pop() ?? return
+    let previous = p.directory.clone()
+    if profile_dir(mut p, target) { p.future.push(move previous) } else { p.past.push(move target) }
+}
+fn navigate_forward(mut p: ProfilePicker) needs { std.sys.Fs, std.sys.Clock } {
+    let target = p.future.pop() ?? return
+    let previous = p.directory.clone()
+    if profile_dir(mut p, target) { p.past.push(move previous) } else { p.future.push(move target) }
+}
+fn browse_profile(mut p: ProfilePicker) needs { std.sys.Fs, std.sys.Clock } {
+    p.opened = true
+    if p.directory.len() > 0u64 { let _ = profile_dir(mut p, p.directory.clone()) }
+    else if !profile_dir(mut p, std.path.join(p.home, "Downloads")) { let _ = profile_dir(mut p, p.home.clone()) }
+}
+
+fn choose_profile(mut p: ProfilePicker, index: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if index >= p.entries.len() { return }
+    let entry = p.entries[index].clone()
+    let path = std.path.join(p.directory, entry.name)
+    if entry.kind == .Dir { navigate(mut p, path); return }
+    if entry.kind != .File || !is_conf(entry.name) { return }
+    p.kind = .Unselected
+    p.selectedPath = ""
+    p.selectedName = ""
+    p.selectedDate = ""
+    let buffer = std.sys.Fs.read_regular_bounded_nofollow(path, 512000u64) ?? {
+        p.error = "Не удалось прочитать файл .conf."
+        return
+    }
+    let contents = buffer.to_str() ?? ""
+    let valid = profile_shape(contents)
+    if valid { p.kind = profile_kind(contents) }
+    buffer.truncate_zeroize(0u64)
+    if !valid {
+        p.error = "В файле нет профиля WireGuard / AmneziaWG."
+        return
+    }
+    p.selectedPath = move path
+    p.selectedName = move entry.name
+    p.selectedDate = move entry.date
+    p.error = ""
+}
+
+fn document_icon(mut c: ui.canvas.Ctx, selected: bool) {
+    let ink = ui.Color.srgb(198u8, 193u8, 184u8, 1.0)
+    let dark = ui.Color.srgb(77u8, 73u8, 69u8, 1.0)
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let edge = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    let hatch = ui.canvas.StrokeStyle { width: 0.8, ink: dark, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(12.0, 7.0), ui.canvas.Pt.new(42.0, 7.0), edge)
+    c.line(ui.canvas.Pt.new(42.0, 7.0), ui.canvas.Pt.new(57.0, 22.0), edge)
+    c.line(ui.canvas.Pt.new(57.0, 22.0), ui.canvas.Pt.new(57.0, 65.0), edge)
+    c.line(ui.canvas.Pt.new(57.0, 65.0), ui.canvas.Pt.new(12.0, 65.0), edge)
+    c.line(ui.canvas.Pt.new(12.0, 65.0), ui.canvas.Pt.new(12.0, 7.0), edge)
+    c.line(ui.canvas.Pt.new(42.0, 7.0), ui.canvas.Pt.new(42.0, 22.0), edge)
+    c.line(ui.canvas.Pt.new(42.0, 22.0), ui.canvas.Pt.new(57.0, 22.0), edge)
+    for i in 0u64..5u64 {
+        let y = 28.0 + i.to_f32() * 6.0
+        c.line(ui.canvas.Pt.new(20.0, y), ui.canvas.Pt.new(if i == 3u64 { 39.0 } else { 49.0 }, y), hatch)
+    }
+    let accent = ui.canvas.StrokeStyle { width: 2.0, ink: red, caps: ui.CAP_ROUND }
+    if selected {
+        c.line(ui.canvas.Pt.new(45.0, 55.0), ui.canvas.Pt.new(52.0, 62.0), accent)
+        c.line(ui.canvas.Pt.new(52.0, 62.0), ui.canvas.Pt.new(67.0, 46.0), accent)
+    } else {
+        c.line(ui.canvas.Pt.new(45.0, 55.0), ui.canvas.Pt.new(67.0, 55.0), accent)
+        c.line(ui.canvas.Pt.new(56.0, 44.0), ui.canvas.Pt.new(56.0, 66.0), accent)
+    }
+}
+
+fn draw_profile(p: ProfilePicker, busy: bool, mut v: ui.View<Msg>) {
+    let ink = ui.Color.srgb(238u8, 236u8, 230u8, 1.0)
+    let dim = ui.Color.srgb(151u8, 148u8, 143u8, 1.0)
+    let border = ui.Color.srgb(55u8, 51u8, 48u8, 1.0)
+    let surface = ui.Color.srgb(16u8, 15u8, 15u8, 1.0)
+    let hover = ui.Color.srgb(34u8, 33u8, 32u8, 1.0)
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let mutedRed = ui.Color.srgb(42u8, 25u8, 28u8, 1.0)
+    let nameStyle = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let label = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let small = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let accent = v.style(ui.Style { color: .Some(red), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let separator = v.style(ui.Style { bg: .Some(border) })
+    let rowStyle = v.style(ui.Style { hover_bg: .Some(hover), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    let selectedRow = v.style(ui.Style { bg: .Some(mutedRed), border: .Some(red), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    let button = v.style(ui.Style { bg: .Some(surface), hover_bg: .Some(hover), border: .Some(border), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let side = v.style(ui.Style { bg: .Some(surface), pad: ui.Insets.all(10.0), clip_children: true })
+    let panel = v.style(ui.Style { pad: ui.Insets.all(10.0), clip_children: true })
+    let selected = p.selectedName.len() > 0u64
+    v.row("file-browser", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("favorites", ui.Box { w: .Fixed(154.0), h: .Fill, gap: 6.0, style: side }) { mut v =>
+            v.text("fav", "ИЗБРАННОЕ", small)
+            v.rect("spacer", ui.Box { h: .Fixed(5.0) })
+            v.row("downloads", ui.Box { h: .Fixed(32.0), style: if p.directory == std.path.join(p.home,"Downloads") { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                v.on_click(.ProfileDownloads); v.text("icon", "↓", accent); v.text("name", "Загрузки", label)
+            }
+            v.row("desktop", ui.Box { h: .Fixed(32.0), style: if p.directory == std.path.join(p.home,"Desktop") { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                v.on_click(.ProfileDesktop); v.text("icon", "▣", small); v.text("name", "Рабочий стол", label)
+            }
+            v.row("documents", ui.Box { h: .Fixed(32.0), style: if p.directory == std.path.join(p.home,"Documents") { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                v.on_click(.ProfileDocuments); v.text("icon", "◇", small); v.text("name", "Документы", label)
+            }
+            v.row("home", ui.Box { h: .Fixed(32.0), style: if p.directory == p.home { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                v.on_click(.ProfileHome); v.text("icon", "⌂", small); v.text("name", "Домой", label)
+            }
+        }
+        v.rect("split-left", ui.Box { w: .Fixed(1.0), h: .Fill, style: separator })
+        v.col("directory", ui.Box { h: .Fill, gap: 6.0, style: panel }) { mut v =>
+            v.row("history", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                v.row("back", ui.Box { style: button, align: .Center }) { mut v => if p.past.len()>0u64 && !busy { v.on_click(.ProfileHistoryBack) }; v.text("label", "‹", if p.past.len()>0u64 { label } else { small }) }
+                v.row("forward", ui.Box { style: button, align: .Center }) { mut v => if p.future.len()>0u64 && !busy { v.on_click(.ProfileHistoryForward) }; v.text("label", "›", if p.future.len()>0u64 { label } else { small }) }
+                v.row("up", ui.Box { style: button, align: .Center }) { mut v => v.on_click(.ProfileUp); v.text("label", "↑", label) }
+                v.text("crumb", if busy { "Загрузка…" } else if p.directory == p.home { "Домой" } else { std.path.file_name(p.directory) ?? p.directory.clone() }, nameStyle)
+            }
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: separator })
+            v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 5.0 }) { mut v =>
+                v.row("name-sort", ui.Box { style: button, align: .Center }) { mut v => v.on_click(.ProfileSortName); v.text("label", if p.sort == .Name { if p.descending { "Имя  ↓" } else { "Имя  ↑" } } else { "Имя" }, if p.sort == .Name { accent } else { small }) }
+                v.row("date-sort", ui.Box { w: .Fixed(132.0), style: button, align: .Center }) { mut v => v.on_click(.ProfileSortDate); v.text("label", if p.sort == .Modified { if p.descending { "Изменён  ↓" } else { "Изменён  ↑" } } else { "Изменён" }, if p.sort == .Modified { accent } else { small }) }
+            }
+            if p.error.len() > 0u64 { v.text_box("error", p.error, .Fill, .Hug, accent) }
+            v.scroll("files", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                if p.entries.len() == 0u64 && !busy { v.text("empty", "Нет файлов .conf", small) }
+                for i in 0u64..p.entries.len() {
+                    let item = p.entries[i]
+                    v.row_ix(i, ui.Box { h: .Fixed(30.0), style: if item.name == p.selectedName { selectedRow } else { rowStyle }, align: .Center, gap: 5.0 }) { mut v =>
+                        if !busy { v.on_click(.ChooseProfile { index: i }) }
+                        v.text("kind", if item.kind == .Dir { "▱" } else { "◇" }, if item.kind == .Dir { small } else { accent })
+                        v.row("filename-slot", ui.Box { style: panel, align: .Center, pad: ui.Insets.all(0.0) }) { mut v => v.text("filename", item.name, label) }
+                        v.row("date-slot", ui.Box { w: .Fixed(122.0), align: .Center }) { mut v => v.text("date", item.date, small) }
+                    }
+                }
+            }
+        }
+        v.rect("split-right", ui.Box { w: .Fixed(1.0), h: .Fill, style: separator })
+        v.col("preview", ui.Box { w: .Fixed(194.0), h: .Fill, gap: 9.0, style: side, align: .Center, justify: .Center }) { mut v =>
+            v.canvas("profile-document", ui.Size { w: 76.0, h: 76.0 }) { mut c, _ => document_icon(mut c, selected) }
+            v.text_box("filename", if selected { p.selectedName.clone() } else { "Выберите профиль" }, .Fill, .Hug, nameStyle)
+            v.text("format", if selected { "WireGuard / AmneziaWG" } else { "AMNEZIAWG  /  .CONF" }, small)
+            if selected {
+                v.rect("preview-rule", ui.Box { h: .Fixed(1.0), style: separator })
+                v.text("date-label", "ИЗМЕНЁН", small)
+                v.text("modified", p.selectedDate, label)
+            }
+        }
+    }
+}
+
+test "profile structure without exposing secrets" {
+    assert is_conf("Example.CONF")
+    assert !is_conf("Example.txt")
+    assert profile_shape("[Interface]\nPrivateKey = placeholder\n[Peer]\nPublicKey = placeholder\n")
+    assert !profile_shape("[Interface]\nPrivateKey = placeholder\n")
+}
+
+@derive(Copy) enum ProfileAction { Browse, Up, Home, Downloads, Desktop, Documents, HistoryBack, HistoryForward, Pick { index: u64 } }
+struct ProfileJob { id: u64, profile: ProfilePicker, action: ProfileAction }
+
+fn execute_profile_job(mut job: ProfileJob) needs { std.sys.Fs, std.sys.Clock } {
+    match job.action {
+        .Browse => browse_profile(mut job.profile)
+        .Up => { let parent = std.path.parent(job.profile.directory) ?? job.profile.home.clone(); navigate(mut job.profile, parent) }
+        .Home => navigate(mut job.profile, job.profile.home.clone())
+        .Downloads => navigate(mut job.profile, std.path.join(job.profile.home, "Downloads"))
+        .Desktop => navigate(mut job.profile, std.path.join(job.profile.home, "Desktop"))
+        .Documents => navigate(mut job.profile, std.path.join(job.profile.home, "Documents"))
+        .HistoryBack => navigate_back(mut job.profile)
+        .HistoryForward => navigate_forward(mut job.profile)
+        .Pick { index } => choose_profile(mut job.profile, index)
+    }
+}

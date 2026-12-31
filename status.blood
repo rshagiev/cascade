@@ -1,0 +1,111 @@
+namespace cascade
+
+// Wire allowlist. Never serialize State, Device, AuthResult, Reply or terminal data.
+@derive(std.Json) struct CommandEvent { command: str, result: str }
+@derive(std.Json) struct LocalStatus {
+    pid: u32, session: str, sampled_ns: u64, phase: str, fault: str,
+    events: Vec<CommandEvent>, firmware: str, availability: str, offer: str, catalog_evidence: bool, update: str, wireguard: str,
+    component_evidence: bool, interface_evidence: bool, vpn_found: u64, custom_routes: Option<u64>, wg_profiles: Option<u64>,
+    inspected: bool, ready: bool, continue_enabled: bool, visible_step: u8, route_mapping_known:bool = false, configured_packages:u64 = 0u64, partial_packages:u64 = 0u64, pending_packages:u64 = 0u64,audit_completed:bool=false,audit_pending:bool=false,audit_dns_configured:u64=0u64,audit_dns_vpn:u64=0u64,audit_dns_runtime_known:bool=false,audit_dns_runtime_guide:u64=0u64,audit_dns_runtime_other:u64=0u64,audit_ipv6_known:bool=false,audit_ipv6_default:bool=false,audit_default_known:bool=false,audit_default_vpn:bool=false,audit_compact:Option<u64> = .None,audit_policy_known:bool=false,audit_full_policies:u64=0u64,audit_policy_uncertain:u64=0u64,audit_policy_direct:u64=0u64,audit_policy_base:u64=0u64,audit_policy_entries:u64=0u64
+}
+
+fn status_snapshot(s: State, pid: u32, started: u64, now: u64) -> LocalStatus {
+    let events: Vec<CommandEvent> = []
+    let phase = match s.device.authPhase {
+        .Pending => "pending", .Connecting => "connecting", .TrustHost => "trust_required",
+        .Authenticated => "waiting_cli", .Verified => "verified", .Failed => "failed"
+    }
+    let fault = match s.device.fault {
+        .None => "", .Cancelled => "cancelled", .HostKey => "host_key", .ModelMismatch => "model_mismatch",
+        .Credentials => "credentials", .Timeout => "timeout", .Eof => "eof", .Io => "io",
+        .Overflow => "overflow", .Boundary => "boundary", .Rejected => "rejected", .Unexpected => "unexpected"
+    }
+    let snap = s.device.snapshot.clone()
+    if s.device.authPhase == .Verified {
+        for cmd in [ReadCommand.Version, ReadCommand.Interfaces, ReadCommand.Components, ReadCommand.List, ReadCommand.Routes] {
+            let done = match cmd { .Version => snap.version.len() > 0u64, .Interfaces => snap.interfaces > 0u64, .Components => snap.update != .Unknown, .List => snap.availability != .Pending, .Routes => snap.routeState != .Pending,.AuditDns => snap.auditRuntime.dnsKnown,.AuditIPv6 => snap.auditRuntime.ipv6Known,.AuditDefault => snap.auditRuntime.defaultKnown }
+            events.push(CommandEvent { command: command_text(cmd), result: if done { "ok" } else { "pending" } })
+            if !done { break }
+        }
+    }
+    if s.device.authPhase == .Failed && s.device.failedCommand is .Some(cmd) {
+        events.push(CommandEvent { command: command_text(cmd), result: "failed" })
+    }
+    let policy=audit_policy_summary(snap.auditConfig)
+    LocalStatus {
+        pid, session: "$pid-$started-${s.device.generation}-${s.device.authRequest}", sampled_ns: now,
+        phase: move phase, fault: move fault, events: move events, firmware: status_version(snap.version),
+        availability: availability_label(snap.availability), offer: status_version(snap.offer), catalog_evidence: snap.wgCatalog,
+        update: match snap.update { .Unknown => "unknown", .Running => "running", .Idle => "idle", .Other => "other" },
+        wireguard: match snap.wireguard { .Listed => "installed", .Absent => "absent", .Unknown => "unknown" },
+        component_evidence: snap.wgComponent, interface_evidence: snap.wgInterface, vpn_found: snap.vpn,
+        custom_routes: if snap.routeState == .Counted { .Some(snap.routes) } else { .None },
+        wg_profiles: if inventory_known(snap.inventory) { .Some(snap.inventory.targets.len()) } else { .None },
+        route_mapping_known:snap.routeMappingKnown,configured_packages:s.work.installedPacks.len(),partial_packages:s.work.partialPacks.len(),pending_packages:s.work.selectedPacks.len(),
+        audit_completed:s.stage==.Optimize && s.auditStep==9u8,audit_pending:s.stage==.Optimize && s.auditPending,audit_dns_configured:snap.auditConfig.manualGuide.len(),audit_dns_vpn:dns_vpn_coverage(snap),audit_dns_runtime_known:snap.auditRuntime.dnsKnown,audit_dns_runtime_guide:snap.auditRuntime.dnsGuide,audit_dns_runtime_other:snap.auditRuntime.dnsOther,audit_ipv6_known:snap.auditRuntime.ipv6Known,audit_ipv6_default:snap.auditRuntime.ipv6Default,audit_default_known:snap.auditRuntime.defaultKnown,audit_default_vpn:snap.auditRuntime.defaultVpn,audit_compact:audit_compact_count(snap),audit_policy_known:snap.auditConfig.known,audit_full_policies:policy.full,audit_policy_uncertain:policy.uncertain,audit_policy_direct:policy.withDirect,audit_policy_base:policy.withBase,audit_policy_entries:policy.entries,
+        visible_step: s.diagnosticStep, continue_enabled: s.stage == .Router && inspected(s.device) && can_continue(s),
+        inspected: inspected(s.device), ready: inspected(s.device) && inventory_known(snap.inventory) && preparation(snap) == .None
+    }
+}
+
+fn status_path(pid: u32) -> str {
+    let uid = std.os.current_euid() ?? return ""
+    "/tmp/cascade-$uid-$pid.sock"
+}
+
+fn status_open() -> Option<std.os.Fd> needs { std.os.Libc } {
+    let path = status_path(std.os.current_pid())
+    if path.len() == 0u64 { return .None }
+    let fd = std.os.unix_listen_with_mode(path,4,0o600u32) ?? return .None
+    std.os.set_nonblocking(fd) ?? {
+        std.os.close_quiet(move fd)
+        std.os.unlink_quiet(path)
+        return .None
+    }
+    .Some(move fd)
+}
+
+fn status_close(move endpoint: Option<std.os.Fd>) needs { std.os.Libc } {
+    if move endpoint is .Some(fd) {
+        std.os.close_quiet(move fd)
+        std.os.unlink_quiet(status_path(std.os.current_pid()))
+    }
+}
+
+fn same_owner(fd: std.os.Fd, pid: u32) -> bool needs { std.os.Libc } {
+    let peer = std.os.unix_peer(fd) ?? return false
+    let uid = std.os.current_euid() ?? return false
+    if pid != 0u32 && peer.pid() is .Some(actual) && actual.to_u32() != pid { return false }
+    peer.uid() == uid
+}
+
+// One bounded, nonblocking accept per frame. Never read a request.
+fn serve_status(listener: std.os.Fd, s: State, started: u64) needs { std.os.Libc, std.sys.Clock } {
+    let client = std.os.unix_accept(listener) ?? return
+    defer std.os.close_quiet(move client)
+    if !same_owner(client,0u32) { return }
+    std.os.set_nonblocking(client) ?? return
+    let body = std.json.encode(status_snapshot(s,std.os.current_pid(),started,std.sys.Clock.now()))
+    std.os.send_all(client,body) ?? return
+}
+
+fn read_status(pid: u32, expected: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if pid == 0u32 { return 2u8 }
+    let start = std.sys.Clock.now()
+    let fd = std.os.unix_connect_nonblocking(status_path(pid)) ?? return 3u8
+    defer std.os.close_quiet(move fd)
+    if !same_owner(fd,pid) { return 4u8 }
+    let data = std.bytes.Bytes.new()
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 1500000000u64 || data.len() > 4096u64 { return 5u8 }
+        let n = std.sys.read_fd_within(fd.borrow().raw_fd(),"status",mut data,1500000000u64-elapsed,false) ?? return 5u8
+        if n == 0u64 { break }
+    }
+    let status = std.json.decode_bytes<LocalStatus>(data.view_of()) ?? return 5u8
+    if status.pid != pid || status.sampled_ns < start || status.sampled_ns > std.sys.Clock.now() ||
+        (expected.len() > 0u64 && expected != status.session) { return 6u8 }
+    let line = std.json.encode(status)
+    std.sys.Stdio.write_out("$line\n") ?? return 7u8
+    0u8
+}

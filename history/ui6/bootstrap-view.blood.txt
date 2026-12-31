@@ -1,0 +1,149 @@
+namespace cascade
+
+struct WebReply {serial:u64,result:WebResult,active:bool=false}
+fn web_ssh_port(r:WebResult) -> u16 {
+    if r.state==.SshListed && r.update==.Idle && r.sshEnabled is .Some(true) && r.sshScope=="private" {return r.sshPort}
+    0u16
+}
+fn web_entry(s:State) -> bool {
+    s.stage==.Router && !s.updateOpen && manual_access(s.device) && s.device.routerName!="" && s.device.routerAddress!=""
+}
+fn web_leave(mut s:State) {
+    s.webSerial+=1u64
+    s.authSecret.truncate_zeroize(0u64)
+    s.authMask=ui.TextField {}
+    s.device.authPhase=.Pending
+    s.device.authNote=""
+}
+fn web_submit(mut s:State,requests:std.sync.Channel<DiscoveryRequest>) {
+    if s.visualPreview || !web_entry(s) || !can_login(s) {return}
+    let target=WebTarget {generation:s.device.generation,address:s.device.routerAddress.clone(),realm:s.device.routerName.clone(),port:s.device.port,host:s.webHost.value.clone()}
+    let user=effective_router_login(s)
+    let secret=std.mem.take(mut s.authSecret)
+    web_leave(mut s)
+    match requests.try_send(.WebLogin {serial:s.webSerial,target:move target,user:move user,secret:move secret}) {
+        .Ok(_) => s.device.authPhase=.Connecting
+        .Err(.Full {item}) | .Err(.Closed {item}) => {
+            if item is .WebLogin {secret:unused,..} {unused.truncate_zeroize(0u64)}
+            s.device.authPhase=.Failed
+            s.device.authNote="Проверка занята. Повторите позже."
+        }
+    }
+}
+fn web_accept(mut s:State,reply:WebReply) {
+    if s.visualPreview || !web_entry(s) || s.device.authPhase!=.Connecting || reply.serial!=s.webSerial ||
+        !web_current(s.device,reply.result) || reply.result.target.host!=s.webHost.value {return}
+    let port=web_ssh_port(reply.result)
+    if port!=0u16 && reply.active {
+        web_leave(mut s)
+        s.device.port=port
+        s.device.ssh=.Active
+        s.device.identity=.Unverified
+        s.diagnosticStep=3u8
+        s.device.authNote="SSH доступен. Подтвердите вход."
+        return
+    }
+    s.device.authPhase=.Failed
+    if reply.result.state==.Certificate || reply.result.state==.Unavailable {
+        s.webNameNeeded=true
+        s.device.authNote="Нет защищённой связи. Если у роутера есть имя KeenDNS, укажите его."
+    } else if reply.result.state==.SshListed || reply.result.state==.Version {
+        s.device.authPhase=.Pending
+        s.device.authNote=if port!=0u16 {"SSH не отвечает на порту $port."} else {web_note(reply.result)}
+    } else {s.device.authNote=web_note(reply.result)}
+}
+fn web_preview(mut s:State,now:u64) {
+    s.stage=.Router
+    s.diagnosticStep=3u8
+    s.device=Device {routerName:"Keenetic Giga",routerAddress:"192.0.2.1",generation:1u64,ssh:.Unavailable,authNote:"Добавим SSH и WireGuard. Роутер перезапустится."}
+    s.authMask=ui.TextField {value:"••••••••"}
+    s.routerMotion.generation=s.device.generation
+    s.routerMotion.start=now
+    s.routerMotion.found=now
+}
+fn web_preview_start(mut s:State) {
+    if !s.visualPreview || !web_entry(s) {return}
+    web_leave(mut s)
+    s.webInstalling=true
+    s.flash.approach=s.routerMotion.age>=5770.0 && !s.routerMotion.image.is_none()
+    s.flash.leaving=false
+    s.flash.opened=0u64
+    s.flash.epoch=0u64
+    s.flash.elapsed=0.0
+    s.flash.phase=.Backup
+    s.flash.component=false
+    s.updateOpen=true
+    s.device.snapshot.version="5.01.C.1.0-0"
+    s.device.snapshot.offer="5.02.C.3.0-0"
+    s.device.snapshot.availability=.Available
+}
+fn web_preview_finish(mut s:State) {
+    if !s.visualPreview || !s.webInstalling || s.flash.phase!=.Complete {return}
+    s.webInstalling=false
+    let d=preview_device()
+    d.routerAddress=s.device.routerAddress.clone()
+    d.generation=s.device.generation
+    d.snapshot.version="5.02.C.3.0-0"
+    d.snapshot.wgComponent=true
+    d.snapshot.inventory=Inventory {records:1u64,typed:1u64}
+    d.snapshot.vpn=0u64
+    d.snapshot.auditConfig=AuditConfig {known:true}
+    d.snapshot.routeMappingKnown=true
+    d.snapshot.availability=.Current
+    s.device=move d
+    s.first.preview=true
+    s.diagnosticStep=7u8
+    s.stage=.Router
+}
+
+test "First LAN login never promotes stale web evidence to SSH trust" {
+    let s=State {}
+    web_preview(mut s,7000000000u64)
+    s.device.authPhase=.Connecting
+    let r=WebResult {target:WebTarget {generation:1u64,address:"192.0.2.1",realm:"Keenetic Giga",port:s.device.port},
+        state:.SshListed,sshPort:2222u16,sshEnabled:.Some(true),sshScope:"private",update:.Idle}
+    assert web_ssh_port(r)==2222u16
+    r.sshScope="public"
+    assert web_ssh_port(r)==0u16
+    r.sshScope="private"
+    r.update=.Unknown
+    assert web_ssh_port(r)==0u16
+    r.update=.Idle
+    web_accept(mut s,WebReply {serial:s.webSerial+1u64,result:r.clone(),active:true})
+    assert web_entry(s) && s.device.authPhase==.Connecting
+    web_accept(mut s,WebReply {serial:s.webSerial,result:r.clone(),active:true})
+    assert s.device.port==2222u16 && s.device.ssh==.Active && s.device.identity==.Unverified && !inspected(s.device)
+}
+test "Only the offline first login can advance FLASH by time" {
+    let s=State {}
+    web_preview(mut s,7000000000u64)
+    web_preview_start(mut s)
+    assert !s.updateOpen
+    s.visualPreview=true
+    let _=preview_reduce(mut s,.LoginRouter,ui.Cmds.new<Msg>())
+    assert s.webInstalling && s.updateOpen && s.flash.phase==.Backup
+    let _=preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    assert s.updateOpen && !s.flash.leaving
+    s.flash.phase=.Complete
+    s.flash.leaving=true
+    s.flash.age=0.0
+    flash_arrive(mut s)
+    assert first_router(s) && s.device.snapshot.wgComponent && !s.webInstalling
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage==.Connection
+}
+test "Cancel invalidates a delayed LAN response and the submitted secret leaves UI" {
+    let s=State {}
+    web_preview(mut s,7000000000u64)
+    let q=std.sync.Channel.new<DiscoveryRequest>(1u64)
+    s.authSecret.push_str("fixture")
+    web_submit(mut s,q)
+    assert s.device.authPhase==.Connecting && s.authSecret.len()==0u64 && s.authMask.value==""
+    if q.try_recv() is .Ok(.WebLogin {target,serial,secret,..}) {
+        secret.truncate_zeroize(0u64)
+        web_leave(mut s)
+        web_accept(mut s,WebReply {serial,result:WebResult {target:target.clone(),state:.Certificate}})
+        assert !s.webNameNeeded && s.device.authNote==""
+    } else {assert false}
+    std.sync.Channel.release(move q)
+}

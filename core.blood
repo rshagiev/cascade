@@ -1,0 +1,175 @@
+namespace cascade
+
+@derive(Copy, Eq) enum ReadCommand { Version, Interfaces, Components, List, Routes, AuditDns, AuditIPv6, AuditDefault }
+// Only positive evidence from a literal component token. Absence is inconclusive.
+@derive(Copy, Eq) enum ComponentEvidence { Unknown, Listed, Absent }
+@derive(Copy, Eq) enum UpdateState { Unknown, Idle, Running, Other }
+@derive(Copy, Eq) enum Identity { Unverified, KnownHost, Consented }
+@derive(Copy, Eq) enum Fault { None, Cancelled, HostKey, ModelMismatch, Credentials, Timeout, Eof, Io, Overflow, Boundary, Rejected, Unexpected }
+@derive(Copy, Eq) enum Transport { Discover, OpenSSH, ManualLanSSH, Retry }
+struct Snapshot { updateCatalog:Catalog=Catalog {},auditConfig:AuditConfig=AuditConfig {},auditRuntime:AuditRuntime=AuditRuntime {},inventory: Inventory = Inventory {}, routeState: RouteEvidence = .Pending, routes: u64 = 0u64, routeMappingKnown:bool = false, routeRecords:Vec<RouteRecord> = [], availability: Availability = .Pending, offer: str = "", wgCatalog: bool = false, wgComponent: bool = false, wgInterface: bool = false, vpn: u64 = 0u64, wireguard: ComponentEvidence = .Unknown, model: str = "", version: str = "", interfaces: u64 = 0u64, update: UpdateState = .Unknown }
+enum Reply { AuditDns { guide:u64,other:u64 },AuditIPv6 { defaultRoute:bool },AuditDefault { vpn:bool },Routes { scan: RouteScan }, Catalog { data: Catalog }, Version { value: str, model: str, wireguard: ComponentEvidence }, Interfaces { count: u64, vpn: u64, wg: bool, inventory: Inventory }, Components { state: UpdateState }, Failure { fault: Fault } }
+
+struct Device { failedCommand: Option<ReadCommand> = .None,
+    plan: ChangePlan = ChangePlan {},
+    port: u16 = 22u16, generation: u64 = 0u64, routerName: str = "", routerAddress: str = "", ssh: SshState = .Pending,
+    authRequest: u64 = 0u64, authPhase: AuthPhase = .Pending, authNote: str = "", hostFingerprint: str = "",
+    identity: Identity = .Unverified, snapshot: Snapshot = Snapshot {}, fault: Fault = .None
+}
+
+fn negotiate(ssh: SshState) -> Transport {
+    match ssh { .Active => .OpenSSH, .Unavailable => .ManualLanSSH, .Unknown => .Retry, _ => .Discover }
+}
+
+fn inspected(d: Device) -> bool {
+    negotiate(d.ssh) == .OpenSSH && d.authPhase == .Verified && d.identity != .Unverified &&
+        evidence_step(d) == 7u8 && d.snapshot.update != .Unknown && d.snapshot.availability != .Pending
+}
+
+fn command_text(cmd: ReadCommand) -> str {
+    match cmd { .Version => "show version", .Interfaces => "show interface", .Components => "show components status", .List => "components list", .Routes => "show running-config",.AuditDns => "show ip name-server",.AuditIPv6 => "show ipv6 route",.AuditDefault => "show ip route" }
+}
+
+// Preserve escape state across reads. Count raw bytes, including discarded controls.
+@derive(Copy, Eq) enum Escape { Plain, Esc, Csi, Osc, OscEsc }
+struct Frame { routesOnly: bool = false, scan: RouteScan = RouteScan {},
+    data: std.bytes.Bytes = std.bytes.Bytes.new(), escape: Escape = .Plain,
+    size: u64 = 0u64, line: u64 = 0u64, prompt: bool = false
+}
+
+fn feed(mut f: Frame, chunk: [u8]) -> Fault {
+    let cap = if f.routesOnly { 4194304u64 } else { 524288u64 }
+    if chunk.len() > cap - f.size { return .Overflow }
+    f.size = f.size + chunk.len()
+    for b in chunk {
+        match f.escape {
+            .Esc => { f.escape = if b == 91u8 { .Csi } else if b == 93u8 { .Osc } else { .Plain }; continue }
+            .Csi => { if b >= 64u8 && b <= 126u8 { f.escape = .Plain }; continue }
+            .Osc => { if b == 7u8 { f.escape = .Plain } else if b == 27u8 { f.escape = .OscEsc }; continue }
+            .OscEsc => { f.escape = if b == 92u8 { .Plain } else { .Osc }; continue }
+            .Plain => {}
+        }
+        if b == 27u8 { f.escape = .Esc; continue }
+        if b == 13u8 { continue }
+        if f.prompt {
+            if b != 32u8 && b != 9u8 && b != 10u8 { return .Boundary }
+            continue
+        }
+        if f.routesOnly && b == 10u8 {
+            route_line(mut f.scan, f.data.view_of())
+            f.data.truncate_zeroize(0u64)
+            f.line = 0u64
+            continue
+        }
+        if f.routesOnly && f.data.len() >= 16384u64 { return .Overflow }
+        if b == 10u8 { f.line = f.data.len() + 1u64 }
+        if (b == 32u8 || b == 9u8) && f.line == f.data.len() { f.line = f.line + 1u64 }
+        f.data.push_byte(b)
+        if b == 62u8 && f.data.len() - f.line == 9u64 && std.bytes.cmp(f.data.view_range(f.line, f.data.len()), "(config)>") is .Equal {
+            f.prompt = true
+            f.data.truncate_zeroize(f.line)
+        }
+    }
+    .None
+}
+
+fn decode(cmd: ReadCommand, f: Frame) -> Reply {
+    if !f.prompt || f.escape != .Plain { return .Failure { fault: .Boundary } }
+    if cmd == .Routes && f.routesOnly { return .Routes { scan: f.scan.clone() } }
+    let body = f.data.to_str() ?? return .Failure { fault: .Unexpected }
+    if cmd == .List { return catalog_reply(body) }
+    if cmd==.AuditDns || cmd==.AuditIPv6 || cmd==.AuditDefault { return audit_runtime_reply(cmd,body) }
+    let components = std.bytes.Bytes.new()
+    let inList = false
+    let inventory = Inventory {}
+    let wg = false
+    let model = ""
+    let version = ""
+    let count = 0u64
+    let vpn = 0u64
+    let state: UpdateState = .Unknown
+    let first = true
+    for raw in std.text.lines(body) {
+        let line = std.text.trim(raw)
+        if line.len() == 0u64 { inList = false; continue }
+        let echo = first && line == command_text(cmd)
+        first = false
+        if echo { continue }
+        let lower = std.text.ascii_lower_str(line)
+        if std.text.starts_with(lower, "show ") { return .Failure { fault: .Boundary } }
+        if std.text.starts_with(lower, "%") || std.text.contains(lower, "error[") || std.text.contains(lower, "command::") ||
+            std.text.contains(lower, "no such command") || std.text.contains(lower, "unknown command") ||
+            std.text.contains(lower, "permission denied") || std.text.starts_with(lower, "error:") {
+            return .Failure { fault: .Rejected }
+        }
+        if inList && (std.text.starts_with(raw," ") || std.text.starts_with(raw,"\t")) && !std.text.contains(line,":") {
+            components.push_str(line)
+            continue
+        }
+        inList = false
+        let pair = std.text.split_once(line, ":") ?? continue
+        let key = std.text.trim(pair.before)
+        let value = std.text.trim(pair.after)
+        if key == "components" && cmd == .Version {
+            if components.len() > 0u64 { components.push_str(",") }
+            components.push_str(value)
+            inList = true
+        }
+        if value.len() == 0u64 { continue }
+        if cmd == .Interfaces { observe_interface(mut inventory,key,value) }
+        if key == "type" && cmd == .Interfaces && std.text.ascii_lower_str(value) == "wireguard" { wg = true }
+        if key == "device" && value.len() <= 80u64 { model = value.clone() }
+        if key == "release" {
+            if value.len() <= 96u64 { version = value.clone() }
+        }
+        if key == "id" { count = count + 1u64; if vpn_interface(value) { vpn = vpn + 1u64 } }
+        if key == "state" { state = if value == "idle" { .Idle } else if value == "running" { .Running } else { .Other } }
+    }
+    let wireguard: ComponentEvidence = .Unknown
+    if cmd == .Version {
+        for part in std.text.split(components.to_str() ?? "", ",") {
+            if std.text.ascii_lower_str(std.text.trim(part)) == "wireguard" { wireguard = .Listed }
+        }
+    }
+    match cmd {
+        .Version => if version.len() > 0u64 { return .Version { value: move version, model: move model, wireguard } }
+        .Interfaces => if count > 0u64 { inventory.current = ""; return .Interfaces { count, vpn, wg, inventory: move inventory } }
+        .List | .Routes | .AuditDns | .AuditIPv6 | .AuditDefault => return .Failure { fault: .Unexpected }
+        .Components => if state != .Unknown { return .Components { state } }
+    }
+    .Failure { fault: .Unexpected }
+}
+
+fn selected_port(value: str) -> u16 {
+    if value.len() == 0u64 { return 22u16 }
+    if value.len() > 5u64 || std.text.starts_with(value, "+") { return 0u16 }
+    std.num.parse_u16(value) ?? 0u16
+}
+
+fn matches_model(realm: str, device: str) -> bool {
+    if device.len() == 0u64 { return false }
+    let lower = std.text.ascii_lower_str(realm)
+    let name = std.text.ascii_lower_str(device)
+    lower == name || lower == "keenetic $name" || lower == "netcraze $name"
+}
+
+fn manual_access(d: Device) -> bool {
+    let path = negotiate(d.ssh)
+    path == .ManualLanSSH || path == .Retry
+}
+
+fn accept_result(mut d: Device, result: AuthResult) {
+    if result.id != d.authRequest { return }
+    if result.phase == .Failed {
+        let revision = d.plan.revision
+        let _ = advance(mut d.plan, result.id, revision, .Disconnected)
+        if d.plan.stage != .NeedsAttention { d.plan = ChangePlan {} }
+    }
+    d.authPhase = result.phase
+    d.identity = result.identity
+    d.fault = result.fault
+    d.failedCommand = result.failedCommand
+    d.snapshot = result.snapshot.clone()
+    d.authNote = result.note.clone()
+    d.hostFingerprint = result.fingerprint.clone()
+}

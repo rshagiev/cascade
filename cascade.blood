@@ -1,0 +1,782 @@
+namespace cascade
+
+@derive(Copy) enum DiscoveryRequest { OpenPanel { ip: std.sys.Ipv4Addr }, Scan { id: u64, port: u16 }, OpenPasswords }
+enum Msg { AuditToggle { index:u64 }, AuditRepeat, AuditApplyPreview, ToggleUpdateComponent { id:str }, ReviewUpdate, AuditReveal { serial:u64 }, RefreshCatalog, FocusCatalog, CatalogQuery { change:ui.FieldChange }, CatalogFilter { filter:CatalogFilter }, CatalogSort { sort:CatalogSort }, TogglePack { index:u64 }, PickTask { intent: Intent }, PickTarget { index: u64 }, EditRoute { change: ui.FieldChange }, AddRoute, RemoveRoute { index: u64 }, ShowUpdate, Later, OpenPanel, RepeatInspection, PreparationHelp, EditPort { change: ui.FieldChange }, LoginRouter, AuthPoll { id: u64 }, ConfirmHost, RejectHost, OpenPasswords, Next, Back, Restart, SearchPoll { id: u64 }, DiagnosticReveal { id: u64, step: u8 }, AuthUser { change: ui.FieldChange }, AuthPasswordPreview { change: ui.FieldChange }, BrowseProfile, ProfileUp, ProfileHome, ProfileDownloads, ProfileDesktop, ProfileDocuments, ProfileHistoryBack, ProfileHistoryForward, ProfileSortName, ProfileSortDate, CloseProfileBrowser, ChooseProfile { index: u64 }, ProfilePoll { id: u64 } }
+@derive(Copy, Eq) enum Stage { Choice, Target, Routes, Optimize, Welcome, Searching, NotFound, Router, Connection, Review, Done }
+struct State { auditUi:AuditUI=AuditUI {},auditSerial:u64=0u64,auditPending:bool=false,auditStep:u8=0u8,catalogRefreshBusy:bool = false,catalogRefreshRequested:bool = false,catalogRefreshNotice:str = "",catalogRefreshAngle:f32 = 0.0,etchLong:ui.ImageId = ui.ImageId.none(),etchShort:ui.ImageId = ui.ImageId.none(),etchVertical:ui.ImageId = ui.ImageId.none(),etchRed:ui.ImageId = ui.ImageId.none(),etchSearch:ui.ImageId = ui.ImageId.none(),routeCatalog: RouteCatalog = RouteCatalog {}, globe:ui.ImageId = ui.ImageId.none(), globeOwner:bool = false, globeClean:bool = false, visualPreview: bool = false, work: Work = Work {}, updateOpen: bool = false, updateDraft:UpdateDraft=UpdateDraft {}, preparationHelp: bool = false, portField: ui.TextField = ui.TextField {}, focusedControl: ui.Id = ui.Id.none(), device: Device = Device {}, authSecret: std.bytes.Bytes = std.bytes.Bytes.new(), authUser: ui.TextField = ui.TextField {}, authMask: ui.TextField = ui.TextField {}, diagnosticStep: u8 = 0u8, profileJob: u64 = 0u64, profileBusy: bool = false, profile: ProfilePicker = ProfilePicker {}, stage: Stage = .Welcome, image: ui.ImageId = ui.ImageId.none(), outline: ui.ImageId = ui.ImageId.none(), discovery: ui.ImageId = ui.ImageId.none(), discoveryChoice:ui.ImageId = ui.ImageId.none(), discoveryOutline: ui.ImageId = ui.ImageId.none(), choiceGrain: ui.ImageId = ui.ImageId.none(), choiceGrainMiddle: ui.ImageId = ui.ImageId.none(), choiceGrainBottom: ui.ImageId = ui.ImageId.none() }
+
+fn next(s: Stage) -> Stage {
+    match s {
+        .Welcome => .Searching
+        .Searching => .Router
+        .NotFound => .Searching
+        .Router | .Choice | .Target => .Router
+        .Optimize => .Optimize
+        .Routes => .Review
+        .Connection => .Review
+        .Review => .Done
+        .Done => .Done
+    }
+}
+
+fn back(s: Stage) -> Stage {
+    match s {
+        .Welcome => .Welcome
+        .Searching => .Welcome
+        .NotFound => .Welcome
+        .Router => .Welcome
+        .Choice => .Router
+        .Target => .Choice
+        .Routes | .Optimize => .Choice
+        .Connection => .Router
+        .Review => .Connection
+        .Done => .Review
+    }
+}
+
+// The placeholder is a real default, not a misleading unfilled value.
+fn effective_router_login(s: State) -> str {
+    let entered = std.text.trim(s.authUser.value)
+    if entered.len() > 0u64 { return move entered }
+    "admin"
+}
+
+fn can_login(s: State) -> bool {
+    s.stage == .Router && s.device.ssh == .Active && (s.device.authPhase == .Pending || s.device.authPhase == .Failed) && s.authSecret.len() > 0u64
+}
+
+fn can_offer(s: State) -> bool {
+    s.stage == .Router && inspected(s.device) && s.device.snapshot.update == .Idle &&
+        s.device.snapshot.availability == .Available && s.device.snapshot.offer != ""
+}
+
+fn can_continue(s: State) -> bool {
+    if s.updateOpen { return !s.updateDraft.review && make_update_plan(s.device.snapshot,s.updateDraft).valid }
+    match s.stage {
+        .Searching | .Choice | .Target => false
+        .Optimize => s.visualPreview && audit_ready(s) && !s.auditUi.done && !s.auditUi.applying && s.auditUi.selected.len()>0u64
+        .Routes => !s.catalogRefreshBusy && s.work.selectedPacks.len() > 0u64 && s.work.catalogRangeCount > 0u64
+        .Router => (after_inspection(s.device) != .Router && s.diagnosticStep >= 7u8) || (manual_access(s.device) && selected_port(s.portField.value) != 0u16)
+        .Connection => inspected(s.device) && s.profile.selectedName.len() > 0u64 && !s.profileBusy
+        .Review => false
+        _ => true
+    }
+}
+
+// A true inset rounded contour, independent of the platform window mask.
+fn draw_window_rim(w:f32,h:f32,mut c:ui.canvas.Ctx) {
+    let inset = 1.35
+    let r = 13.0
+    let left = inset;let right = w-inset;let top = inset;let bottom = h-inset
+    let stroke = ui.canvas.StrokeStyle { width:0.80,ink:ui.Color.srgb(175u8,172u8,167u8,0.64),caps:ui.CAP_ROUND }
+    glyph_line(mut c,left+r,top,right-r,top,stroke)
+    glyph_line(mut c,right,top+r,right,bottom-r,stroke)
+    glyph_line(mut c,right-r,bottom,left+r,bottom,stroke)
+    glyph_line(mut c,left,bottom-r,left,top+r,stroke)
+    c.arc(ui.canvas.Pt.new(left+r,top+r),r,3.141593,4.712389,stroke)
+    c.arc(ui.canvas.Pt.new(right-r,top+r),r,4.712389,6.283185,stroke)
+    c.arc(ui.canvas.Pt.new(right-r,bottom-r),r,0.0,1.570796,stroke)
+    c.arc(ui.canvas.Pt.new(left+r,bottom-r),r,1.570796,3.141593,stroke)
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    let surface = ui.Color.srgb(24u8, 23u8, 22u8, 1.0)
+    let border = ui.Color.srgb(55u8, 51u8, 48u8, 1.0)
+    let ink = ui.Color.srgb(238u8, 236u8, 230u8, 1.0)
+    let dim = ui.Color.srgb(151u8, 148u8, 143u8, 1.0)
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let root = v.style(ui.Style { bg: .Some(bg) })
+    let header = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0) })
+    let body = v.style(ui.Style { pad: if s.stage == .Routes { ui.Insets { left:12.0,right:20.0,top:20.0,bottom:20.0,specified:true } } else { ui.Insets.xy(32.0,20.0) } })
+    let browserCard = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 15u8, 15u8, 1.0)), border: .Some(border), border_w: 1.0, radius: 7.0, clip_children: true })
+    let title = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD) })
+    let brand = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let chapter = v.style(ui.Style { color: .Some(red), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let subtitle = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(15.0, ui.FACE_MONO) })
+    let regular = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+    let small = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let card = v.style(ui.Style { bg: .Some(surface), border: .Some(border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(18.0) })
+    let line = v.style(ui.Style { bg: .Some(border) })
+    let accent = v.style(ui.Style { bg: .Some(red), radius: 3.0 })
+    let primary = v.style(ui.Style { bg: .Some(red), color: .Some(bg), radius: 5.0, pad: ui.Insets.xy(18.0, 12.0), hover_bg: .Some(ui.Color.srgb(255u8, 92u8, 110u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(205u8, 43u8, 65u8, 1.0)) })
+    let secondary = v.style(ui.Style { bg: .Some(surface), color: .Some(ink), border: .Some(border), border_w: 1.0, radius: 5.0, hover_bg: .Some(ui.Color.srgb(36u8, 35u8, 34u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(18u8, 17u8, 16u8, 1.0)) })
+    let secondaryText = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let auditPrimary=v.style(ui.Style {bg:.Some(ui.Color.srgb(232u8,229u8,222u8,1.0)),radius:5.0,hover_bg:.Some(ui.Color.srgb(255u8,255u8,255u8,1.0))})
+    let primaryText = v.style(ui.Style { color: .Some(bg), font: if s.stage==.Optimize {ui.Font.sized(12.0,ui.FACE_MONO)} else {ui.Font.sized(if s.stage == .Routes {13.0} else {15.0},ui.FACE_SEMIBOLD)} })
+    let imagePanel = v.style(ui.Style { bg: .Some(bg) })
+    let diagStage = !s.updateOpen && (s.stage == .Searching || s.stage == .NotFound || s.stage == .Router || s.stage == .Choice)
+    let sceneStage = s.stage == .Welcome || diagStage || s.stage == .Choice || s.updateOpen
+    let unfold = std.num.clamp<f32>(v.spring("choice-motion", if s.stage == .Choice { 1.0 } else { 0.0 }, motion.Token { enter: motion.Spring { duration: 0.52, bounce: 0.0 }, exit: motion.Spring { duration: 0.32, bounce: 0.0 } }),0.0,1.0)
+    let section = match s.stage { .Routes => "02 / 03 · ПОДКЛЮЧЕНИЕ  ›  ДОБАВИТЬ МАРШРУТЫ", .Choice | .Target | .Optimize => "02 / 03 · ПОДКЛЮЧЕНИЕ", .Welcome => "НАЧАЛО", .Searching | .NotFound => "01 / 03 · ПОИСК", .Router => "01 / 03 · РОУТЕР", .Connection => "02 / 03 · ПОДКЛЮЧЕНИЕ", .Review => "03 / 03 · НАСТРОЙКА", .Done => "ГОТОВО" }
+    let headline = if s.updateOpen { if s.updateDraft.review {"Подтвердите обновление"} else {"Обновить KeeneticOS"} } else { match s.stage { .Choice => "Что хотите сделать?", .Optimize => "Оптимизировать VPN", .Target => "Выберите подключение", .Routes => "Добавить маршруты", .Welcome => "Настройте роутер", .Searching => if s.device.routerName.len() > 0u64 { "Ваш роутер" } else { "Ищем роутер…" }, .NotFound => "Роутер не найден", .Router => "Ваш роутер", .Connection => if s.work.intent == .Replace { "Заменить профиль" } else { "Ваше подключение" }, .Review => "Проверка подключения", .Done => "Готово." } }
+    let desc = if s.updateOpen { "Прошивка и компоненты · один цикл обновления" } else { match s.stage { .Choice => "Выберите действие для существующего подключения.", .Optimize => "Диагностика конфигурации · только чтение", .Target => "Изменения будут запланированы только для выбранного интерфейса.", .Routes => "Черновик для ${s.work.target} · настройки роутера не изменятся.", .Welcome => "Одно подключение для всего дома.", .Searching => if s.device.routerAddress.len() > 0u64 { s.device.routerAddress.clone() } else { "Проверяем локальную сеть." }, .NotFound => "Подключитесь к сети Keenetic и повторите поиск.", .Router => s.device.routerAddress.clone(), .Connection => if s.work.intent == .Replace { "Выберите новый файл .conf для ${s.work.target}." } else { "Добавьте конфигурацию WireGuard / AmneziaWG." }, .Review => "Проверьте выбранные настройки.", .Done => "Демонстрационная настройка завершена." } }
+    let action = if s.updateOpen { if s.updateDraft.review {"Обновить"} else {"Проверить план  →"} } else { match s.stage { .Choice | .Target => "Выберите действие", .Optimize => audit_action_text(s), .Routes => "Добавить маршруты  →", .Welcome => "Найти роутер  →", .Searching => "Поиск…", .NotFound => "Повторить поиск  →", .Router => if manual_access(s.device) { "Проверить снова  →" } else { "Продолжить  →" }, .Connection => "Продолжить  →", .Review => "Применить  →", .Done => "Начать заново  →" } }
+    let vw = v.width();let vh = v.height()
+    let routeInset = if s.stage == .Routes { ui.Insets { left:20.0,right:0.0,top:0.0,bottom:0.0,specified:true } } else { ui.Insets.xy(0.0,0.0) }
+    v.stack("window-frame",ui.Box { w:.Fill,h:.Fill,style:root }) { mut v =>
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
+        if s.stage == .Routes {
+            let primary = if std.os.macos() { ui.Mods { cmd:true } } else { ui.Mods { ctrl:true } }
+            v.on_key(.Char { ch:102u32 },primary,.FocusCatalog)
+            v.on_key(.Char { ch:1072u32 },primary,.FocusCatalog)
+        }
+        v.row("header", ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0, style: header }) { mut v =>
+            if std.os.macos() { v.rect("native-controls-space", ui.Box { w: .Fixed(72.0), h: .Fixed(1.0) }) }
+            if std.os.macos() { v.rect("controls-rule", ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: line }) }
+            v.text("brand", "cascade.", brand)
+            v.rect("mark", ui.Box { w: .Fixed(2.0), h: .Fixed(22.0), style: accent })
+            v.space()
+            v.text("demo", if s.visualPreview { "ПРЕДПРОСМОТР · БЕЗ СЕТИ" } else { "Мастер настройки" }, small)
+        }
+        if !s.etchLong.is_none() { v.image("divider",ui.Size { w:vw,h:1.0 },s.etchLong) } else { v.rect("divider", ui.Box { h: .Fixed(1.0), style: line }) }
+        v.col("body", ui.Box { h: .Fill, gap: 12.0, style: body }) { mut v =>
+        if s.stage!=.Optimize { v.col("heading", ui.Box { h: .Fixed(if s.stage == .Routes { 18.0 } else if diagStage { 62.0 } else { 92.0 }), gap: 8.0,pad:routeInset }) { mut v =>
+            v.row("section-slot", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+                if s.stage == .Routes { v.text("section","02 / 03 · ПОДКЛЮЧЕНИЕ",chapter);v.text("chevron","  ›  ",small);v.text("route-section","ДОБАВИТЬ МАРШРУТЫ",chapter) } else if s.stage != .Welcome { v.text("section", section, chapter) }
+            }
+            if s.stage != .Routes { v.text("headline", headline, title);if !diagStage { v.text("desc", desc, subtitle) } }
+        }
+        }
+        v.col("network", ui.Box { h: .Fill, gap: 12.0, justify: if s.stage == .Welcome { .Center } else { .Start }, style: if sceneStage || s.stage == .Routes || s.stage == .Optimize { imagePanel } else if s.stage == .Connection { browserCard } else { card } }) { mut v =>
+            match s.stage {
+                .Welcome => {
+                    if !s.image.is_none() {
+                        v.row("artcenter", ui.Box { justify: .Center }) { mut v =>
+                            v.stack("network-scene", ui.Box { w: .Fixed(660.0), h: .Fixed(220.0) }) { mut v =>
+                                v.image("network_art", ui.Size { w: 660.0, h: 220.0 }, s.image)
+                                v.canvas("mechanism", ui.Size { w: 660.0, h: 220.0 }) { mut c, _ => connection_scene(0.0, false, mut c) }
+                            }
+                        }
+                    }
+                    v.row("labels", ui.Box { justify: .Center }) { mut v =>
+                        v.row("home-labels", ui.Box { w: .Fixed(660.0), align: .Center }) { mut v =>
+                            v.row("computer-label", ui.Box { w: .Fixed(176.0), justify: .Center }) { mut v => v.text("computer", "компьютер", small) }
+                            v.rect("first-space", ui.Box { w: .Fixed(48.0), h: .Fixed(1.0) })
+                            v.row("router-label", ui.Box { w: .Fixed(200.0), justify: .Center }) { mut v => v.text("router", "роутер", chapter) }
+                            v.rect("second-space", ui.Box { w: .Fixed(76.0), h: .Fixed(1.0) })
+                            v.row("device-label", ui.Box { w: .Fixed(160.0), justify: .Center }) { mut v => v.text("home", "домашние устройства", small) }
+                        }
+                    }
+                }
+                .Searching | .NotFound | .Router | .Choice => { if s.updateOpen { draw_updater(s,mut v) } else { draw_diagnostic_scene(s, if s.stage == .Choice { s.device.routerAddress.clone() } else { desc }, unfold, mut v) } }
+                .Target => draw_task(s,mut v)
+                .Routes => draw_route_scene(s,mut v)
+                .Optimize => draw_audit(s,mut v)
+                .Connection => {
+                    draw_profile(s.profile, s.profileBusy, mut v)
+                }
+                .Review => {
+                    v.text("label", "ПЛАН ИЗМЕНЕНИЙ · ЧЕРНОВИК", chapter)
+                    if s.work.intent == .AddRoutes {
+                        v.text("link","${s.work.selectedPacks.len()} сервисов · ${s.work.catalogRangeCount} подсетей",regular)
+                        v.text("route-target","VPN: ${s.work.target}",small)
+                        for index in s.work.selectedPacks { if index < s.routeCatalog.packs.len() { v.text("pack-$index",s.routeCatalog.packs[index].name,small) } }
+                        v.text("pending","Проверка существующих маршрутов, защищённых сетей и пересечений ещё не выполнена.",small)
+                    } else { v.text("link", s.profile.selectedName, regular) }
+                    if s.work.intent == .Replace {
+                        v.text("target","Замена на ${s.work.target}",regular)
+                        v.text("method","Сначала проверим возможность сохранить интерфейс и его привязки.",small)
+                        v.text("checks","До замены нужно проверить DNS, маршруты и политики.",small)
+                        v.text("backup","Резервная копия и проверка восстановления ещё не выполнены.",small)
+                    }
+                    if s.device.plan.support == .CheckProfile {
+                        v.text("plan", "Уточните версию AWG в профиле. Для AWG 3.1 рекомендуют ОС 5.2+.", small)
+                    }
+                    v.text("hint", if s.device.plan.stage == .WaitingForUpdate { "Дождитесь окончания обновления и подключитесь заново." } else { "Применение отключено. Настройки не изменены." }, small)
+                }
+                .Done => {
+                    v.text("label", "ДЕМО ЗАВЕРШЕНО", chapter)
+                    v.text("result", "Настройка успешно смоделирована", regular)
+                    v.text("hint", "Реальная сеть осталась без изменений.", small)
+                }
+            }
+        }
+        v.row("progress", ui.Box { h: .Fixed(4.0), gap: 4.0, align: .Center,pad:routeInset }) { mut v =>
+            v.rect("one", ui.Box { h: .Fixed(2.0), style: if s.stage == .Welcome { imagePanel } else { accent } })
+            v.rect("two", ui.Box { h: .Fixed(2.0), style: if s.stage == .Welcome { imagePanel } else if s.stage == .Searching || s.stage == .NotFound || s.stage == .Router { line } else { accent } })
+            v.rect("three", ui.Box { h: .Fixed(2.0), style: if s.stage == .Welcome { imagePanel } else if s.stage == .Review || s.stage == .Done { accent } else { line } })
+        }
+        v.row("footer-rule-slot",ui.Box { h:.Fixed(1.0),pad:routeInset }) { mut v => if !s.etchLong.is_none() { v.image("footer-rule",ui.Size { w:vw-(if s.stage == .Routes { 52.0 } else { 64.0 }),h:1.0 },s.etchLong) } else { v.rect("footer-rule", ui.Box { h: .Fixed(1.0), style: line }) } }
+        let canNext = can_continue(s)
+        v.row("footer", ui.Box { h: .Fixed(48.0), align: .Center, gap: 12.0,pad:routeInset }) { mut v =>
+            v.row("back", ui.Box { w: .Fixed(208.0), h: .Fixed(48.0), style: if s.stage == .Welcome { imagePanel } else { secondary }, align: .Center, justify: .Center }) { mut v =>
+                if s.stage != .Welcome {
+                    if s.stage!=.Optimize || !s.auditUi.applying { v.on_click(.Back) };v.text("label","← Назад",secondaryText)
+                }
+            }
+            v.row("notice-slot", ui.Box { align: .Center, justify: .Center }) { mut v =>
+                v.text("notice", if s.stage==.Optimize && !s.visualPreview {"План · запись пока отключена"} else {"Прототип · настройки не изменяются"}, small)
+            }
+            v.row("action", ui.Box { w: .Fixed(208.0), h: .Fixed(48.0), style: if canNext { if s.stage==.Optimize {auditPrimary} else {primary} } else { secondary }, align: .Center, justify: .Center }) { mut v =>
+                if canNext { v.on_click(if s.stage==.Optimize {.AuditApplyPreview} else if s.updateOpen { .ReviewUpdate } else if s.stage == .Done { .Restart } else { .Next }) }
+                v.text("label", action, if canNext { primaryText } else { small })
+            }
+        }
+        }
+    }
+    v.canvas("rounded-rim",ui.Size { w:vw,h:vh }) { mut c,_ => draw_window_rim(vw,vh,mut c) }
+    }
+}
+
+// Local design-review reducer. It has no worker channels, filesystem or router
+// capabilities: only navigation and ephemeral draft fields are interactive.
+fn preview_device() -> Device {
+    Device { routerName: "Keenetic Giga", routerAddress: "192.0.2.1", ssh: .Active, authPhase: .Verified, identity: .KnownHost,
+        snapshot: Snapshot { model:"Giga",version:"5.2",wireguard:.Listed,interfaces:1u64,vpn:1u64,
+            inventory:Inventory { targets:["Wireguard1"],records:1u64,typed:1u64 },routeState:.Counted,routes:0u64,availability:.Unknown,update:.Idle } }
+}
+fn preview_reduce(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if !s.visualPreview { return move cmds }
+    match msg {
+        .AuditToggle { index } => audit_toggle(mut s,index)
+        .AuditRepeat => if s.stage==.Optimize && !s.auditUi.applying { audit_reset_ui(mut s);s.auditPending=false }
+        .AuditApplyPreview => audit_apply_preview(mut s)
+        .FocusCatalog => if s.stage == .Routes { cmds.focus(catalog_search_id()) }
+        .CatalogQuery { change } => if s.stage == .Routes { let _ = s.work.catalogQuery.apply_change(change) }
+        .CatalogFilter { filter } => if s.stage == .Routes { s.work.catalogFilter = filter }
+        .CatalogSort { sort } => if s.stage == .Routes { select_catalog_sort(mut s.work,sort) }
+        .TogglePack { index } => if s.stage == .Routes { toggle_pack(mut s.work,s.routeCatalog,index) }
+        .PickTask { intent } => { choose_task(mut s,intent); if s.stage==.Optimize { audit_reset_ui(mut s);s.auditPending=false }; if s.stage == .Connection { s.profile.directory = "/preview"; s.profile.opened = true; s.profile.error = "Предпросмотр: локальные файлы не читаются." } }
+        .PickTarget { index } => choose_target(mut s,index)
+        .EditRoute { change } => if s.stage == .Routes { let _ = s.work.input.apply_change(change); s.work.error = "" }
+        .AddRoute => if s.stage == .Routes { add_destination(mut s.work) }
+        .RemoveRoute { index } => if s.stage == .Routes && index < s.work.destinations.len() { let _ = s.work.destinations.remove(index) ?? "" }
+        .Back => { if s.stage==.Optimize && s.auditUi.applying {return move cmds}; if s.updateOpen { if s.updateDraft.review { s.updateDraft.review=false } else { s.updateOpen=false } } else { s.stage = previous(s) } }
+        .ShowUpdate => updater_open(mut s)
+        .ToggleUpdateComponent { id } => toggle_update_component(mut s,id)
+        .ReviewUpdate => if s.updateOpen && make_update_plan(s.device.snapshot,s.updateDraft).valid { s.updateDraft.review=true }
+        .Next => if s.stage == .Welcome || s.stage == .NotFound { s.stage = .Router } else if s.stage == .Router { s.stage = after_inspection(s.device) } else if s.stage == .Routes && can_continue(s) { s.stage = .Review }
+        .CloseProfileBrowser => s.profile.opened = false
+        .BrowseProfile => if s.stage == .Connection { s.profile.opened = true }
+        _ => {}
+    }
+    move cmds
+}
+
+test "offline preview navigates both choice paths without workers" {
+    let s = State { visualPreview:true,stage:.Choice,device:preview_device(),diagnosticStep:7u8 }
+    let _ = preview_reduce(mut s,.PickTask { intent:.AddRoutes },ui.Cmds.new<Msg>())
+    assert s.stage == .Routes && s.work.target == "Wireguard1"
+    let _ = preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    assert s.stage == .Choice
+    let _ = preview_reduce(mut s,.PickTask { intent:.Replace },ui.Cmds.new<Msg>())
+    assert s.stage == .Connection && s.profile.selectedPath == ""
+    let _ = preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage == .Connection
+    let _ = preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    assert s.stage == .Choice
+}
+
+fn request_profile(mut s: State, action: ProfileAction, mut cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<ProfileJob>) {
+    if s.stage != .Connection || s.profileBusy { return }
+    s.profileJob = s.profileJob + 1u64
+    if jobs.try_send(ProfileJob { id: s.profileJob, profile: s.profile.clone(), action }) is .Ok(_) {
+        s.profileBusy = true
+        s.profile.opened = true
+        cmds.after(std.time.millis(60), .ProfilePoll { id: s.profileJob })
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.Channel<DiscoveryRequest>, results: std.sync.Channel<DiscoveryResult>, jobs: std.sync.Channel<ProfileJob>, returns: std.sync.Channel<ProfileJob>, authjobs: std.sync.Channel<AuthJob>, authresults: std.sync.Channel<AuthResult>, authcontrols: std.sync.Channel<AuthControl>) -> ui.Cmds<Msg> {
+    match msg {
+        .AuditToggle { index } => audit_toggle(mut s,index)
+        .AuditApplyPreview => {}
+        .AuditRepeat => if s.stage==.Optimize && !s.auditPending {
+            audit_reset_ui(mut s);s.auditSerial=s.auditSerial+1u64;s.auditPending=true
+            if authcontrols.try_send(AuthControl { id:s.device.authRequest,accept:true,auditSerial:s.auditSerial }) is .Err(_) { s.auditPending=false;s.device.snapshot.auditConfig=AuditConfig {};s.device.snapshot.auditRuntime=AuditRuntime {};s.device.snapshot.routeMappingKnown=false;cmds.after(std.time.millis(200),.AuditReveal { serial:s.auditSerial }) }
+        }
+        .AuditReveal { serial } => if s.stage==.Optimize && s.auditSerial==serial && !s.auditPending && s.auditStep<9u8 {
+            s.auditStep=s.auditStep+1u8
+            if s.auditStep<9u8 { cmds.after(std.time.millis(340),.AuditReveal { serial }) } else { audit_seed(mut s) }
+        }
+        .RefreshCatalog => if s.stage==.Routes && !s.catalogRefreshBusy { s.catalogRefreshBusy=true;s.catalogRefreshRequested=true;s.catalogRefreshNotice="Обновление" }
+        .FocusCatalog => if s.stage == .Routes { cmds.focus(catalog_search_id()) }
+        .CatalogQuery { change } => if s.stage == .Routes { let _ = s.work.catalogQuery.apply_change(change) }
+        .CatalogFilter { filter } => if s.stage == .Routes { s.work.catalogFilter = filter }
+        .CatalogSort { sort } => if s.stage == .Routes { select_catalog_sort(mut s.work,sort) }
+        .TogglePack { index } => if s.stage == .Routes { toggle_pack(mut s.work,s.routeCatalog,index) }
+        .PickTask { intent } => {
+            choose_task(mut s,intent)
+            if s.stage==.Optimize {
+                audit_reset_ui(mut s);s.auditSerial=s.auditSerial+1u64;s.auditPending=true
+                if authcontrols.try_send(AuthControl { id:s.device.authRequest,accept:true,auditSerial:s.auditSerial }) is .Err(_) {
+                    s.auditPending=false
+                    s.device.snapshot.auditConfig=AuditConfig {};s.device.snapshot.routeMappingKnown=false;s.device.snapshot.auditRuntime=AuditRuntime {}
+                    cmds.after(std.time.millis(200),.AuditReveal { serial:s.auditSerial })
+                }
+            }
+            if s.stage == .Connection && s.profile.directory.len() == 0u64 { request_profile(mut s,.Browse,mut cmds,jobs) }
+        }
+        .PickTarget { index } => {
+            choose_target(mut s,index)
+            if s.stage == .Connection && s.profile.directory.len() == 0u64 { request_profile(mut s,.Browse,mut cmds,jobs) }
+        }
+        .EditRoute { change } => if s.stage == .Routes { let _ = s.work.input.apply_change(change); s.work.error = "" }
+        .AddRoute => if s.stage == .Routes { add_destination(mut s.work) }
+        .RemoveRoute { index } => if s.stage == .Routes && index < s.work.destinations.len() { let _ = s.work.destinations.remove(index) ?? "" }
+        .ShowUpdate => updater_open(mut s)
+        .ToggleUpdateComponent { id } => toggle_update_component(mut s,id)
+        .ReviewUpdate => if s.updateOpen && make_update_plan(s.device.snapshot,s.updateDraft).valid { s.updateDraft.review=true }
+        .Later => s.updateOpen = false
+        .OpenPanel => {}
+        .Next => {
+            s.updateOpen = false
+            if s.stage == .Welcome && selected_port(s.portField.value) == 0u16 { s.portField = ui.TextField {} }
+            if s.stage == .Welcome && s.device.authPhase == .Verified {
+                // Navigation is not logout. Reuse the same still-open SSH transport.
+                s.stage = .Router
+            }
+            else if s.stage == .Welcome || s.stage == .NotFound || (s.stage == .Router && manual_access(s.device)) {
+                let port = selected_port(s.portField.value)
+                if port == 0u16 { return move cmds }
+                s.device = Device { port, generation: s.device.generation + 1u64, authRequest: s.device.authRequest + 1u64 }
+                s.stage = .Searching
+                s.diagnosticStep = 0u8
+                s.authUser = ui.TextField {}
+                s.authMask = ui.TextField {}
+                s.authSecret.truncate_zeroize(0u64)
+                if requests.try_send(.Scan { id: s.device.generation, port }) is .Ok(_) {
+                    cmds.after(std.time.millis(500), .SearchPoll { id: s.device.generation })
+                } else { s.stage = .NotFound }
+            }
+            else if can_continue(s) {
+                if s.stage == .Connection { s.device.plan = draft(s.device, s.profileJob, if s.profile.selectedPath.len() > 0u64 { s.profile.kind } else { .Unselected },s.work.target) }
+                if s.stage == .Router {
+                    s.stage = after_inspection(s.device)
+                    if s.stage == .Connection { s.work = Work {} }
+                } else { s.stage = next(s.stage) }
+                if s.stage == .Connection && s.profile.directory.len() == 0u64 { request_profile(mut s, .Browse, mut cmds, jobs) }
+            }
+        }
+        .Back => { if s.stage==.Optimize && s.auditUi.applying {return move cmds}; if s.updateOpen { if s.updateDraft.review { s.updateDraft.review=false } else { s.updateOpen=false };return move cmds }; s.updateOpen = false; if (s.stage == .Router || s.stage == .Searching) && s.device.authPhase != .Verified {
+            if s.device.authPhase == .Authenticated || s.device.authPhase == .Connecting || s.device.authPhase == .TrustHost { let _ = authcontrols.try_send(AuthControl { id: s.device.authRequest, accept: false }) }
+            s.device.authRequest = s.device.authRequest + 1u64
+            s.authSecret.truncate_zeroize(0u64)
+            s.authMask = ui.TextField {}
+            s.device.identity = .Unverified
+            s.device.authPhase = .Pending
+        }; if s.stage == .Connection { s.profileBusy = false; s.profileJob = s.profileJob + 1u64 }; s.stage = previous(s) }
+        .Restart => { s.stage = .Welcome; s.profile.selectedPath = ""; s.profile.selectedName = ""; s.profile.opened = false }
+        .BrowseProfile => request_profile(mut s, .Browse, mut cmds, jobs)
+        .ProfileUp => request_profile(mut s, .Up, mut cmds, jobs)
+        .ProfileHome => request_profile(mut s, .Home, mut cmds, jobs)
+        .ProfileDownloads => request_profile(mut s, .Downloads, mut cmds, jobs)
+        .ProfileDesktop => request_profile(mut s, .Desktop, mut cmds, jobs)
+        .ProfileDocuments => request_profile(mut s, .Documents, mut cmds, jobs)
+        .ProfileHistoryBack => request_profile(mut s, .HistoryBack, mut cmds, jobs)
+        .ProfileHistoryForward => request_profile(mut s, .HistoryForward, mut cmds, jobs)
+        .ProfileSortName => if !s.profileBusy { s.profile.descending = if s.profile.sort == .Name { !s.profile.descending } else { false }; s.profile.sort = .Name; sort_profiles(mut s.profile) }
+        .ProfileSortDate => if !s.profileBusy { s.profile.descending = if s.profile.sort == .Modified { !s.profile.descending } else { true }; s.profile.sort = .Modified; sort_profiles(mut s.profile) }
+        .CloseProfileBrowser => { s.profile.opened = false; s.profileBusy = false; s.profileJob = s.profileJob + 1u64 }
+        .ChooseProfile { index } => if s.profile.opened { request_profile(mut s, .Pick { index }, mut cmds, jobs) }
+        .ProfilePoll { id } => {
+            if s.stage == .Connection && s.profileBusy && id == s.profileJob {
+                loop {
+                    match returns.try_recv() {
+                        .Ok(job) => if job.id == id { s.profile = job.profile.clone(); s.profileBusy = false; break },
+                        .Err(_) => break
+                    }
+                }
+                if s.profileBusy { cmds.after(std.time.millis(60), .ProfilePoll { id }) }
+            }
+        }
+        .OpenPasswords => if std.os.macos() && s.stage == .Router { let _ = requests.try_send(.OpenPasswords) }
+        .AuthUser { change } => if s.stage == .Router && s.device.ssh == .Active && (s.device.authPhase == .Pending || s.device.authPhase == .Failed) {
+            let _ = s.authUser.apply_change(change)
+        }
+        .AuthPasswordPreview { change } => if s.stage == .Router && s.device.ssh == .Active && (s.device.authPhase == .Pending || s.device.authPhase == .Failed) {
+            edit_password(mut s.authMask, mut s.authSecret, move change)
+        }
+        .RepeatInspection => if s.stage == .Router && inspected(s.device) && (s.device.snapshot.update == .Running || !inventory_known(s.device.snapshot.inventory)) {
+            let _ = authcontrols.try_send(AuthControl { id: s.device.authRequest, accept: false })
+            s.work = Work {}
+            s.updateOpen = false
+            s.device = Device { generation: s.device.generation, authRequest: s.device.authRequest + 1u64,
+                routerAddress: s.device.routerAddress.clone(), routerName: s.device.routerName.clone(), port: s.device.port, ssh: .Active }
+            s.diagnosticStep = 3u8
+            s.preparationHelp = false
+        }
+        .PreparationHelp => if s.stage == .Router && inspected(s.device) && preparation(s.device.snapshot) != .None { s.preparationHelp = !s.preparationHelp }
+        .EditPort { change } => if s.stage == .Router && manual_access(s.device) { let _ = s.portField.apply_change(change) }
+        .LoginRouter => if can_login(s) {
+            s.device.authRequest = s.device.authRequest + 1u64
+            let secret = std.mem.take(mut s.authSecret)
+            let job = AuthJob { port: s.device.port, realm: s.device.routerName.clone(), id: s.device.authRequest, address: s.device.routerAddress.clone(), user: effective_router_login(s), secret: move secret }
+            match authjobs.try_send(move job) {
+                .Ok(_) => {
+                    s.diagnosticStep = 3u8
+                    s.preparationHelp = false
+                    s.device.authPhase = .Connecting
+                    s.device.fault = .None
+                    s.device.failedCommand = .None
+                    s.device.authNote = ""
+                    cmds.after(std.time.millis(75), .AuthPoll { id: s.device.authRequest })
+                }
+                .Err(.Full { item }) | .Err(.Closed { item }) => { item.secret.truncate_zeroize(0u64); s.device.authPhase = .Failed; s.device.authNote = "Не удалось начать вход."; s.authMask = ui.TextField {} }
+            }
+        }
+        .ConfirmHost => if s.device.authPhase == .TrustHost {
+            if authcontrols.try_send(AuthControl { id: s.device.authRequest, accept: true }) is .Ok(_) { s.device.authPhase = .Connecting }
+        }
+        .RejectHost => if s.device.authPhase == .TrustHost {
+            let _ = authcontrols.try_send(AuthControl { id: s.device.authRequest, accept: false })
+            s.device.authPhase = .Connecting
+        }
+        .AuthPoll { id } => if id == s.device.authRequest {
+            let alreadyVerified = s.device.authPhase == .Verified
+            loop {
+                match authresults.try_recv() {
+                    .Ok(result) => if result.id == id {
+                        let wasVerified = s.device.authPhase == .Verified
+                        accept_result(mut s.device,result)
+                        if s.stage==.Optimize && result.auditSerial>0u64 && result.auditSerial==s.auditSerial {
+                            s.auditPending=false
+                            s.auditStep=1u8
+                            cmds.after(std.time.millis(210),.AuditReveal { serial:s.auditSerial })
+                        }
+                        if wasVerified && s.device.authPhase == .Failed && (s.stage == .Connection || s.stage == .Review || s.stage == .Choice || s.stage == .Routes || s.stage == .Target || s.stage == .Optimize) { s.stage = .Router; s.profileBusy = false; s.profileJob = s.profileJob + 1u64 }
+                        if s.device.authPhase == .Failed || s.device.authPhase == .Verified { s.authMask = ui.TextField {}; s.authSecret.truncate_zeroize(0u64) }
+                        if s.device.authPhase == .Failed {
+                            s.work = Work {}
+                            s.updateOpen = false
+                            s.diagnosticStep = 3u8
+                            s.profile.kind = .Unselected
+                            s.profile.selectedName = ""
+                            s.profile.selectedPath = ""
+                            break
+                        }
+                    },
+                    .Err(_) => break
+                }
+            }
+            // Presentation may lag the worker, never lead it.
+            if alreadyVerified && s.device.authPhase == .Verified && s.diagnosticStep < evidence_step(s.device) {
+                s.diagnosticStep = s.diagnosticStep + 1u8
+            }
+            if s.device.authPhase == .Authenticated || s.device.authPhase == .Connecting || s.device.authPhase == .TrustHost || s.device.authPhase == .Verified { cmds.after(std.time.millis(if s.device.authPhase == .Verified { 250 } else { 75 }), .AuthPoll { id }) }
+        }
+        .DiagnosticReveal { id, step } => {
+            if id == s.device.generation && (s.stage == .Searching || s.stage == .Router) && step > s.diagnosticStep { s.diagnosticStep = step }
+        }
+        .SearchPoll { id } => {
+            if s.stage == .Searching && id == s.device.generation {
+                loop {
+                    match results.try_recv() {
+                        .Ok(result) => {
+                            if result.id == id {
+                                s.device.routerName = result.name.clone()
+                                s.device.routerAddress = result.address.clone()
+                                if result.name.len() == 0u64 { s.stage = .NotFound; s.diagnosticStep = 1u8 }
+                                else if result.ssh == .Pending {
+                                    s.device.ssh = .Checking
+                                    s.diagnosticStep = 1u8
+                                    cmds.after(std.time.millis(380), .DiagnosticReveal { id, step: 2u8 })
+                                }
+                                else {
+                                    s.device.ssh = result.ssh
+                                    s.stage = .Router
+                                    s.diagnosticStep = 2u8
+                                    if s.device.ssh == .Active { cmds.after(std.time.millis(340), .DiagnosticReveal { id, step: 3u8 }) }
+                                }
+                                break
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+                if s.stage == .Searching { cmds.after(std.time.millis(if s.device.ssh == .Checking { 770 } else { 60 }), .SearchPoll { id }) }
+            }
+        }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let headless = (std.sys.Env.var_non_empty("CASCADE_OFFSCREEN_SMOKE") ?? "") == "1"
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "--status" {
+            if args.len() < 2u64 || args.len() > 3u64 { return 2u8 }
+            let pid = std.num.parse_u32(args[1]) ?? return 2u8
+            return read_status(pid,if args.len() == 3u64 { args[2].clone() } else { "" })
+        }
+        let previewChoice = args.len() == 1u64 && (args[0] == "--preview-choice" || args[0] == "--preview-routes" || args[0] == "--preview-update" || args[0]=="--preview-audit")
+        let shareStatus = args.len() == 1u64 && args[0] == "--enable-status"
+        let started = std.sys.Clock.now()
+        let endpoint: Option<std.os.Fd> = if shareStatus { status_open() } else { .None }
+        defer status_close(move endpoint)
+        if shareStatus && endpoint is .None { return 8u8 }
+        if !headless && args.len() > 0u64 && args[0] == "--discover" {
+            let result = discover(0u64)
+            if result.name.len() == 0u64 { return 1u8 }
+            let ssh = ssh_label(probe_ssh(result.address, 22u16))
+            std.sys.Stdio.write_out("${result.name} · ${result.address} · SSH $ssh\n") ?? return 3u8
+            return 0u8
+        }
+        let sh = ui.Window.open(840.0, 620.0, "Cascade", ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        let path = if !previewChoice && !shareStatus && !headless && args.len() > 0 { args[0].clone() } else { "assets/network-hardware-black.rgba" }
+        let rgba = std.sys.Fs.read(path) ?? []
+        let image = if rgba.len() == 2323200u64 { sh.upload_image(rgba.view_of(), 1320u64, 440u64) } else { ui.ImageId.none() }
+        let outlinePath = "assets/network-outline-black.rgba"
+        let outlineRgba = std.sys.Fs.read(outlinePath) ?? []
+        let outline = if outlineRgba.len() == 2323200u64 { sh.upload_image(outlineRgba.view_of(), 1320u64, 440u64) } else { ui.ImageId.none() }
+        let discoveryRgba = std.sys.Fs.read("assets/discovery-hardware.rgba") ?? []
+        let discovery = if discoveryRgba.len() == 2323200u64 { sh.upload_image(discoveryRgba.view_of(), 1320u64, 440u64) } else { ui.ImageId.none() }
+        let discoveryChoiceRgba=std.sys.Fs.read("assets/discovery-choice-vector.rgba") ?? []
+        let discoveryChoice=if discoveryChoiceRgba.len()==2323200u64 { sh.upload_image(discoveryChoiceRgba.view_of(),1320u64,440u64) } else { ui.ImageId.none() }
+        let discoveryOutlineRgba = std.sys.Fs.read("assets/discovery-outline.rgba") ?? []
+        let discoveryOutline = if discoveryOutlineRgba.len() == 2323200u64 { sh.upload_image(discoveryOutlineRgba.view_of(), 1320u64, 440u64) } else { ui.ImageId.none() }
+        let grainRgba = std.sys.Fs.read("assets/choice-grain.rgba") ?? []
+        let choiceGrain = if grainRgba.len() == 663552u64 { sh.upload_image(grainRgba.view_of(),768u64,216u64) } else { ui.ImageId.none() }
+        let grainMiddleRgba=std.sys.Fs.read("assets/choice-grain-middle.rgba") ?? []
+        let choiceGrainMiddle=if grainMiddleRgba.len()==663552u64 { sh.upload_image(grainMiddleRgba.view_of(),768u64,216u64) } else { ui.ImageId.none() }
+        let grainBottomRgba = std.sys.Fs.read("assets/choice-grain-bottom.rgba") ?? []
+        let choiceGrainBottom = if grainBottomRgba.len() == 663552u64 { sh.upload_image(grainBottomRgba.view_of(),768u64,216u64) } else { ui.ImageId.none() }
+        let userHome = if std.os.windows() { std.sys.Env.var_non_empty("USERPROFILE") ?? home.clone() } else { home.clone() }
+        let ownerGlobeRgba = std.sys.Fs.read("assets/routes-globe-owner.rgba") ?? []
+        let cleanGlobeRgba = std.sys.Fs.read("assets/routes-globe-clean.rgba") ?? []
+        let globeClean = cleanGlobeRgba.len() == 2331600u64
+        let globeOwner = !globeClean && ownerGlobeRgba.len() == 2304800u64
+        let globeRgba = if globeClean { cleanGlobeRgba } else if globeOwner { ownerGlobeRgba } else { std.sys.Fs.read("assets/routes-globe.rgba") ?? [] }
+        let globe = if globeClean { sh.upload_image(globeRgba.view_of(),870u64,670u64) } else if globeRgba.len() == 2304800u64 { sh.upload_image(globeRgba.view_of(),860u64,670u64) } else { ui.ImageId.none() }
+        let catalogPath="assets/route-catalog-cache.json"
+        let catalogData = std.sys.Fs.read("assets/route-catalog.json") ?? []
+        let bundledCatalog = std.json.decode_bytes<RouteCatalog>(catalogData.view_of()) ?? RouteCatalog {}
+        let cachedData = std.sys.Fs.read(catalogPath) ?? []
+        let cachedCatalog = std.json.decode_bytes<RouteCatalog>(cachedData.view_of()) ?? RouteCatalog {}
+        let routeCatalog = if cachedCatalog.packs.len()>0u64 && cachedCatalog.scopeVersion==2u64 && public_sha(cachedCatalog.commit) { cachedCatalog } else { bundledCatalog }
+        let catalogTemp=if std.os.windows() { std.sys.Env.var_non_empty("TEMP") ?? home.clone() } else { std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp" }
+        let catalogLicense = std.sys.Fs.read_text("assets/rockblack-license.txt") ?? ""
+        if args.len()==1u64 && args[0]=="--catalog-verify-refresh" {
+            let r=reload_catalog(CatalogueJob { old:routeCatalog,path:"$catalogPath.verify",license:catalogLicense,temp:catalogTemp,force:true })
+            let _=std.sys.Stdio.write_out("${r.message}: ${r.catalog.packs.len()} packs
+") ?? ()
+            return if r.ok {0u8} else {1u8}
+        }
+        let etchLongRaw = std.sys.Fs.read("assets/etch-long.rgba") ?? []
+        let etchShortRaw = std.sys.Fs.read("assets/etch-short.rgba") ?? []
+        let etchVerticalRaw = std.sys.Fs.read("assets/etch-vertical.rgba") ?? []
+        let etchRedRaw = std.sys.Fs.read("assets/etch-red.rgba") ?? []
+        let etchSearchRaw = std.sys.Fs.read("assets/etch-search.rgba") ?? []
+        let etchLong = if etchLongRaw.len() == 13440u64 { sh.upload_image(etchLongRaw.view_of(),1680u64,2u64) } else { ui.ImageId.none() }
+        let etchShort = if etchShortRaw.len() == 5120u64 { sh.upload_image(etchShortRaw.view_of(),640u64,2u64) } else { ui.ImageId.none() }
+        let etchVertical = if etchVerticalRaw.len() == 7680u64 { sh.upload_image(etchVerticalRaw.view_of(),2u64,960u64) } else { ui.ImageId.none() }
+        let etchRed = if etchRedRaw.len() == 1280u64 { sh.upload_image(etchRedRaw.view_of(),160u64,2u64) } else { ui.ImageId.none() }
+        let etchSearch = if etchSearchRaw.len() == 186048u64 { sh.upload_image(etchSearchRaw.view_of(),684u64,68u64) } else { ui.ImageId.none() }
+        let state = State { etchLong,etchShort,etchVertical,etchRed,etchSearch,routeCatalog,globe,globeOwner,globeClean,image, outline, discovery, discoveryChoice, discoveryOutline, choiceGrain, choiceGrainMiddle, choiceGrainBottom, profile: ProfilePicker { home: userHome } }
+        let scene = ui.Scene.new<Msg>(840.0, 620.0)
+        // Explicit visual-only fixture for fast native artwork review. No worker,
+        // discovery, connection, status endpoint or router operation starts.
+        if previewChoice {
+            state.visualPreview = true
+            state.stage = .Choice
+            state.diagnosticStep = 7u8
+            state.device = preview_device()
+            if args[0] == "--preview-routes" { choose_task(mut state,.AddRoutes) }
+            if args[0]=="--preview-audit" { state.stage=.Optimize;state.auditPending=false;audit_reset_ui(mut state) }
+            if args[0]=="--preview-update" {
+                state.stage=.Router
+                state.device.snapshot.version="5.02.B.4.0-0"
+                state.device.snapshot.offer="5.02.C.3.0-0"
+                state.device.snapshot.availability=.Available
+                state.device.snapshot.auditConfig=AuditConfig { known:true,doh:1u64 }
+                state.device.snapshot.updateCatalog=Catalog { channel:"draft",parts:[
+                    UpdateComponent { id:"ssh",version:"2026.91-6",installed:"2026.91-6",queuedKnown:true,queued:true },
+                    UpdateComponent { id:"wireguard",version:"4.9+1.0.20200623-28-1",installed:"4.9+1.0.20200623-27-1",queuedKnown:true,queued:true },
+                    UpdateComponent { id:"dns-https",version:"2.0-23-1",installed:"2.0-21-1",queuedKnown:true,queued:true },
+                    UpdateComponent { id:"dns-tls",version:"0.4.0-1",queuedKnown:true,queued:false }
+                ] }
+                updater_open(mut state)
+            }
+            let emptyEv = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+            let events = [emptyEv; 32]
+            let metrics = ui.OutlineText {}
+            let auditFrame=0u64
+            while sh.is_open() {
+                if state.stage==.Optimize { let now=std.sys.Clock.now();if now-auditFrame>=33000000u64 {auditFrame=now;audit_tick(mut state,now);scene.invalidate()} }
+                let focused = scene.focused()
+                if state.focusedControl != focused { state.focusedControl = focused; scene.invalidate() }
+                let frame = scene.step_host_with(state,mut sh,draw)
+                let _ = sh.present(mut scene,frame,scene.wants_frame())
+                if headless { break }
+                let count = sh.poll_window(16u64,mut events,mut scene,metrics)
+                let alive = true
+                for i in 0u64..count {
+                    if !sh.route_event_with(events[i],mut scene,mut state,draw,{ mut ss, move msg, move cmds => preview_reduce(mut ss,move msg,move cmds) }) { alive = false; break }
+                }
+                if !alive { break }
+            }
+            return 0u8
+        }
+        let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+        let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+        let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+        let returns = std.sync.Channel.new<ProfileJob>(0u64)
+        let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+        let authresults = std.sync.Channel.new<AuthResult>(0u64)
+        let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+        let catalogJobs = std.sync.Channel.new<CatalogueJob>(1u64)
+        let catalogResults = std.sync.Channel.new<CatalogueReply>(1u64)
+        scope {
+            let catalogWorker=fork {
+                loop {
+                    let task=catalogJobs.recv() ?? break
+                    let reply=reload_catalog(task)
+                    let _=catalogResults.try_send(move reply)
+                }
+            }
+            let worker = fork {
+                loop {
+                    let request = requests.recv() ?? break
+                    match request {
+                        .OpenPanel { ip } => open_panel(ip)
+                        .OpenPasswords => if std.os.macos() {
+                            let cmd = std.sys.argv_command(["/usr/bin/open", "-a", "Passwords"])
+                            std.sys.timeout(mut cmd, 3000000000u64)
+                            let _ = std.sys.Process.run(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+                        }
+                        .Scan { id, port } => {
+                            let result = discover(id)
+                            let _ = results.try_send(result.clone())
+                            if result.name.len() > 0u64 {
+                                result.ssh = probe_ssh(result.address, port)
+                                let _ = results.try_send(move result)
+                            }
+                        }
+                    }
+                }
+            }
+            let fileWorker = fork {
+                loop {
+                    let job = jobs.recv() ?? break
+                    execute_profile_job(mut job)
+                    let _ = returns.try_send(move job)
+                }
+            }
+            let authWorker = fork {
+                loop {
+                    let job = authjobs.recv() ?? break
+                    let result = verify_ssh(mut job, authresults, authcontrols)
+                    let _ = authresults.try_send(move result)
+                }
+            }
+            // The public Blood event loop exposes the actual focused control. Rebuild only when
+            // that ID changes so ghost placeholders follow mouse, Tab, and click-away equally.
+            let emptyEv = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+            let events = [emptyEv; 32]
+            let metrics = ui.OutlineText {}
+            let debugInput = (std.sys.Env.var_non_empty("CASCADE_INPUT_DEBUG") ?? "") == "1"
+            let auditFrame=0u64
+            while sh.is_open() {
+                if state.stage==.Optimize { let now=std.sys.Clock.now();if now-auditFrame>=33000000u64 {auditFrame=now;audit_tick(mut state,now);scene.invalidate()} }
+                if state.catalogRefreshRequested {
+                    state.catalogRefreshRequested=false
+                    let task=CatalogueJob { old:state.routeCatalog.clone(),path:catalogPath.clone(),license:catalogLicense.clone(),temp:catalogTemp.clone() }
+                    if catalogJobs.try_send(move task) is .Err(_) { state.catalogRefreshBusy=false;state.catalogRefreshNotice="Ошибка" }
+                    scene.invalidate()
+                }
+                if catalogResults.try_recv() is .Ok(reply) { install_catalog(mut state,reply);scene.invalidate() }
+                if state.catalogRefreshBusy {
+                    state.catalogRefreshAngle=(std.sys.Clock.now()%1200000000u64).to_f32()/1200000000.0*6.283185
+                    scene.invalidate()
+                }
+                let focused = scene.focused()
+                if state.focusedControl != focused { state.focusedControl = focused; scene.invalidate() }
+                let frame = scene.step_host_with(state, mut sh, draw)
+                let _ = sh.present(mut scene, frame, scene.wants_frame())
+                if endpoint is .Some(listener) { serve_status(listener,state,started) }
+                if headless {
+                    if !shareStatus || std.sys.Clock.now() - started > 3000000000u64 { break }
+                    std.sys.Clock.sleep(std.time.millis(15))
+                    continue
+                }
+                // Handle a password paste in the same native event turn, before routing the
+                // generic text-field clipboard action. No queued request or stale focus snapshot.
+                let count = sh.poll_window(16u64, mut events, mut scene, metrics)
+                let alive = true
+                for i in 0u64..count {
+                    let original = events[i]
+                    let ev = normalize_edit_chord(original)
+                    let target = scene.focused()
+                    if debugInput && original.kind == ui.engine.EV_KEY && ui.engine.mac_mods(original.mods).cmd {
+                        let _ = std.sys.Stdio.write_out(if original.a != ev.a { "shortcut: layout normalized\n" } else { "shortcut: primary chord\n" }) ?? ()
+                    }
+                    if paste_host_event(ev) {
+                        let passwordFocused = target == auth_field_id("password")
+                        if debugInput { let _ = std.sys.Stdio.write_out(if passwordFocused { "paste: password focused\n" } else { "paste: other focus\n" }) ?? () }
+                        if passwordFocused && state.stage == .Router && state.device.ssh == .Active && (state.device.authPhase == .Pending || state.device.authPhase == .Failed) {
+                            if sh.clipboard_read() is .Some(value) {
+                                let before = state.authMask.rev
+                                edit_password(mut state.authMask, mut state.authSecret, ui.FieldChange { operation: .Paste, selection: state.authMask.selection, text: move value, basis: .Some(state.authMask.rev) })
+                                if debugInput { let _ = std.sys.Stdio.write_out(if state.authMask.rev != before { "paste: applied\n" } else { "paste: rejected by field\n" }) ?? () }
+                                scene.invalidate()
+                            } else if debugInput { let _ = std.sys.Stdio.write_out("paste: clipboard unavailable\n") ?? () }
+                            continue
+                        }
+                    }
+                    if !sh.route_event_with(ev, mut scene, mut state, draw, { mut s, move msg, move cmds => on(mut s, move msg, move cmds, requests, results, jobs, returns, authjobs, authresults, authcontrols) }) { alive = false; break }
+                }
+                if !alive { break }
+            }
+            state.authSecret.truncate_zeroize(0u64)
+            let _ = authcontrols.try_send(AuthControl { id: state.device.authRequest, accept: false })
+            authcontrols.close()
+            authjobs.close()
+            std.tasks.Task.join_ok(move authWorker)
+            requests.close()
+            jobs.close()
+            std.tasks.Task.join_ok(move worker)
+            std.tasks.Task.join_ok(move fileWorker)
+            catalogJobs.close()
+            std.tasks.Task.join_ok(move catalogWorker)
+        }
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move results)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move returns)
+        std.sync.Channel.release(move authjobs)
+        std.sync.Channel.release(move authresults)
+        std.sync.Channel.release(move authcontrols)
+        std.sync.Channel.release(move catalogJobs)
+        std.sync.Channel.release(move catalogResults)
+        0u8
+    }
+}
+
+test "wizard goes forward and back" {
+    assert next(.Welcome) == .Searching
+    assert next(.Searching) == .Router
+    assert next(.Router) == .Router
+    assert next(.Connection) == .Review
+    assert next(.Review) == .Done
+    assert back(.Done) == .Review
+    assert back(.Welcome) == .Welcome
+}
+
+test "back and forward preserve authenticated router session" {
+    let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+    let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+    let returns = std.sync.Channel.new<ProfileJob>(0u64)
+    let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+    let authresults = std.sync.Channel.new<AuthResult>(0u64)
+    let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+    let s = State { stage: .Router, device: Device { identity: .KnownHost, snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, model: "Test device", version: "4", interfaces: 1u64, update: .Idle, availability: .Unknown }, authPhase: .Verified, authRequest: 7u64, routerName: "Test device", routerAddress: "192.0.2.1", ssh: .Active }, diagnosticStep: 7u8 }
+    let _ = on(mut s, .Back, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+    assert s.stage == .Welcome && inspected(s.device) && s.device.authRequest == 7u64
+    assert authcontrols.try_recv() is .Err(_)
+    let _ = on(mut s, .Next, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+    assert s.stage == .Router && can_continue(s) && s.device.routerAddress == "192.0.2.1"
+    assert requests.try_recv() is .Err(_)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move authcontrols)
+}

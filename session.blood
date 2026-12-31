@@ -1,0 +1,171 @@
+namespace cascade
+
+fn failed(id: u64, fault: Fault) -> AuthResult {
+    let note = match fault {
+        .ModelMismatch => "Проверьте модель роутера."
+        .HostKey => "Ключ SSH не подтверждён."
+        .Credentials => "Проверьте логин и пароль."
+        .Timeout => "Нет ответа от роутера."
+        .Eof => "Связь потеряна. Войдите снова."
+        .Io => "Ошибка связи SSH."
+        .Cancelled => "Вход отменён."
+        .Overflow => "Слишком большой ответ."
+        .Rejected => "Роутер отклонил запрос."
+        .Unexpected | .Boundary | .None => "Ответ CLI не распознан."
+    }
+    AuthResult { id, phase: .Failed, fault, note: move note }
+}
+
+fn cancelled(id: u64, controls: std.sync.Channel<AuthControl>) -> bool {
+    loop {
+        match controls.try_recv() {
+            .Ok(c) => if c.id == id && !c.accept { return true }
+            .Err(.Closed) => return true
+            .Err(.Empty) => return false
+        }
+    }
+}
+
+// One short poll is not the deadline. Zero returned by read_within means EOF.
+fn poll_pty(mut term: pty.Pty, mut chunk: std.bytes.Bytes) -> Fault needs { pty.PtySys, std.os.Libc } {
+    chunk.truncate_zeroize(0u64)
+    let n = try { term.read_within(mut chunk, std.time.millis(120))? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut {
+                if term.is_eof() || term.try_wait() is .Some(_) { return .Eof }
+                return .None
+            }
+            return .Io
+        }
+    }
+    if n == 0u64 || term.is_eof() { return .Eof }
+    .None
+}
+
+fn read_frame(mut term: pty.Pty, mut frame: Frame, id: u64, controls: std.sync.Channel<AuthControl>, limit: u64) -> Fault needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let chunk = std.bytes.Bytes.new()
+    defer chunk.truncate_zeroize(0u64)
+    loop {
+        if cancelled(id, controls) { return .Cancelled }
+        if frame.prompt && frame.escape == .Plain { return .None }
+        if std.sys.Clock.now() - started >= limit { return .Timeout }
+        let status = poll_pty(mut term, mut chunk)
+        if status != .None { return status }
+        let err = feed(mut frame, chunk.view_of())
+        if err != .None { return err }
+    }
+}
+
+fn request(mut term: pty.Pty, cmd: ReadCommand, id: u64, controls: std.sync.Channel<AuthControl>) -> Reply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    if cancelled(id, controls) { return .Failure { fault: .Cancelled } }
+    let line = command_text(cmd)
+    term.write_all("$line\r") ?? return .Failure { fault: .Io }
+    let frame = Frame { routesOnly: cmd == .Routes }
+    defer frame.data.truncate_zeroize(0u64)
+    let err = read_frame(mut term, mut frame, id, controls, 12000000000u64)
+    if err != .None { return .Failure { fault: err } }
+    decode(cmd, frame)
+}
+
+fn inspect_session(mut term: pty.Pty, initial: [u8], realm: str, id: u64, identity: Identity, replies: std.sync.Channel<AuthResult>, controls: std.sync.Channel<AuthControl>) -> AuthResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    if identity == .Unverified { return failed(id, .HostKey) }
+    let ready = Frame {}
+    let err = feed(mut ready, initial)
+    if err != .None { return failed(id, err) }
+    err = read_frame(mut term, mut ready, id, controls, 10000000000u64)
+    ready.data.truncate_zeroize(0u64)
+    if err != .None { return failed(id, err) }
+    let snapshot = Snapshot {}
+    if replies.try_send(AuthResult { id, phase: .Verified, identity }) is .Err(_) { return failed(id,.Cancelled) }
+    let queue: [ReadCommand; 5] = [.Version, .Interfaces, .Components, .List, .Routes]
+    for cmd in queue {
+        match request(mut term, cmd, id, controls) {
+            .Version { value, model, wireguard } => {
+                if !matches_model(realm, model) { return failed_command(id,cmd,.ModelMismatch) }
+                snapshot.version = move value
+                snapshot.model = move model
+                snapshot.wgComponent = wireguard == .Listed
+                snapshot.wireguard = wireguard
+            }
+            .Interfaces { count, vpn, wg, inventory } => {
+                snapshot.inventory = move inventory
+                snapshot.interfaces = count
+                snapshot.vpn = vpn
+                snapshot.wgInterface = wg
+                if wg { snapshot.wireguard = .Listed }
+            }
+            .Routes { scan } => {
+                if scan.model && scan.version && scan.ended && !scan.invalid {
+                    snapshot.auditConfig=scan.audit.clone();snapshot.auditConfig.known=true
+                    snapshot.routes = scan.count
+                    snapshot.routeState = .Counted
+                    snapshot.routeMappingKnown = !scan.mappingUnknown && scan.records.len()==scan.count
+                    if snapshot.routeMappingKnown { snapshot.routeRecords = move scan.records }
+                } else { snapshot.routeState = .Unknown }
+            }
+            .Catalog { data } => assess_catalog(mut snapshot,data)
+            .Components { state } => snapshot.update = state
+            .AuditDns { .. } | .AuditIPv6 { .. } | .AuditDefault { .. } => return failed_command(id,cmd,.Unexpected)
+            .Failure { fault } => return failed_command(id,cmd,fault)
+        }
+        if cmd != .Routes && replies.try_send(AuthResult { id, phase: .Verified, identity, snapshot: snapshot.clone() }) is .Err(_) { return failed(id,.Cancelled) }
+    }
+    if cancelled(id, controls) { return failed(id, .Cancelled) }
+    if term.try_wait() is .Some(_) { return failed(id, .Eof) }
+    if replies.try_send(AuthResult { id, phase: .Verified, identity, snapshot: snapshot.clone() }) is .Err(_) { return failed(id, .Cancelled) }
+    let chunk = std.bytes.Bytes.new()
+    defer chunk.truncate_zeroize(0u64)
+    loop {
+        match controls.try_recv() {
+            .Ok(c) => if c.id==id {
+                if !c.accept { return failed(id,.Cancelled) }
+                if c.auditSerial>0u64 {
+                    snapshot.auditRuntime=AuditRuntime { attempted:true }
+                    snapshot.auditConfig=AuditConfig {}
+                    // Fresh config read over the existing authenticated PTY.
+                    // A rejected optional query remains UNKNOWN; transport
+                    // errors terminate that session instead of inventing facts.
+                    for cmd in [ReadCommand.Routes,ReadCommand.AuditDns,ReadCommand.AuditDefault,ReadCommand.AuditIPv6] {
+                        match request(mut term,cmd,id,controls) {
+                            .Routes { scan } => {
+                                if scan.model && scan.version && scan.ended && !scan.invalid {
+                                    snapshot.auditConfig=scan.audit.clone();snapshot.auditConfig.known=true
+                                    snapshot.routes=scan.count;snapshot.routeState=.Counted
+                                    snapshot.routeMappingKnown=!scan.mappingUnknown && scan.records.len()==scan.count
+                                    snapshot.routeRecords=if snapshot.routeMappingKnown { scan.records.clone() } else { [] }
+                                } else { snapshot.routeMappingKnown=false;snapshot.routeState=.Unknown;snapshot.routeRecords=[] }
+                            }
+                            .AuditDns { guide,other } => { snapshot.auditRuntime.dnsKnown=true;snapshot.auditRuntime.dnsGuide=guide;snapshot.auditRuntime.dnsOther=other }
+                            .AuditIPv6 { defaultRoute } => { snapshot.auditRuntime.ipv6Known=true;snapshot.auditRuntime.ipv6Default=defaultRoute }
+                            .AuditDefault { vpn } => { snapshot.auditRuntime.defaultKnown=true;snapshot.auditRuntime.defaultVpn=vpn }
+                            .Failure { fault } => {
+                                if fault!=.Rejected && fault!=.Unexpected { return failed_command(id,cmd,fault) }
+                                if cmd==.Routes { snapshot.routeMappingKnown=false;snapshot.routeState=.Unknown;snapshot.routeRecords=[] }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if replies.try_send(AuthResult { id,phase:.Verified,identity,snapshot:snapshot.clone(),auditSerial:c.auditSerial }) is .Err(_) { return failed(id,.Cancelled) }
+                }
+            }
+            .Err(.Closed) => return failed(id,.Cancelled)
+            .Err(.Empty) => {}
+        }
+        let status=poll_pty(mut term,mut chunk)
+        if status!=.None { return failed(id,status) }
+    }
+}
+
+fn ssh_failure(lower: str) -> Fault {
+    if std.text.contains(lower, "remote host identification has changed") || std.text.contains(lower, "host key verification failed") ||
+        std.text.contains(lower, "revoked host key") || std.text.contains(lower, "host key revoked") { return .HostKey }
+    if std.text.contains(lower, "permission denied") || std.text.contains(lower, "authentication failed") { return .Credentials }
+    .None
+}
+
+fn failed_command(id: u64, cmd: ReadCommand, fault: Fault) -> AuthResult {
+    let result = failed(id,fault)
+    result.failedCommand = .Some(cmd)
+    move result
+}

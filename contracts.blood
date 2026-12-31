@@ -1,0 +1,593 @@
+namespace cascade
+
+test "every split of ANSI echo prompt UTF8 and CRLF" {
+    let wire = std.bytes.of_str("\x1b[32mshow version\x1b[0m\r\nrelease: 5.2\r\ndevice: Тест\r\ncomponents: base,wireguard,dns\r\n(config)> ")
+    for i in 0u64..wire.len() {
+        let f = Frame {}
+        assert feed(mut f, wire.view_range(0u64,i)) == .None
+        assert feed(mut f, wire.view_range(i,wire.len())) == .None
+        match decode(.Version,f) {
+            .Version { value, model, wireguard } => { assert value == "5.2"; assert model == "Тест"; assert wireguard == .Listed }
+            _ => assert false
+        }
+    }
+}
+
+test "wrong reply boundaries and explicit CLI errors fail closed" {
+    let f = Frame {}
+    assert feed(mut f, "description: (config)>\n$ ") == .None
+    assert !f.prompt
+    assert feed(mut f, "\n(config)>\nlate\n(config)>") == .Boundary
+    let bad = Frame {}
+    assert feed(mut bad, "show version\nrelease: 5\nCommand::Base error[1]: denied\n(config)>") == .None
+    assert decode(.Version,bad) is .Failure { fault: .Rejected }
+    let empty = Frame {}
+    assert feed(mut empty, "show version\r\n(config)>") == .None
+    assert decode(.Version,empty) is .Failure { fault: .Unexpected }
+    assert decode(.Interfaces,empty) is .Failure { fault: .Boundary }
+    let big = Frame { size: 524287u64 }
+    assert feed(mut big,"a") == .None
+    assert feed(mut big,"b") == .Overflow
+}
+
+test "identity failure takes precedence over credentials" {
+    assert ssh_failure("remote host identification has changed! password:") == .HostKey
+    assert ssh_failure("warning: revoked host key detected!") == .HostKey
+    assert ssh_failure("permission denied") == .Credentials
+    assert !matches_model("Keenetic Alpha","Beta")
+    assert matches_model("Netcraze Beta","Beta")
+    assert !inspected(Device { ssh: .Active, authPhase: .Verified })
+}
+
+test "wizard retry stale results disconnect and fresh login" {
+    let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+    let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+    let returns = std.sync.Channel.new<ProfileJob>(0u64)
+    let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+    let authresults = std.sync.Channel.new<AuthResult>(0u64)
+    let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+    let s = State { stage: .Router, device: Device { ssh: .Unavailable, routerName: "Keenetic Alpha" }, diagnosticStep: 2u8 }
+    let scene = ui.Scene.new<Msg>(840.0,620.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert negotiate(.Unavailable) == .ManualLanSSH && negotiate(.Unknown) == .Retry
+    assert selected_port("65536") == 0u16 && selected_port("0") == 0u16 && selected_port("") == 22u16
+    s.portField.value = "2222"
+    let _ = on(mut s, .Next, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+    assert s.stage == .Searching && s.device.port == 2222u16
+    assert requests.try_recv() is .Ok(.Scan { id: 1u64, port: 2222u16 })
+    assert authjobs.try_recv() is .Err(_)
+    let _ = results.try_send(DiscoveryResult { id: 0u64, name: "stale", ssh: .Active })
+    let _ = results.try_send(DiscoveryResult { id: 1u64, name: "Keenetic Alpha", address: "192.0.2.1", ssh: .Active })
+    let _ = on(mut s, .SearchPoll { id: 1u64 }, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+    assert s.stage == .Router && !can_continue(s)
+    for attempt in 2u64..4u64 {
+        s.diagnosticStep = 3u8
+        let target = auth_field_id(if attempt == 2u64 { "login" } else { "password" })
+        let focus = ui.Tape { steps: [.Tick { now_ns: attempt*3000000000u64 },.Tick { now_ns: attempt*3000000000u64+1000000000u64 },.Focus { id: target },.Key { key: .Enter }] }
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        let _ = focus.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{ mut state, move msg, move cmds =>
+            on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+        })
+        assert authjobs.try_recv() is .Err(.Empty)
+        assert scene.rect_of(target) is .Some(_)
+        assert scene.focused() == target
+        s.authSecret.push_str("fixture")
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        let submit = ui.Tape { steps: [.Key { key: .Enter },.Key { key: .Enter }] }
+        let _ = submit.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{ mut state, move msg, move cmds =>
+            on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+        })
+        assert s.stage == .Router && s.device.authPhase == .Connecting && s.device.authRequest == attempt
+        let job = match authjobs.try_recv() { .Ok(j) => move j, .Err(_) => AuthJob { id: 0u64, port: 0u16, user: "", address: "", realm: "", secret: std.bytes.Bytes.new() } }
+        assert job.id == attempt && job.port == 2222u16 && s.authSecret.len() == 0u64
+        assert authjobs.try_recv() is .Err(.Empty)
+        job.secret.truncate_zeroize(0u64)
+        let _ = authresults.try_send(failed(attempt-1u64,.Eof))
+        let _ = authresults.try_send(AuthResult { id: attempt, phase: .Authenticated, identity: .KnownHost })
+        let _ = on(mut s, .AuthPoll { id: attempt }, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.device.authPhase == .Authenticated && !can_continue(s)
+        let _ = authresults.try_send(AuthResult { id: attempt, phase: .Verified, identity: .KnownHost, snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, model: "Alpha", version: "5", interfaces: 2u64, update: .Idle, availability: .Unknown } })
+        let _ = on(mut s, .AuthPoll { id: attempt }, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert !can_continue(s) && s.device.authPhase == .Verified && s.diagnosticStep == 3u8
+        for expected in 4u8..8u8 {
+            let _ = on(mut s, .AuthPoll { id: attempt }, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+            assert s.diagnosticStep == expected
+            assert can_continue(s) == (expected == 7u8)
+            scene.invalidate()
+            let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        }
+        let _ = on(mut s, .ShowUpdate, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert !s.updateOpen
+        s.device.snapshot.availability = .Available
+        s.device.snapshot.offer = "5.02.C.3.0-0"
+        s.device.routerAddress = "10.0.0.1"
+        let _ = on(mut s, .ShowUpdate, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.updateOpen && !can_continue(s) && requests.try_recv() is .Err(.Empty)
+        s.device.snapshot.updateCatalog=Catalog { parts:[UpdateComponent { id:"ssh",version:"1",installed:"1",queuedKnown:true,queued:true }] }
+        assert can_continue(s)
+        let _ = on(mut s, .ReviewUpdate, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.updateOpen && s.updateDraft.review && !can_continue(s)
+        let _ = on(mut s, .OpenPanel, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.updateOpen && requests.try_recv() is .Err(.Empty)
+        let _ = on(mut s, .Back, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.updateOpen && !s.updateDraft.review
+        let _ = on(mut s, .Back, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert !s.updateOpen && requests.try_recv() is .Err(.Empty)
+        assert authcontrols.try_recv() is .Err(.Empty)
+        assert can_continue(s)
+        let _ = on(mut s, .PreparationHelp, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.preparationHelp && authcontrols.try_recv() is .Err(.Empty)
+        let _ = on(mut s, .Next, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.stage == .Connection
+        let _ = authresults.try_send(failed(attempt,.Eof))
+        let _ = on(mut s, .AuthPoll { id: attempt }, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+        assert s.stage == .Router && !can_continue(s) && s.device.identity == .Unverified
+    }
+    s.device.authPhase = .Verified
+    s.device.identity = .KnownHost
+    s.device.snapshot = Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, model: "Alpha", version: "5.2", interfaces: 1u64, update: .Running, availability: .Unknown }
+    let _ = on(mut s, .RepeatInspection, ui.Cmds.new<Msg>(), requests, results, jobs, returns, authjobs, authresults, authcontrols)
+    assert authcontrols.try_recv() is .Ok(AuthControl { id: 3u64, accept: false })
+    assert s.device.authPhase == .Pending && s.device.identity == .Unverified && s.device.authRequest == 4u64
+    assert !can_continue(s) && authjobs.try_recv() is .Err(.Empty)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move authcontrols)
+}
+
+// A local slave terminal only. No ssh client, network, owner input or product test mode.
+@target(os: "macos")
+test "one PTY login inspection quiet session and EOF" {
+    assert std.os.macos() || std.os.linux()
+    {
+        provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+            let script = "stty -echo; printf 'Password: '; read secret; unset secret; printf '\\nAuthenticated to fixture\\n(con'; sleep 0.05; printf 'fig)> '; read a; test \"$$a\" = 'show version' || exit 1; printf 'release: 5.2\\ndevice: Alpha\\n(config)> '; read b; test \"$$b\" = 'show interface' || exit 2; printf 'id: Wireguard1\\n  type: Wireguard\\n  state: up\\nid: B\\n(config)> '; read c; test \"$$c\" = 'show components status' || exit 3; printf 'update:\\nstate: idle\\n(config)> '; read d; test \"$$d\" = 'components list' || exit 4; printf 'firmware:\\n version: 5.3\\n sandbox: draft\\n local:\\n sandbox: draft\\n version: 5.2\\n component:\\n name: acl\\n version: 9.0\\n(config)> '; read e; test \"$$e\" = 'show running-config' || exit 5; printf '! $$$$$$ Model: Alpha\\n! $$$$$$ Version: 5.2\\nip route 192.0.2.1 Wireguard1 auto\\n!\\n(config)> '; sleep 0.65"
+            let term = pty.Pty.spawn("/bin/sh", ["-c",script], pty.SpawnOptions.new(pty.WinSize.new(24u16,100u16)))?
+            let replies = std.sync.Channel.new<AuthResult>(0u64)
+            let controls = std.sync.Channel.new<AuthControl>(0u64)
+            let job = AuthJob { id: 8u64, realm: "Keenetic Alpha", user: "fixture", port: 22u16, address: "", secret: std.bytes.Bytes.new() }
+            job.secret.push_str("fixture")
+            let start = std.sys.Clock.now()
+            let end = run_login(mut term,mut job,replies,controls)
+            let _ = term.kill_and_close()
+            assert job.secret.len() == 0u64
+            assert end.fault == .Eof
+            assert std.sys.Clock.now() - start >= 600000000u64
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Authenticated, .. })
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { version: "", .. }, .. })
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { version: "5.2", interfaces: 0u64, .. }, .. })
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { interfaces: 2u64, update: .Unknown, .. }, .. })
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { update: .Idle, availability: .Pending, .. }, .. })
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { interfaces: 2u64, update: .Idle, availability: .Available, offer: "5.3", wireguard: .Listed, wgInterface: true, wgComponent: false, .. }, .. })
+            assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { routeState: .Counted, routes: 1u64, .. }, .. })
+            std.sync.Channel.release(move replies)
+            std.sync.Channel.release(move controls)
+        }
+    }
+}
+
+@target(os: "macos")
+test "PTY deadline cancel and closed controls" {
+    assert std.os.macos() || std.os.linux()
+    {
+        provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+            let term = pty.Pty.spawn("/bin/sh", ["-c","read line"], pty.SpawnOptions.new(pty.WinSize.new(24u16,100u16)))?
+            let controls = std.sync.Channel.new<AuthControl>(0u64)
+            let frame = Frame {}
+            let status = read_frame(mut term,mut frame,3u64,controls,180000000u64)
+            let _ = controls.try_send(AuthControl { id: 3u64, accept: false })
+            let cancel = read_frame(mut term,mut frame,3u64,controls,180000000u64)
+            let _ = term.kill_and_close()
+            controls.close()
+            assert cancelled(3u64,controls)
+            assert status == .Timeout && cancel == .Cancelled
+            std.sync.Channel.release(move controls)
+        }
+    }
+}
+
+@target(os: "macos")
+test "PTY denies changed keys and failed credentials before any CLI request" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        for changed in [true,false] {
+            let script = if changed { "printf 'REMOTE HOST IDENTIFICATION HAS CHANGED!\\nPassword:'; read line" } else { "stty -echo; printf 'Password:'; read secret; unset secret; printf 'Permission denied\\n(config)>'; read line" }
+            let term = pty.Pty.spawn("/bin/sh", ["-c",script], pty.SpawnOptions.new(pty.WinSize.new(24u16,100u16)))?
+            let replies = std.sync.Channel.new<AuthResult>(0u64)
+            let controls = std.sync.Channel.new<AuthControl>(0u64)
+            let job = AuthJob { id: 8u64, realm: "Keenetic Alpha", user: "fixture", port: 22u16, address: "", secret: std.bytes.Bytes.new() }
+            job.secret.push_str("fixture")
+            let end = run_login(mut term,mut job,replies,controls)
+            let _ = term.kill_and_close()
+            assert (job.secret.len() > 0u64) == changed
+            job.secret.truncate_zeroize(0u64)
+            assert end.fault == (if changed { Fault.HostKey } else { Fault.Credentials })
+            assert replies.try_recv() is .Err(.Empty)
+            std.sync.Channel.release(move replies)
+            std.sync.Channel.release(move controls)
+        }
+    }
+}
+
+@target(os: "macos")
+test "new host waits for matching consent before password and stops on different model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        let script = "printf 'Key fingerprint is $fp.\\nAre you sure you want to continue connecting (yes/no/[fingerprint])? '; read answer; test \"$$answer\" = '$fp' || exit 1; stty -echo; printf 'Password:'; read secret; unset secret; printf '\\nAuthenticated to fixture\\n(config)> '; read a; printf 'release: 5.2\\ndevice: Beta\\n(config)> '; read b"
+        let term = pty.Pty.spawn("/bin/sh", ["-c",script], pty.SpawnOptions.new(pty.WinSize.new(24u16,100u16)))?
+        let replies = std.sync.Channel.new<AuthResult>(0u64)
+        let controls = std.sync.Channel.new<AuthControl>(0u64)
+        let job = AuthJob { id: 8u64, realm: "Keenetic Alpha", user: "fixture", port: 22u16, address: "", secret: std.bytes.Bytes.new() }
+        job.secret.push_str("fixture")
+        scope {
+            let owner = fork {
+                let shown = match replies.recv_timeout(3000000000u64) {
+                    .Ok(event) => event.phase == .TrustHost && event.id == 8u64 && event.fingerprint == fp
+                    .Err(_) => false
+                }
+                let _ = controls.try_send(AuthControl { id: 7u64, accept: false })
+                let _ = controls.try_send(AuthControl { id: 8u64, accept: shown })
+            }
+            let end = run_login(mut term,mut job,replies,controls)
+            std.tasks.Task.join_ok(move owner)
+            let _ = term.kill_and_close()
+            assert end.fault == .ModelMismatch
+        }
+        assert replies.try_recv() is .Ok(AuthResult { phase: .Connecting, .. })
+        assert replies.try_recv() is .Ok(AuthResult { phase: .Authenticated, identity: .Consented, .. })
+        assert replies.try_recv() is .Ok(AuthResult { phase: .Verified, snapshot: Snapshot { version: "", .. }, .. })
+        assert replies.try_recv() is .Err(.Empty)
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move controls)
+    }
+}
+
+test "ready follows evidence independently of reveal clock" {
+    let s = State { stage: .Router, diagnosticStep: 7u8, device: Device { routerName: "Keenetic Alpha", ssh: .Active, authPhase: .Verified, identity: .KnownHost } }
+    assert evidence_step(s.device) == 3u8 && !can_continue(s)
+    s.device.snapshot = Snapshot { inventory: Inventory { records: 1u64, typed: 1u64 }, model: "Alpha", version: "5.1.7", wireguard: .Listed }
+    assert evidence_step(s.device) == 5u8 && !can_continue(s)
+    s.device.snapshot.interfaces = 2u64
+    assert evidence_step(s.device) == 6u8 && !can_continue(s)
+    s.device.snapshot.update = .Idle
+    assert !can_continue(s)
+    s.device.snapshot.availability = .Unknown
+    assert !can_continue(s)
+    s.device.snapshot.routeState = .Counted
+    s.device.snapshot.update = .Running
+    assert !can_continue(s) && preparation(s.device.snapshot) == .WaitUpdate
+    s.device.snapshot.update = .Idle
+    assert can_continue(s) && preparation(s.device.snapshot) == .None
+    s.device.snapshot.wireguard = .Unknown
+    assert preparation(s.device.snapshot) == .CheckComponent
+    s.device.snapshot.wireguard = .Absent
+    assert preparation(s.device.snapshot) == .InstallComponent
+    assert compatibility("5.1.7",.Unselected) == .CheckVersion
+    assert compatibility("5.2.0",.Unselected) == .Recommended
+    assert compatibility("5.10.1",.Amnezia) == .Recommended
+    assert compatibility("5.1.7",.Amnezia) == .CheckProfile
+    assert compatibility("5.1.7",.WireGuard) == .NativeWG
+    assert compatibility("?",.Unselected) == .Unknown
+    assert profile_kind("[Interface]\nJc = 4\n[Peer]") == .Amnezia
+    assert profile_kind("[Interface]\n# Jc = 4\n[Peer]") == .WireGuard
+}
+
+test "inventory counts tunnel interfaces only and ignores labels" {
+    let f = Frame {}
+    assert feed(mut f,"id: Wireguard0\nid: Wireguard1\nid: OpenVPN0\nid: Bridge0\ndescription: Wireguard2\nid: SSTPtest\n(config)>") == .None
+    assert decode(.Interfaces,f) is .Interfaces { count: 5u64, vpn: 3u64, wg: false, .. }
+}
+
+test "verified inspector fits above fixed footer and removes login" {
+    let s = State { stage: .Router, diagnosticStep: 7u8, device: Device { routerName: "Keenetic Alpha", ssh: .Active, authPhase: .Verified, identity: .KnownHost,
+        snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, version: "5.2.1", model: "Alpha", interfaces: 5u64, vpn: 2u64, update: .Idle, availability: .Unknown } } }
+    let scene = ui.Scene.new<Msg>(840.0,620.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let body = ui.Id.root().child("window-frame").child("root").child("body")
+    let inspector = body.child("network").child("diagnostic-scene").child("scene-row").child("inspector-reveal").child("inspector")
+    let action = scene.rect_of(body.child("footer").child("action")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let bottom = scene.rect_of(body.child("progress")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert action.w == 208.0 && action.h == 48.0
+    assert scene.rect_of(auth_field_id("password")) is .None
+    assert scene.rect_of(inspector.child("facts").child("compat")) is .None
+    let prev = scene.rect_of(inspector.child("auth")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for key in ["firmware","updates","wg","vpn","routes","prepare"] {
+        let rect = scene.rect_of(inspector.child("facts").child(key)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert rect.h > 0.0 && rect.y >= prev.y + prev.h && rect.y + rect.h <= bottom.y
+        prev = rect
+    }
+    let facts = inspector.child("facts")
+    assert scene.rect_of(facts.child("ready")) is .None
+    s.device.snapshot.version = "5.02.B.4.0-0"
+    s.device.snapshot.offer = "5.02.C.3.0-0"
+    s.device.snapshot.availability = .Available
+    s.device.snapshot.wireguard = .Listed
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let link = scene.rect_of(facts.child("updates").child("update-link")) ?? empty
+    let row = scene.rect_of(facts.child("firmware")) ?? empty
+    let arrow = scene.rect_of(facts.child("updates").child("arrow")) ?? empty
+    assert link.w>0.0 && arrow.w>0.0 && link.x>row.x && arrow.x+arrow.w<=row.x+row.w+1.0
+    s.updateOpen=true
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let layout=body.child("network").child("update-layout")
+    assert scene.rect_of(layout.child("firmware")) is .Some(_)
+    assert scene.rect_of(layout.child("components")) is .Some(_)
+    assert !can_continue(s)
+    assert panel_url(std.sys.Ipv4Addr.parse("10.0.0.1")?) == "http://10.0.0.1/"
+    assert panel_url(std.sys.Ipv4Addr.parse("127.0.0.1")?) == ""
+    assert panel_url(std.sys.Ipv4Addr.parse("203.0.113.1")?) == ""
+}
+
+test "Giga wrapped components and independent interface evidence" {
+    let giga = Frame {}
+    assert feed(mut giga,"show version\r\nrelease: 5.02.B.4.0-0\r\n  components: base,cloudcontrol,corewireless,dhcpd,dns-\r\n              proxy,\r\n              usblte,usbmodem,usbnet,usbqmi,webdav,wireguard\r\n  device: Giga\r\n(config)>") == .None
+    assert decode(.Version,giga) is .Version { value: "5.02.B.4.0-0", model: "Giga", wireguard: .Listed }
+    let split = Frame {}
+    assert feed(mut split,"release: 5.02.B.4.0-0\ncomponents: base,wire\n    guard,webdav\ndevice: Giga\n(config)>") == .None
+    assert decode(.Version,split) is .Version { wireguard: .Listed, .. }
+    let interfaces = Frame {}
+    assert feed(mut interfaces,"id: Wireguard1\n  type: Wireguard\n  state: up\n(config)>") == .None
+    assert decode(.Interfaces,interfaces) is .Interfaces { count: 1u64, vpn: 1u64, wg: true, .. }
+    let missing = Frame {}
+    assert feed(mut missing,"release: 5.02.B.4.0-0\ncomponents: base,dns-\n    proxy,wireguard-extra\ndevice: Giga\n    wireguard\n(config)>") == .None
+    assert decode(.Version,missing) is .Version { wireguard: .Unknown, .. }
+}
+
+test "status exports only current sanitized diagnostics and command outcomes" {
+    let s = State { stage: .Router, diagnosticStep: 7u8, device: Device {
+        routerName: "Keenetic Giga", routerAddress: "hidden-address", hostFingerprint: "hidden-key",
+        authNote: "hidden-note", authRequest: 3u64, authPhase: .Verified, identity: .KnownHost, ssh: .Active,
+        snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, version: "5.02.B.4.0-0", model: "Giga", interfaces: 6u64, vpn: 1u64,
+            wireguard: .Listed, wgInterface: true, wgComponent: true, update: .Idle, availability: .Unknown }
+    } }
+    s.authSecret.push_str("hidden-credential")
+    s.profile.selectedPath = "hidden-config"
+    let json = std.json.encode(status_snapshot(s,123u32,77u64,88u64))
+    s.authSecret.truncate_zeroize(0u64)
+    assert !std.text.contains(json,"hidden") && !std.text.contains(json,"Giga")
+    let report = std.json.decode<LocalStatus>(json)?
+    assert report.session == "123-77-0-3" && report.phase == "verified"
+    assert report.ready && report.inspected && report.continue_enabled && report.vpn_found == 1u64
+    assert report.wireguard == "installed" && report.firmware == "5.02.B.4.0-0" && report.update == "idle"
+    assert report.events.len() == 5u64 && report.events[1].command == "show interface" && report.events[2].result == "ok"
+    assert status_version("5.02.hidden-key") == "" && status_version("1.2\nsecret") == ""
+    accept_result(mut s.device,failed_command(3u64,.Interfaces,.Timeout))
+    let lost = status_snapshot(s,123u32,77u64,99u64)
+    assert !lost.ready && lost.firmware == "" && lost.phase == "failed" && lost.fault == "timeout"
+    assert lost.events.len() == 1u64 && lost.events[0].command == "show interface" && lost.events[0].result == "failed"
+    s.device.authRequest = 4u64
+    assert status_snapshot(s,123u32,77u64,100u64).session != report.session
+}
+
+@target(os: "macos")
+test "owner socket serves live verified snapshot and unlinks on close" {
+    provide { std.sys.Host, std.os.Libc } {
+        let pid = std.os.current_pid()
+        let path = status_path(pid)
+        let endpoint = status_open()
+        defer status_close(move endpoint)
+        assert endpoint is .Some(_) 
+        let info = std.sys.Fs.lstat(path)?
+        assert (info.mode & 0o777u16) == 0o600u16
+        let client = std.os.unix_connect_nonblocking(path)?
+        defer std.os.close_quiet(move client)
+        let s = State { stage: .Router, diagnosticStep: 7u8, device: Device {
+            routerName: "Keenetic Giga", ssh: .Active, authPhase: .Verified, identity: .KnownHost,
+            snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, version: "5.02.B.4.0-0", model: "Giga", interfaces: 1u64,
+                vpn: 1u64, wireguard: .Listed, wgInterface: true, update: .Idle, availability: .Unknown }
+        } }
+        if endpoint is .Some(listener) { serve_status(listener,s,1u64) }
+        let data = std.bytes.Bytes.new()
+        let n = std.sys.read_fd_within(client.borrow().raw_fd(),"fixture",mut data,1000000000u64,false)?
+        assert n > 0u64
+        let report = std.json.decode_bytes<LocalStatus>(data.view_of())?
+        assert report.pid == pid && report.events.len() == 5u64 && report.interface_evidence && report.ready
+    }
+}
+
+test "Giga 2623 line current channel catalogue is bounded and does not leak" {
+    let frame = Frame {}
+    assert command_text(.List) == "components list"
+    assert feed(mut frame,"firmware:\n version: 5.02.C.3.0-0\n sandbox: draft\n local:\n sandbox: draft\n version: 5.02.B.4.0-0\n") == .None
+    // Six header lines + 653 four-line entries + five lines for WireGuard.
+    for _i in 0u64..653u64 {
+        assert feed(mut frame," component:\n name: acl\n version: 9.99.C.0.0-0\n hash: hidden-catalog-data\n") == .None
+    }
+    assert feed(mut frame," component:\n name: wireguard\n version: 9.9\n installed: 5.02.B.4.0-0\n queued: no\n(con") == .None
+    assert decode(.List,frame) is .Failure { fault: .Boundary }
+    assert feed(mut frame,"fig)> ") == .None
+    let s = State { stage: .Router, diagnosticStep: 7u8, device: Device { routerName: "Keenetic Giga", identity: .KnownHost, authPhase: .Verified, ssh: .Active,
+        snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, version: "5.02.B.4.0-0", model: "Giga", interfaces: 1u64, update: .Idle } } }
+    let .Catalog { data } = decode(.List,frame) else { assert false; return }
+    assess_catalog(mut s.device.snapshot,data)
+    assert s.device.snapshot.availability == .Available && s.device.snapshot.offer == "5.02.C.3.0-0"
+    assert s.device.snapshot.wgCatalog && s.device.snapshot.wireguard == .Listed
+    assert can_continue(s) && preparation(s.device.snapshot) == .None
+    let plan = draft(s.device,1u64,.Amnezia,"")
+    assert plan.support == .Recommended && plan.stage == .Draft
+    let report = status_snapshot(s,1u32,2u64,3u64)
+    assert report.events[3].command == "components list" && report.availability == "UPDATE AVAILABLE"
+    let output = std.json.encode(report)
+    assert !std.text.contains(output,"hidden-catalog-data") && !std.text.contains(output,"9.99")
+}
+
+test "offline installed entries cross channel and ambiguous headers never imply freshness" {
+    for body in [
+        "component:\n name: acl\n installed: 5.2\n version: 5.2",
+        "firmware:\n version: 5.2\n sandbox: draft\nlocal:\n sandbox: draft\ncomponent:\n name: wireguard\n version: 5.2",
+        "firmware:\n version: 5.3\n sandbox: stable\nlocal:\n sandbox: draft\n version: 5.2",
+        "firmware:\n version: 5.3\n sandbox: draft\nlocal:\n sandbox: draft\n version: 5.1",
+        "firmware:\n version: 5.3\n version: 5.4\n sandbox: draft\nlocal:\n sandbox: draft\n version: 5.2",
+        "No internet connection\nfirmware:\n version: 5.2\n sandbox: draft\nlocal:\n sandbox: draft\n version: 5.2"
+    ] {
+        let .Catalog { data } = catalog_reply(body) else { assert false; return }
+        let snap = Snapshot { version: "5.2" }
+        assess_catalog(mut snap,data)
+        assert snap.availability == .Unknown && snap.offer == "" && snap.wireguard == .Unknown
+    }
+}
+
+test "equal firmware and local ignore all component versions" {
+    let .Catalog { data } = catalog_reply("firmware:\n version: 5.2\n sandbox: stable\nlocal:\n sandbox: stable\n version: 5.2\ncomponent:\n name: wireguard\n version: 5.9\ncomponent:\n name: acl\n installed: 5.2") else { assert false; return }
+    let snap = Snapshot { version: "5.2" }
+    assess_catalog(mut snap,data)
+    assert snap.availability == .Current && snap.offer == "" && snap.wireguard == .Unknown
+    assert availability_label(snap.availability) == "UP TO DATE"
+}
+
+test "configuration folds top level explicit IPv4 only across chunks" {
+    let frame = Frame { routesOnly: true }
+    assert feed(mut frame,"show running-config\r\n! $$$$$$ Model: Alpha\r\n! $$$$$$ Version: 5.2\r\n secret hidden-never-keep\r\n") == .None
+    assert frame.data.len() == 0u64
+    assert feed(mut frame,"ip route default ISP\n ip route 192.0.2.0/24 ISP\nip rou") == .None
+    assert feed(mut frame,"te 192.0.2.0 255.255.255.0 Wireguard1 auto\nip route 198.51.100.2 ISP\nip route 0.0.0.0/0 ISP\n!\n(config)> ") == .None
+    assert decode(.Routes,frame) is .Routes { scan: RouteScan { model: true, version: true, ended: true, count: 2u64, invalid: false } }
+    assert frame.data.len() == 0u64
+    let table = Frame { routesOnly: true }
+    assert feed(mut table,"Destination Gateway Interface F Metric\n192.0.2.0/24 0.0.0.0 ISP U 0\n(config)>") == .None
+    assert !table.scan.model && !table.scan.ended
+}
+
+priv fn fixture_router(body: str) -> State {
+    let f = Frame {}
+    let _ = feed(mut f,body)
+    let inv = Inventory {}
+    if decode(.Interfaces,f) is .Interfaces { inventory, .. } { inv = inventory.clone() }
+    State { stage: .Router, diagnosticStep: 7u8, device: Device { authRequest: 12u64, routerName: "Keenetic Alpha", ssh: .Active, identity: .KnownHost, authPhase: .Verified,
+        snapshot: Snapshot { model: "Alpha", version: "5.2", wireguard: .Listed, interfaces: inv.records, inventory: move inv, routeState: .Unknown, availability: .Unknown, update: .Idle } } }
+}
+
+test "confirmed empty single multiple and ambiguous tunnel selection" {
+    let other = fixture_router("id: OpenVPN0\ntype: OpenVPN\nid: Bridge0\ntype: Bridge\n(config)>")
+    assert after_inspection(other.device) == .Connection
+    let ambiguous = fixture_router("id: Wireguard1\nstate: up\n(config)>")
+    assert !can_continue(ambiguous) && after_inspection(ambiguous.device) == .Router
+    let many = fixture_router("id: Wireguard1\ntype: Wireguard\nid: Wireguard3\ntype: Wireguard\n(config)>")
+    assert after_inspection(many.device) == .Choice
+    many.stage = .Choice
+    choose_task(mut many,.Replace)
+    assert many.stage == .Target && many.work.target == ""
+    choose_target(mut many,7u64)
+    assert many.stage == .Target
+    choose_target(mut many,1u64)
+    assert many.stage == .Connection && many.work.target == "Wireguard3" && previous(many) == .Target
+    let replacement = draft(many.device,4u64,.Amnezia,many.work.target)
+    assert replacement.target == "Wireguard3" && replacement.strategy == .AuditBindings
+    assert draft(many.device,4u64,.Amnezia,"").stage == .ReadOnly
+    assert draft(many.device,4u64,.Amnezia,"Wireguard9").stage == .ReadOnly
+    assert !advance(mut replacement,12u64,4u64,.PlanAndInverseChecked)
+    replacement.dnsRoutesPoliciesChecked = true
+    replacement.strategy = .InPlace
+    assert advance(mut replacement,12u64,4u64,.PlanAndInverseChecked)
+    assert !advance(mut replacement,12u64,4u64,.BackupChecked)
+    many.stage = .Choice
+    choose_task(mut many,.AddRoutes)
+    choose_target(mut many,0u64)
+    assert many.stage == .Routes && many.work.target == "Wireguard1"
+    many.work.input.value = "192.0.2.0/24"
+    add_destination(mut many.work)
+    many.work.input.value = "192.0.2.0/24"
+    add_destination(mut many.work)
+    assert many.work.destinations.len() == 1u64 && many.work.error != ""
+    assert destination("192.0.2.1/24") == "" && destination("0.0.0.0/0") == ""
+    assert destination("192.0.2.1") == "192.0.2.1/32" && destination("example.com") == ""
+}
+
+test "card geometry activation and session preserving navigation" {
+    let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+    let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+    let returns = std.sync.Channel.new<ProfileJob>(0u64)
+    let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+    let authresults = std.sync.Channel.new<AuthResult>(0u64)
+    let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+    let s = fixture_router("id: Wireguard1\ntype: Wireguard\nstate: up\n(config)>")
+    let scene = ui.Scene.new<Msg>(840.0,620.0)
+    let shell = ui.FakeShell {}
+    let _ = on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    assert s.stage == .Choice
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let body = ui.Id.root().child("window-frame").child("root").child("body")
+    let cards = body.child("network").child("diagnostic-scene").child("scene-row").child("inspector-reveal").child("choices").child("selection-row")
+    let empty = ui.Rect { x: 0.0,y: 0.0,w: 0.0,h: 0.0 }
+    let left = scene.rect_of(cards.child("routes")) ?? empty
+    let middle = scene.rect_of(cards.child("optimize")) ?? empty
+    let right = scene.rect_of(cards.child("replace")) ?? empty
+    let progress = scene.rect_of(body.child("progress")) ?? empty
+    assert left.w == 426.0 && left.h == 100.0 && left.w == right.w && left.h == right.h && middle.h==left.h && middle.w==left.w
+    assert left.x == right.x && middle.x==left.x && left.y+left.h+16.0 == middle.y && middle.y+middle.h+16.0==right.y && right.x+right.w <= 808.0 && right.y+right.h <= progress.y
+    let network = scene.rect_of(body.child("network")) ?? empty
+    let g = branch_geometry(ui.Size { w:840.0,h:620.0 },1.0,1.0)
+    assert std.f32.abs(network.x + g.endX - left.x) <= 1.0
+    assert std.f32.abs(network.y + g.upperY - (left.y+left.h/2.0)) <= 1.0
+    assert std.f32.abs(network.y+g.sourceY-(middle.y+middle.h/2.0))<=1.0
+    assert std.f32.abs(network.y + g.lowerY - (right.y+right.h/2.0)) <= 1.0
+    assert g.sourceX < g.trunkX && g.trunkX < g.endX
+    let block = scene.rect_of(cards.child("routes").child("block")) ?? empty
+    let arrowSlot = scene.rect_of(cards.child("routes").child("arrow-slot")) ?? empty
+    assert block.w == 384.0 && block.h == 100.0 && arrowSlot.x >= block.x+block.w+10.0
+    let arrowLeft = cards.child("routes").child("arrow-slot").child("arrow")
+    let arrowMiddle = cards.child("optimize").child("arrow-slot").child("arrow")
+    let arrowRight = cards.child("replace").child("arrow-slot").child("arrow")
+    assert scene.rect_of(arrowLeft) is .None && scene.rect_of(arrowRight) is .None && scene.rect_of(arrowMiddle) is .None
+    for hover in [0u64,1u64,2u64,3u64] {
+        let x = if hover == 3u64 { 40.0 } else { left.x+100.0 }
+        let y = if hover == 0u64 { left.y+30.0 } else if hover == 1u64 { middle.y+30.0 } else if hover==2u64 { right.y+30.0 } else { 80.0 }
+        let tape = ui.Tape { steps: [.Move { x,y }] }
+        let _ = tape.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{ mut state,move msg,move cmds =>
+            on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+        })
+        assert (scene.rect_of(arrowLeft) is .Some(_)) == (hover == 0u64)
+        assert (scene.rect_of(arrowMiddle) is .Some(_)) == (hover == 1u64)
+        assert (scene.rect_of(arrowRight) is .Some(_)) == (hover == 2u64)
+    }
+    for name in ["routes","optimize","replace"] {
+        scene.invalidate()
+        let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        let tape = ui.Tape { steps: [.Activate { id: cards.child(name) }] }
+        let _ = tape.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{ mut state,move msg,move cmds =>
+            on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+        })
+        assert s.stage == (if name == "routes" { Stage.Routes } else if name=="optimize" { Stage.Optimize } else { Stage.Connection })
+        assert s.work.target == "Wireguard1"
+        if name=="optimize" { let _=authcontrols.try_recv() }
+        if name == "routes" {
+            s.work.input.value = "192.0.2.5"
+            let _ = on(mut s,.AddRoute,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+            assert s.work.destinations.len() == 1u64
+            let _ = on(mut s,.RemoveRoute { index: 0u64 },ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+            assert s.work.destinations.len() == 0u64
+        }
+        if name=="optimize" {
+            scene.invalidate()
+            let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+            let leave = ui.Tape {steps:[.Activate {id:body.child("footer").child("back")}]}
+            let _ = leave.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{mut state,move msg,move cmds=>
+                on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+            })
+        } else {
+            let _ = on(mut s,.Back,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+        }
+        assert s.stage == .Choice && inspected(s.device) && s.device.authRequest == 12u64
+    }
+    let _ = on(mut s,.Back,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    assert s.stage == .Router && authcontrols.try_recv() is .Err(.Empty) && authjobs.try_recv() is .Err(.Empty)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move authcontrols)
+}

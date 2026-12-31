@@ -1,0 +1,90 @@
+namespace cascade
+
+// Evidence transitions only. No conversion from these events to PTY input.
+@derive(Copy, Eq) enum ChangeStage {
+    ReadOnly, WaitingForUpdate, Draft, Validated, BackedUp, Authorized, Applying,
+    Verifying, Verified, Saving, Committed, RollbackRequired, RollingBack, RolledBack, NeedsAttention
+}
+@derive(Copy, Eq) enum Evidence {
+    PlanAndInverseChecked, BackupChecked, OwnerApproved, BeginApply, Applied,
+    TrafficChecked, BeginSave, Saved, Failure, BeginRollback, RecoveryChecked, Disconnected
+}
+@derive(Copy, Eq) enum Replacement { Initial, AuditBindings, InPlace, ExportAndRestore }
+struct ChangePlan { target: str = "", strategy: Replacement = .Initial, dnsRoutesPoliciesChecked: bool = false,
+    oldProfileBackedUp: bool = false, routesBackedUp: bool = false, policiesDnsBackedUp: bool = false,
+    recoveryChecked: bool = false, support: Compatibility = .Unknown, session: u64 = 0u64, revision: u64 = 0u64, stage: ChangeStage = .ReadOnly }
+
+fn draft(d: Device, revision: u64, kind: ProfileKind, target: str) -> ChangePlan {
+    if !inspected(d) || kind == .Unselected || revision == 0u64 { return ChangePlan {} }
+    if !inventory_known(d.snapshot.inventory) { return ChangePlan {} }
+    let valid = target == "" && d.snapshot.inventory.targets.len() == 0u64
+    for id in d.snapshot.inventory.targets { if id == target && wg_id(id) { valid = true } }
+    if !valid { return ChangePlan {} }
+    ChangePlan { target: target.clone(), strategy: if target == "" { .Initial } else { .AuditBindings }, support: compatibility(d.snapshot.version,kind), session: d.authRequest, revision, stage: if d.snapshot.update == .Idle { .Draft } else { .WaitingForUpdate } }
+}
+
+fn advance(mut plan: ChangePlan, session: u64, revision: u64, event: Evidence) -> bool {
+    if plan.session != session || plan.revision != revision || revision == 0u64 { return false }
+    if plan.target != "" {
+        if event == .PlanAndInverseChecked && (!plan.dnsRoutesPoliciesChecked ||
+            (plan.strategy != .InPlace && plan.strategy != .ExportAndRestore)) { return false }
+        if event == .BackupChecked && !(plan.oldProfileBackedUp && plan.routesBackedUp && plan.policiesDnsBackedUp && plan.recoveryChecked) { return false }
+    }
+    let old = plan.stage
+    plan.stage = match old {
+        .ReadOnly | .WaitingForUpdate | .Committed | .RolledBack | .NeedsAttention => return false
+        .Draft | .Validated | .BackedUp | .Authorized => {
+            if event == .Failure || event == .Disconnected { .ReadOnly }
+            else if old == .Draft && event == .PlanAndInverseChecked { .Validated }
+            else if old == .Validated && event == .BackupChecked { .BackedUp }
+            else if old == .BackedUp && event == .OwnerApproved { .Authorized }
+            else if old == .Authorized && event == .BeginApply { .Applying }
+            else { return false }
+        }
+        .Applying | .Verifying | .Verified | .Saving => {
+            if event == .Disconnected { .NeedsAttention }
+            else if event == .Failure { .RollbackRequired }
+            else if old == .Applying && event == .Applied { .Verifying }
+            else if old == .Verifying && event == .TrafficChecked { .Verified }
+            else if old == .Verified && event == .BeginSave { .Saving }
+            else if old == .Saving && event == .Saved { .Committed }
+            else { return false }
+        }
+        .RollbackRequired | .RollingBack => {
+            if event == .Failure || event == .Disconnected { .NeedsAttention }
+            else if old == .RollbackRequired && event == .BeginRollback { .RollingBack }
+            else if old == .RollingBack && event == .RecoveryChecked { .RolledBack }
+            else { return false }
+        }
+    }
+    true
+}
+
+test "mutation requires matching plan backup and consent and save waits for verification" {
+    let d = Device { routerName: "Keenetic Alpha", ssh: .Active, authRequest: 3u64, identity: .KnownHost, authPhase: .Verified,
+        snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, version: "5", model: "Alpha", interfaces: 1u64, update: .Idle, availability: .Unknown } }
+    let p = draft(d,4u64,.WireGuard,"")
+    assert p.support == .NativeWG
+    assert !advance(mut p,3u64,4u64,.BeginApply)
+    assert !advance(mut p,3u64,4u64,.OwnerApproved)
+    assert advance(mut p,3u64,4u64,.PlanAndInverseChecked)
+    assert !advance(mut p,3u64,4u64,.OwnerApproved)
+    assert advance(mut p,3u64,4u64,.BackupChecked)
+    assert !advance(mut p,2u64,4u64,.OwnerApproved)
+    assert !advance(mut p,3u64,5u64,.OwnerApproved)
+    assert advance(mut p,3u64,4u64,.OwnerApproved)
+    assert advance(mut p,3u64,4u64,.BeginApply)
+    assert advance(mut p,3u64,4u64,.Applied)
+    assert !advance(mut p,3u64,4u64,.BeginSave)
+    let rollback = p.clone()
+    assert advance(mut rollback,3u64,4u64,.Failure)
+    assert advance(mut rollback,3u64,4u64,.BeginRollback)
+    let lost = rollback.clone()
+    assert advance(mut lost,3u64,4u64,.Disconnected) && lost.stage == .NeedsAttention
+    assert advance(mut rollback,3u64,4u64,.RecoveryChecked) && rollback.stage == .RolledBack
+    assert advance(mut p,3u64,4u64,.TrafficChecked)
+    assert advance(mut p,3u64,4u64,.BeginSave)
+    assert advance(mut p,3u64,4u64,.Saved) && p.stage == .Committed
+    d.snapshot.update = .Running
+    assert draft(d,4u64,.WireGuard,"").stage == .WaitingForUpdate
+}

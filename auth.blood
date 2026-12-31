@@ -1,0 +1,196 @@
+namespace cascade
+
+@derive(Copy, Eq) enum AuthPhase { Pending, Connecting, Authenticated, TrustHost, Verified, Failed }
+struct AuthJob { port: u16, realm: str, id: u64, address: str, user: str, secret: std.bytes.Bytes }
+@derive(Copy) struct AuthControl { id: u64, accept: bool, auditSerial:u64=0u64 }
+struct AuthResult { auditSerial:u64=0u64,failedCommand: Option<ReadCommand> = .None, id: u64, phase: AuthPhase, note: str = "", fingerprint: str = "", identity: Identity = .Unverified, snapshot: Snapshot = Snapshot {}, fault: Fault = .None }
+
+// Keep the focus identity aligned with the declared diagnostic scene hierarchy.
+fn auth_field_id(name: str) -> ui.Id {
+    ui.Id.root().child("window-frame").child("root").child("body").child("network").child("diagnostic-scene").child("scene-row").child("inspector-reveal").child("inspector").child("auth-form").child("credentials").child(name)
+}
+
+// Blood 0.0.25 reports the current keyboard layout's scalar for shortcut chords.
+// Translate the Russian equivalents only for primary-modifier edits; ordinary typing is unchanged.
+fn normalize_edit_chord(move ev: ui.engine.HostEvent) -> ui.engine.HostEvent {
+    if ev.kind != ui.engine.EV_KEY { return move ev }
+    let mods = ui.engine.mac_mods(ev.mods)
+    if !mods.cmd || mods.ctrl || mods.opt { return move ev }
+    ev.a = match ev.a {
+        0x043c | 0x041c => 118 // м / М = V
+        0x0444 | 0x0424 => 97  // ф / Ф = A
+        0x0441 | 0x0421 => 99  // с / С = C
+        0x0447 | 0x0427 => 120 // ч / Ч = X
+        0x044f | 0x042f => 122 // я / Я = Z
+        0x043d | 0x041d => 121 // н / Н = Y
+        _ => ev.a
+    }
+    move ev
+}
+
+fn paste_host_event(ev: ui.engine.HostEvent) -> bool {
+    let raw = if ev.kind == ui.engine.EV_KEY { ev.a } else if ev.kind == ui.engine.EV_TEXT { ev.b } else { return false }
+    if raw <= 0 { return false }
+    ui.edit_key(ui.engine.mac_key(raw), ui.engine.mac_mods(ev.mods)) is .Paste
+}
+
+fn password_byte_at(secret: std.bytes.Bytes, index: u64) -> u64 {
+    let pos = 0u64
+    for _i in 0u64..index {
+        if pos >= secret.len() { break }
+        pos = std.text.next_grapheme_bytes(secret.view_of(), pos)
+    }
+    pos
+}
+
+// The TextField owns mask characters only. Keep the actual credential as bounded memory, not
+// text-field undo history, clipboard output, command arguments, configuration or environment.
+fn edit_password(mut field: ui.TextField, mut secret: std.bytes.Bytes, move change: ui.FieldChange) {
+    if change.basis is .Some(rev) && rev != field.rev { return }
+    let maskLen = field.value.len()
+    let lo = std.num.min<u64>(std.num.min<u64>(change.selection.anchor, change.selection.caret), maskLen)
+    let hi = std.num.min<u64>(std.num.max<u64>(change.selection.anchor, change.selection.caret), maskLen)
+    let value = ""
+    match change.operation {
+        .Select => { let _ = field.apply_change(change); return }
+        .Undo | .Redo => return
+        .Type | .Commit => {
+            if std.text.contains(change.text, "\n") || std.text.contains(change.text, "\r") { return }
+            value = change.text.clone()
+        }
+        .Paste => {
+            value = std.text.strip_suffix(change.text, "\r\n") ?? (std.text.strip_suffix(change.text, "\n") ?? (std.text.strip_suffix(change.text, "\r") ?? change.text.clone()))
+            if std.text.contains(value, "\n") || std.text.contains(value, "\r") { return }
+        }
+        .Backspace => if lo == hi && lo > 0u64 { lo = lo - 1u64 }
+        .ForwardDelete => if lo == hi && hi < maskLen { hi = hi + 1u64 }
+        .Cut => {}
+    }
+    let start = password_byte_at(secret, lo)
+    let end = password_byte_at(secret, hi)
+    if secret.len() - (end-start) + value.len() > 1024u64 { return }
+    let replacement = std.bytes.Bytes.new()
+    replacement.push_bytes(secret.view_range(0u64, start))
+    replacement.push_str(value)
+    replacement.push_bytes(secret.view_range(end, secret.len()))
+    secret.truncate_zeroize(0u64)
+    secret = move replacement
+    change.text = std.text.repeat("*", std.text.grapheme_count(value))
+    let _ = field.apply_change(change)
+}
+
+fn auth_fingerprint(output: str) -> str {
+    let value = ""
+    for word in std.text.split_whitespace(output) {
+        if std.text.starts_with(word, "SHA256:") && word.len() > 15u64 && word.len() < 90u64 {
+            value = std.text.strip_suffix(word, ".") ?? word.clone()
+        }
+    }
+    move value
+}
+
+fn verify_ssh(mut job: AuthJob, replies: std.sync.Channel<AuthResult>, controls: std.sync.Channel<AuthControl>) -> AuthResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    defer job.secret.truncate_zeroize(0u64)
+    let id = job.id
+    if job.user.len() == 0u64 || job.secret.len() == 0u64 { return AuthResult { id, phase: .Failed, note: "Введите логин и пароль." } }
+    if cancelled(id, controls) { return failed(id, .Cancelled) }
+    // ConPTY cannot attest CanonicalNoEcho in Blood 0.0.25.
+    if std.os.windows() { return AuthResult { id, phase: .Failed, fault: .Io, note: "Ввод пароля SSH в Windows пока недоступен." } }
+    for b in job.secret.view_of() { if b < 32u8 || b == 127u8 { return failed(id,.Credentials) } }
+    // Keep one authenticated interactive CLI transport for the entire wizard lifetime. No
+    // remote commands or port forwards are issued by login itself. Strictly verify
+    // previously known host keys and explicitly request consent for an unknown fingerprint.
+    let config = if std.os.windows() { "NUL" } else { "/dev/null" }
+    let args: Vec<str> = ["-tt","-v","-F",config,"-o","ServerAliveInterval=10","-o","ServerAliveCountMax=2","-o","StrictHostKeyChecking=ask","-o","ConnectTimeout=5","-o","ConnectionAttempts=1","-o","NumberOfPasswordPrompts=1","-o","PreferredAuthentications=password,keyboard-interactive","-o","PubkeyAuthentication=no","-o","ControlMaster=no","-o","ControlPath=none","-o","ClearAllForwardings=yes","-o","ForwardAgent=no","-p","${job.port}","-l",job.user.clone(),"--",job.address.clone()]
+    let program = if std.os.macos() { "/usr/bin/ssh" } else { "ssh" }
+    let options = pty.SpawnOptions.new(pty.WinSize.new(8192u16,160u16))
+    options.env = .Overlay { set: [("LC_ALL","C"), ("SSH_ASKPASS_REQUIRE","never")] }
+    let term = pty.Pty.spawn(program, args.view_of(), options) ?? return AuthResult { id, phase: .Failed, fault: .Io, note: "Не удалось запустить системный SSH." }
+    defer { let _ = term.kill_and_close() }
+    run_login(mut term, mut job, replies, controls)
+}
+
+fn run_login(mut term: pty.Pty, mut job: AuthJob, replies: std.sync.Channel<AuthResult>, controls: std.sync.Channel<AuthControl>) -> AuthResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let id = job.id
+    let output = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    defer output.truncate_zeroize(0u64)
+    defer chunk.truncate_zeroize(0u64)
+    let started = std.sys.Clock.now()
+    let passwordSent = false
+    let trustAccepted = false
+    while std.sys.Clock.now() - started < 15000000000u64 {
+        if cancelled(id, controls) { return failed(id, .Cancelled) }
+        let status = poll_pty(mut term, mut chunk)
+        if status != .None { return failed(id, status) }
+        if chunk.len() == 0u64 { continue }
+        if output.len() + chunk.len() > 65536u64 { return failed(id, .Overflow) }
+        output.push_bytes(chunk.view_of())
+        let text = std.text.from_utf8_lossy(output.view_of())
+        let lower = std.text.ascii_lower_str(text)
+        let fault = ssh_failure(lower)
+        if fault != .None { return failed(id, fault) }
+        if passwordSent && (std.text.contains(text, "Authenticated to ") || std.text.contains(text, "Authentication succeeded (password)")) {
+            let identity: Identity = if trustAccepted { .Consented } else { .KnownHost }
+            let _ = replies.try_send(AuthResult { id, phase: .Authenticated, identity })
+            return inspect_session(mut term, output.view_of(), job.realm, id, identity, replies, controls)
+        }
+        if !trustAccepted && !passwordSent && std.text.contains(lower, "are you sure you want to continue connecting") && std.text.contains(lower, "yes/no") {
+            let fp = auth_fingerprint(text)
+            if fp.len() != 50u64 { return failed(id,.HostKey) }
+            let _ = replies.try_send(AuthResult { id, phase: .TrustHost, fingerprint: fp.clone() })
+            let trusted = false
+            let waitStart = std.sys.Clock.now()
+            while std.sys.Clock.now() - waitStart < 45000000000u64 {
+                match controls.try_recv() {
+                    .Ok(c) => if c.id == id { trusted = c.accept; break },
+                    .Err(.Closed) => return failed(id, .Cancelled)
+                    .Err(.Empty) => std.sys.Clock.sleep(std.time.millis(60))
+                }
+            }
+            if !trusted { return failed(id,.HostKey) }
+            let answer = if std.text.contains(lower, "yes/no/[fingerprint]") { "$fp\n" } else { "yes\n" }
+            term.write_all(answer) ?? return failed(id,.Io)
+            output.truncate_zeroize(0u64)
+            trustAccepted = true
+            started = std.sys.Clock.now()
+            let _ = replies.try_send(AuthResult { id, phase: .Connecting })
+            continue
+        }
+        if !passwordSent && std.text.contains(lower, "password:") && term.line_mode().is_password_prompt() {
+            term.write_all(job.secret.view_of()) ?? return failed(id,.Io)
+            term.write_all([10u8]) ?? return failed(id,.Io)
+            job.secret.truncate_zeroize(0u64)
+            output.truncate_zeroize(0u64)
+            passwordSent = true
+        }
+    }
+    failed(id, .Timeout)
+}
+
+test "extract host fingerprint for explicit trust" {
+    assert auth_fingerprint("ED25519 key fingerprint is SHA256:abc1234567890123456789.\nAre you sure?") == "SHA256:abc1234567890123456789"
+    assert auth_fingerprint("no fingerprint") == ""
+}
+
+test "password paste preserves secret and mask" {
+    let field = ui.TextField {}
+    let secret = std.bytes.Bytes.new()
+    edit_password(mut field, mut secret, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "example-123!", basis: .Some(field.rev) })
+    assert secret.to_str()? == "example-123!"
+    assert field.value == "************"
+    edit_password(mut field, mut secret, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0u64, caret: field.value.len() }, text: "abc\n", basis: .Some(field.rev) })
+    assert secret.to_str()? == "abc"
+    assert field.value == "***"
+    secret.truncate_zeroize(0u64)
+}
+
+
+test "paste chord is independent of Russian or English layout" {
+    let english = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 9, t_ns: 0u64 }
+    let russian = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 0x043c, b: 9, t_ns: 0u64 }
+    let unmodified = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 0x043c, t_ns: 0u64 }
+    assert paste_host_event(normalize_edit_chord(english))
+    assert paste_host_event(normalize_edit_chord(russian))
+    assert !paste_host_event(normalize_edit_chord(unmodified))
+}

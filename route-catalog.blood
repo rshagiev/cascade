@@ -1,0 +1,1103 @@
+namespace cascade
+
+// Derived from the pinned, inert Cascade VPN catalogue, not executable .bat files.
+@derive(std.Json) struct ServicePack { id: str, name: str, scope: str, popular: bool, ranges: Vec<str> }
+@derive(std.Json) struct RouteCatalog { commit: str = "", scopeVersion:u64 = 0u64, packs: Vec<ServicePack> = [], popularOrder: Vec<u64> = [] }
+@derive(Copy, Eq) enum CatalogFilter { Popular, All, Selected }
+@derive(Copy, Eq) enum CatalogSort { Default, Name, Coverage, Missing }
+@derive(Copy) struct AddressRange { first: u64, last: u64 }
+
+fn catalog_search_id() -> ui.Id { ui.Id.root().child("window-frame").child("root").child("body").child("network").child("route-station").child("catalog").child("search-outline").child("search").child("query") }
+fn contains_pack(items:Vec<u64>,index:u64) -> bool {
+    for i in items { if i == index { return true } }
+    false
+}
+fn pack_selected(work: Work, index: u64) -> bool {
+    contains_pack(work.selectedPacks,index)
+}
+fn pack_visible(p: ServicePack, index: u64, work: Work) -> bool {
+    let query = std.text.ascii_lower_str(std.text.trim(work.catalogQuery.value))
+    if work.catalogFilter == .Selected && !pack_selected(work,index) { return false }
+    if work.catalogFilter == .Popular && query == "" && !p.popular { return false }
+    query == "" || std.text.contains(std.text.ascii_lower_str(p.name),query) || std.text.contains(std.text.ascii_lower_str(p.id),query)
+}
+// "All", "Selected" and global search use the pre-sorted alphabetic catalogue;
+// the curated home view uses its independent index order.
+fn visible_pack_indices(catalog: RouteCatalog, work: Work) -> Vec<u64> {
+    let visible = Vec.new<u64>()
+    let curated = work.catalogFilter == .Popular && std.text.trim(work.catalogQuery.value) == "" && catalog.popularOrder.len() > 0u64
+    let n = if curated { catalog.popularOrder.len() } else { catalog.packs.len() }
+    for j in 0u64..n {
+        let i = if curated { catalog.popularOrder[j] } else { j }
+        if i < catalog.packs.len() && pack_visible(catalog.packs[i],i,work) { visible.push(i) }
+    }
+    let order=work.catalogSort
+    let desc=work.catalogDescending
+    if order != .Default && (order==.Name || work.coverageKnown) {
+        visible.sort_by { a,b =>
+            let pa=catalog.packs[a]
+            let pb=catalog.packs[b]
+            let ac=if a<work.coveredCounts.len() { work.coveredCounts[a] } else { 0u64 }
+            let bc=if b<work.coveredCounts.len() { work.coveredCounts[b] } else { 0u64 }
+            let comparison=match order {
+                .Coverage => (ac*std.num.max<u64>(pb.ranges.len(),1u64)).cmp(bc*std.num.max<u64>(pa.ranges.len(),1u64)),
+                .Missing => (pa.ranges.len()-ac).cmp(pb.ranges.len()-bc),
+                _ => a.cmp(b)
+            }
+            if comparison==.Equal { a.cmp(b) }
+            else if desc { if comparison==.Less { .Greater } else { .Less } }
+            else { comparison }
+        }
+    }
+    move visible
+}
+fn select_catalog_sort(mut work:Work,order:CatalogSort) {
+    if order != .Name && !work.coverageKnown { return }
+    if work.catalogSort==order { work.catalogDescending=!work.catalogDescending }
+    else { work.catalogSort=order;work.catalogDescending=order==.Coverage }
+}
+fn address_range(raw: str) -> Option<AddressRange> {
+    let val = destination(raw)
+    if val == "" { return .None }
+    let parts = std.text.split(val,"/")
+    let ip = std.sys.Ipv4Addr.parse(parts[0]) ?? return .None
+    let bits = std.num.parse_u16(parts[1]) ?? return .None
+    let b = ip.octets()
+    let first = (b[0].to_u64()<<24u64) | (b[1].to_u64()<<16u64) | (b[2].to_u64()<<8u64) | b[3].to_u64()
+    let size = 1u64 << (32u16-bits).to_u64()
+    .Some(AddressRange { first,last:first+size-1u64 })
+}
+// Count a minimal CIDR cover, merging only overlapping/adjacent address ranges.
+// This is an estimate of the selected package union, not the router write plan.
+fn cover_count(r: AddressRange) -> u64 {
+    let first = r.first
+    let count = 0u64
+    while first <= r.last {
+        let size = 1u64
+        while size <= 2147483648u64 && first%(size*2u64) == 0u64 && size*2u64 <= r.last-first+1u64 { size = size*2u64 }
+        first = first+size
+        count = count+1u64
+    }
+    count
+}
+fn merge_ranges(ranges:Vec<AddressRange>) -> Vec<AddressRange> {
+    let sorted = ranges.clone()
+    sorted.sort_by { a,b => a.first.cmp(b.first) }
+    let merged = Vec.new<AddressRange>()
+    if sorted.len()==0u64 { return move merged }
+    let current = sorted[0]
+    for i in 1u64..sorted.len() {
+        let r = sorted[i]
+        if r.first <= current.last+1u64 { current.last = std.num.max<u64>(current.last,r.last) }
+        else { merged.push(current);current = r }
+    }
+    merged.push(current)
+    move merged
+}
+fn ranges_for(catalog:RouteCatalog,indices:Vec<u64>) -> Vec<AddressRange> {
+    let ranges = Vec.new<AddressRange>()
+    for index in indices {
+        if index < catalog.packs.len() {
+            for cidr in catalog.packs[index].ranges { if address_range(cidr) is .Some(r) { ranges.push(r) } }
+        }
+    }
+    merge_ranges(ranges)
+}
+// Desired address union minus the already-targeted address union. Exact
+// interval subtraction prevents adding an entire /24 when half is present.
+fn subtract_ranges(desired:Vec<AddressRange>,covered:Vec<AddressRange>) -> Vec<AddressRange> {
+    let missing=Vec.new<AddressRange>()
+    for r in desired {
+        let start=r.first
+        for c in covered {
+            if c.last<start { continue }
+            if c.first>r.last { break }
+            if c.first>start { missing.push(AddressRange { first:start,last:c.first-1u64 }) }
+            start=std.num.max<u64>(start,c.last+1u64)
+            if start>r.last { break }
+        }
+        if start<=r.last { missing.push(AddressRange { first:start,last:r.last }) }
+    }
+    move missing
+}
+fn missing_ranges(catalog:RouteCatalog,work:Work) -> Vec<AddressRange> {
+    subtract_ranges(ranges_for(catalog,work.selectedPacks),work.coveredRanges)
+}
+fn selected_range_count(catalog: RouteCatalog, work: Work) -> u64 {
+    let total=0u64
+    for r in missing_ranges(catalog,work) { total=total+cover_count(r) }
+    total
+}
+fn refresh_pack_counts(mut work:Work,catalog:RouteCatalog) {
+    work.catalogRangeCount = selected_range_count(catalog,work)
+    work.catalogDisplayRangeCount = work.catalogRangeCount
+}
+fn overlap(a:AddressRange,b:AddressRange) -> bool { a.first<=b.last && b.first<=a.last }
+
+// Detect configured coverage only, not service reachability or historical intent.
+// Other-interface overlap is conservatively ambiguous even if routing priority
+// might actually choose WireGuard. Unknown/incomplete inventory never auto-ticks.
+fn seed_existing_packs(mut work:Work,catalog:RouteCatalog,snapshot:Snapshot) {
+    work.installedPacks = []
+    work.partialPacks = []
+    work.coveredCounts = []
+    work.coveredRanges = []
+    work.coverageKnown = false
+    if snapshot.routeState != .Counted || !snapshot.routeMappingKnown || !wg_id(work.target) {
+        refresh_pack_counts(mut work,catalog)
+        return
+    }
+    let wanted = std.text.ascii_lower_str(work.target)
+    let mine = Vec.new<AddressRange>()
+    let others = Vec.new<AddressRange>()
+    for r in snapshot.routeRecords {
+        if r.target==wanted { mine.push(r.range) } else { others.push(r.range) }
+    }
+    let mine = merge_ranges(mine)
+    let others = merge_ranges(others)
+    work.coverageKnown=true
+    work.coveredRanges=mine.clone()
+    for i in 0u64..catalog.packs.len() {
+        let p = catalog.packs[i]
+        if p.ranges.len()==0u64 { work.coveredCounts.push(0u64);continue }
+        let complete=0u64
+        let all = true
+        let any = false
+        for cidr in p.ranges {
+            let r = address_range(cidr) ?? { all=false; continue }
+            let covered = false
+            for m in mine {
+                if m.first > r.last { break }
+                if overlap(r,m) { any=true }
+                if m.first<=r.first && m.last>=r.last { covered=true }
+            }
+            if covered {
+                for o in others {
+                    if o.first > r.last { break }
+                    if overlap(r,o) { covered=false;break }
+                }
+            }
+            if covered { complete=complete+1u64 } else { all=false }
+        }
+        work.coveredCounts.push(complete)
+        if all { work.installedPacks.push(i) }
+        else if any { work.partialPacks.push(i) }
+    }
+    refresh_pack_counts(mut work,catalog)
+}
+
+fn toggle_pack(mut work: Work, catalog: RouteCatalog, index: u64) {
+    if index >= catalog.packs.len() { return }
+    let found = false
+    for i in 0u64..work.selectedPacks.len() {
+        if work.selectedPacks[i] == index { let _ = work.selectedPacks.remove(i) ?? 0u64;found = true;break }
+    }
+    if !found { work.selectedPacks.push(index) }
+    refresh_pack_counts(mut work,catalog)
+}
+
+// Service marks are drawn in the existing 18 × 20 pt cell. No image tiles, brand
+// colours, or shared generic symbols for known services. Fine ice-graphite ink.
+fn service_curve(mut c: ui.canvas.Ctx, x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, xx: f32, yy: f32, s: ui.canvas.StrokeStyle) {
+    c.cubic_bezier(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(ax,ay),ui.canvas.Pt.new(bx,by),ui.canvas.Pt.new(xx,yy),s)
+}
+fn service_pin(mut c: ui.canvas.Ctx, x: f32, y: f32, ink: ui.Color) {
+    c.arc(ui.canvas.Pt.new(x,y),0.40,0.0,6.283185,ui.canvas.StrokeStyle { width:0.72,ink,caps:ui.CAP_ROUND })
+}
+fn service_round_box(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, s: ui.canvas.StrokeStyle) {
+    glyph_line(mut c,x+r,y,x+w-r,y,s); glyph_line(mut c,x+w,y+r,x+w,y+h-r,s)
+    glyph_line(mut c,x+w-r,y+h,x+r,y+h,s); glyph_line(mut c,x,y+h-r,x,y+r,s)
+    c.arc(ui.canvas.Pt.new(x+r,y+r),r,3.141593,4.712389,s)
+    c.arc(ui.canvas.Pt.new(x+w-r,y+r),r,4.712389,6.283185,s)
+    c.arc(ui.canvas.Pt.new(x+w-r,y+h-r),r,0.0,1.570796,s)
+    c.arc(ui.canvas.Pt.new(x+r,y+h-r),r,1.570796,3.141593,s)
+}
+fn service_rotated(x: f32, y: f32, a: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(9.0+x*std.f32.cos(a)-y*std.f32.sin(a),10.0+x*std.f32.sin(a)+y*std.f32.cos(a))
+}
+fn service_mark(mut c: ui.canvas.Ctx, source_id: str) {
+    let id = std.text.ascii_lower_str(source_id)
+    let ink = ui.Color.srgb(198u8,194u8,186u8,1.0)
+    let s = ui.canvas.StrokeStyle { width:0.86,ink,caps:ui.CAP_ROUND }
+    if id == "global/youtube" {
+        service_round_box(mut c,1.5,4.7,15.0,10.6,2.1,s)
+        glyph_line(mut c,7.3,7.1,7.3,12.9,s);glyph_line(mut c,7.3,7.1,12.0,10.0,s);glyph_line(mut c,12.0,10.0,7.3,12.9,s)
+    } else if id == "global/telegram" {
+        glyph_line(mut c,1.5,8.2,16.3,2.9,s);glyph_line(mut c,16.3,2.9,12.3,17.1,s)
+        glyph_line(mut c,12.3,17.1,8.1,11.8,s);glyph_line(mut c,8.1,11.8,5.7,14.4,s)
+        glyph_line(mut c,5.7,14.4,5.4,10.1,s);glyph_line(mut c,5.4,10.1,1.5,8.2,s)
+        glyph_line(mut c,5.4,10.1,13.3,5.3,s);glyph_line(mut c,13.3,5.3,8.1,11.8,s)
+    } else if id == "global/instagram" {
+        service_round_box(mut c,2.5,3.5,13.0,13.0,3.1,s)
+        c.arc(ui.canvas.Pt.new(9.0,10.0),3.1,0.0,6.283185,s);service_pin(mut c,13.0,6.0,ink)
+    } else if id == "global/chatgpt(openai)" {
+        // Six braided lobes, all rotated from one exact hook. The inside is open,
+        // with no petal crossings or heavy centre; outer contours form a knot.
+        let st = ui.canvas.StrokeStyle { width:0.77,ink,caps:ui.CAP_ROUND }
+        for i in 0u64..6u64 {
+            let a = i.to_f32()*1.04719755
+            c.cubic_bezier(service_rotated(-2.0,-3.0,a),service_rotated(-2.1,-5.7,a),service_rotated(-1.0,-7.3,a),service_rotated(1.0,-7.1,a),st)
+            c.cubic_bezier(service_rotated(1.0,-7.1,a),service_rotated(2.4,-7.0,a),service_rotated(3.2,-6.0,a),service_rotated(3.4,-4.7,a),st)
+            c.line(service_rotated(-2.0,-3.0,a),service_rotated(1.0,-1.3,a),st)
+            c.line(service_rotated(-0.2,-4.1,a),service_rotated(3.4,-2.0,a),st)
+            c.line(service_rotated(-0.2,-4.1,a),service_rotated(-0.2,-5.7,a),st)
+        }
+    } else if id == "global/discord" {
+        service_curve(mut c,2.0,13.4,2.1,9.3,3.7,5.5,5.0,5.4,s)
+        glyph_line(mut c,5.0,5.4,6.6,5.0,s);glyph_line(mut c,6.6,5.0,7.0,6.2,s)
+        service_curve(mut c,7.0,6.2,8.2,5.9,9.8,5.9,11.0,6.2,s)
+        glyph_line(mut c,11.0,6.2,11.4,5.0,s);glyph_line(mut c,11.4,5.0,13.0,5.4,s)
+        service_curve(mut c,13.0,5.4,14.3,5.5,15.9,9.3,16.0,13.4,s)
+        service_curve(mut c,16.0,13.4,14.9,14.4,13.6,15.0,12.1,15.5,s)
+        glyph_line(mut c,12.1,15.5,11.2,14.0,s)
+        service_curve(mut c,11.2,14.0,9.9,14.4,8.1,14.4,6.8,14.0,s)
+        glyph_line(mut c,6.8,14.0,5.9,15.5,s)
+        service_curve(mut c,5.9,15.5,4.4,15.0,3.1,14.4,2.0,13.4,s)
+        service_pin(mut c,6.4,10.6,ink);service_pin(mut c,11.6,10.6,ink)
+    } else if id == "global/spotify" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.0,0.0,6.283185,s)
+        service_curve(mut c,4.0,8.0,7.4,6.6,11.5,7.1,14.0,9.1,s)
+        service_curve(mut c,4.8,10.3,7.5,9.2,10.8,9.6,13.1,11.3,s)
+        service_curve(mut c,5.7,12.5,7.8,11.7,10.4,12.0,12.1,13.2,s)
+    } else if id == "global/claude" {
+        // The Claude sunburst: irregular, slightly leaning rays, not the OpenAI mark.
+        for i in 0u64..12u64 {
+            let a = i.to_f32()*0.52359878+0.12
+            let r = if i%3u64 == 0u64 { 7.3 } else if i%3u64 == 1u64 { 6.0 } else { 6.8 }
+            let b = a+0.10
+            c.line(ui.canvas.Pt.new(9.0+1.5*std.f32.cos(a),10.0+1.5*std.f32.sin(a)),ui.canvas.Pt.new(9.0+r*std.f32.cos(b),10.0+r*std.f32.sin(b)),s)
+        }
+    } else if id == "global/whatsapp" {
+        // Keep tail off the circular arc. Phone handset is open, at optical centre.
+        c.arc(ui.canvas.Pt.new(9.0,9.5),6.8,2.55,8.31,s)
+        glyph_line(mut c,3.5,13.4,2.1,17.0,s);glyph_line(mut c,2.1,17.0,6.0,15.7,s)
+        service_curve(mut c,6.0,6.0,4.3,8.3,8.9,13.3,11.9,13.0,s)
+        glyph_line(mut c,6.0,6.0,7.4,8.0,s);glyph_line(mut c,7.4,8.0,6.7,8.9,s)
+        service_curve(mut c,6.7,8.9,7.7,11.0,9.3,11.8,10.0,11.7,s)
+        glyph_line(mut c,10.0,11.7,11.0,10.8,s);glyph_line(mut c,11.0,10.8,13.0,12.0,s)
+        glyph_line(mut c,13.0,12.0,11.9,13.0,s)
+    } else if id == "global/netflix" {
+        glyph_line(mut c,5.1,3.1,5.1,16.9,s);glyph_line(mut c,7.4,3.1,7.4,16.9,s)
+        glyph_line(mut c,10.6,3.1,10.6,16.9,s);glyph_line(mut c,12.9,3.1,12.9,16.9,s)
+        glyph_line(mut c,5.1,3.1,12.9,16.9,s);glyph_line(mut c,7.4,3.1,10.6,16.9,s)
+    } else if id == "global/github" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.2,1.98,7.43,s)
+        service_curve(mut c,5.5,13.0,3.8,12.8,3.5,9.9,4.5,8.5,s)
+        glyph_line(mut c,4.5,8.5,4.4,5.5,s);glyph_line(mut c,4.4,5.5,6.9,7.0,s)
+        service_curve(mut c,6.9,7.0,8.2,6.5,9.8,6.5,11.1,7.0,s)
+        glyph_line(mut c,11.1,7.0,13.6,5.5,s);glyph_line(mut c,13.6,5.5,13.5,8.5,s)
+        service_curve(mut c,13.5,8.5,14.8,10.4,14.0,12.9,11.6,13.0,s)
+        service_curve(mut c,11.6,13.0,10.8,13.0,10.7,14.8,10.7,16.8,s)
+        service_curve(mut c,5.5,13.0,7.0,13.0,7.3,14.5,7.3,16.8,s)
+        service_curve(mut c,7.3,15.2,5.0,15.6,4.6,13.7,3.7,13.7,s)
+    } else if id == "global/gemini" {
+        service_curve(mut c,9.0,2.5,9.8,7.4,11.6,9.2,16.5,10.0,s)
+        service_curve(mut c,16.5,10.0,11.6,10.8,9.8,12.6,9.0,17.5,s)
+        service_curve(mut c,9.0,17.5,8.2,12.6,6.4,10.8,1.5,10.0,s)
+        service_curve(mut c,1.5,10.0,6.4,9.2,8.2,7.4,9.0,2.5,s)
+    } else if id == "global/twitter" {
+        glyph_line(mut c,3.0,3.0,12.8,17.0,s);glyph_line(mut c,5.2,3.0,15.0,17.0,s)
+        glyph_line(mut c,3.0,3.0,5.2,3.0,s);glyph_line(mut c,12.8,17.0,15.0,17.0,s)
+        glyph_line(mut c,14.8,3.0,10.6,8.1,s);glyph_line(mut c,7.8,11.8,3.1,17.0,s)
+    } else if id == "global/tiktok" {
+        glyph_line(mut c,10.1,3.1,10.1,12.5,s)
+        service_curve(mut c,10.1,12.5,10.0,16.8,4.0,17.6,3.5,13.5,s)
+        service_curve(mut c,3.5,13.5,3.1,10.7,5.5,9.2,7.5,10.0,s)
+        glyph_line(mut c,7.5,10.0,7.5,12.0,s)
+        service_curve(mut c,7.5,12.0,4.0,11.8,4.9,15.7,7.2,14.8,s)
+        glyph_line(mut c,7.2,14.8,8.0,14.2,s);glyph_line(mut c,8.0,14.2,8.0,3.1,s)
+        glyph_line(mut c,8.0,3.1,10.1,3.1,s)
+        service_curve(mut c,10.1,3.1,10.7,5.4,12.8,7.1,15.2,7.0,s)
+        glyph_line(mut c,15.2,7.0,15.2,9.1,s)
+        service_curve(mut c,15.2,9.1,13.6,9.1,11.6,8.1,10.1,7.0,s)
+    } else if id == "global/steam" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.2,0.0,6.283185,s)
+        c.arc(ui.canvas.Pt.new(11.9,7.0),2.6,0.0,6.283185,s)
+        c.arc(ui.canvas.Pt.new(11.9,7.0),1.25,0.0,6.283185,s)
+        c.arc(ui.canvas.Pt.new(5.5,12.5),2.2,0.0,6.283185,s)
+        glyph_line(mut c,2.4,9.9,5.5,10.3,s);glyph_line(mut c,7.3,11.2,9.7,7.6,s)
+        glyph_line(mut c,7.4,14.0,13.5,9.0,s)
+    } else if id == "global/roblox" {
+        glyph_line(mut c,5.1,2.4,16.5,6.1,s);glyph_line(mut c,16.5,6.1,12.9,17.6,s)
+        glyph_line(mut c,12.9,17.6,1.5,13.9,s);glyph_line(mut c,1.5,13.9,5.1,2.4,s)
+        glyph_line(mut c,8.1,7.4,11.6,8.5,s);glyph_line(mut c,11.6,8.5,10.5,12.0,s)
+        glyph_line(mut c,10.5,12.0,7.0,10.9,s);glyph_line(mut c,7.0,10.9,8.1,7.4,s)
+    } else if id == "global/google" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),6.6,0.0,5.50,s)
+        glyph_line(mut c,9.0,10.0,15.6,10.0,s);glyph_line(mut c,15.6,10.0,15.0,12.8,s)
+    } else if id == "global/microsoft" {
+        glyph_box(mut c,2.4,3.4,5.8,5.8,s);glyph_box(mut c,9.8,3.4,5.8,5.8,s)
+        glyph_box(mut c,2.4,10.8,5.8,5.8,s);glyph_box(mut c,9.8,10.8,5.8,5.8,s)
+    } else if id == "global/twitch" {
+        glyph_line(mut c,2.5,3.6,15.9,3.6,s);glyph_line(mut c,15.9,3.6,15.9,12.3,s)
+        glyph_line(mut c,15.9,12.3,12.3,15.9,s);glyph_line(mut c,12.3,15.9,9.1,15.9,s)
+        glyph_line(mut c,9.1,15.9,6.0,18.0,s);glyph_line(mut c,6.0,18.0,6.0,15.9,s)
+        glyph_line(mut c,6.0,15.9,2.5,15.9,s);glyph_line(mut c,2.5,15.9,2.5,3.6,s)
+        glyph_line(mut c,8.7,7.0,8.7,11.2,s);glyph_line(mut c,12.0,7.0,12.0,11.2,s)
+    } else if id == "global/facebook" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.1,0.0,6.283185,s)
+        glyph_line(mut c,8.5,16.9,8.5,7.9,s)
+        service_curve(mut c,8.5,7.9,8.5,5.3,9.9,4.5,12.2,4.8,s)
+        glyph_line(mut c,6.2,10.0,12.1,10.0,s)
+    } else if id == "global/facetime" {
+        service_round_box(mut c,1.5,5.7,10.2,8.6,1.8,s)
+        glyph_line(mut c,11.7,8.1,16.3,5.5,s);glyph_line(mut c,16.3,5.5,16.3,14.5,s);glyph_line(mut c,16.3,14.5,11.7,11.9,s)
+    } else if id == "global/adobe" {
+        glyph_line(mut c,2.0,16.0,8.0,3.0,s);glyph_line(mut c,8.0,3.0,14.0,16.0,s);glyph_line(mut c,14.0,16.0,10.5,16.0,s);glyph_line(mut c,10.5,16.0,8.0,10.4,s);glyph_line(mut c,8.0,10.4,5.4,16.0,s);glyph_line(mut c,5.4,16.0,2.0,16.0,s);
+        glyph_line(mut c,12.0,3.0,16.0,3.0,s);glyph_line(mut c,16.0,3.0,16.0,16.0,s);
+    } else if id == "global/airbnb" {
+        service_curve(mut c,9.0,3.0,5.0,3.0,3.0,10.0,2.4,14.0,s);
+        service_curve(mut c,2.4,14.0,1.0,18.0,6.0,18.0,9.0,13.0,s);
+        service_curve(mut c,9.0,13.0,12.0,18.0,17.0,18.0,15.6,14.0,s);
+        service_curve(mut c,15.6,14.0,15.0,10.0,13.0,3.0,9.0,3.0,s);
+        service_curve(mut c,9.0,13.0,5.0,9.0,7.0,7.0,9.0,7.0,s);
+        service_curve(mut c,9.0,7.0,11.0,7.0,13.0,9.0,9.0,13.0,s);
+    } else if id == "global/anydesk" {
+        glyph_line(mut c,1.0,10.0,6.0,5.0,s);glyph_line(mut c,6.0,5.0,11.0,10.0,s);glyph_line(mut c,11.0,10.0,6.0,15.0,s);glyph_line(mut c,6.0,15.0,1.0,10.0,s);
+        glyph_line(mut c,7.0,5.0,12.0,5.0,s);glyph_line(mut c,12.0,5.0,17.0,10.0,s);glyph_line(mut c,17.0,10.0,12.0,15.0,s);glyph_line(mut c,12.0,15.0,7.0,15.0,s);
+    } else if id == "global/apple" {
+        service_curve(mut c,9.0,6.0,7.0,4.0,3.8,4.0,2.9,8.0,s);
+        service_curve(mut c,2.9,8.0,1.4,12.0,4.0,17.0,7.0,17.0,s);
+        service_curve(mut c,7.0,17.0,8.0,17.0,8.5,16.0,9.0,16.0,s);
+        service_curve(mut c,9.0,16.0,10.1,16.0,10.6,17.0,12.0,17.0,s);
+        service_curve(mut c,12.0,17.0,14.4,17.0,15.1,14.5,15.7,12.0,s);
+        service_curve(mut c,15.7,12.0,12.0,10.0,12.0,7.8,15.0,6.0,s);
+        service_curve(mut c,15.0,6.0,13.0,4.0,11.0,5.0,9.0,6.0,s);
+        service_curve(mut c,9.0,4.0,9.0,2.0,11.0,1.8,12.5,2.0,s);
+        service_curve(mut c,12.5,2.0,12.0,4.0,10.5,5.0,9.0,4.0,s);
+    } else if id == "global/autodesk" {
+        glyph_line(mut c,2.0,16.0,8.0,4.0,s);glyph_line(mut c,8.0,4.0,13.4,4.0,s);glyph_line(mut c,13.4,4.0,16.0,8.5,s);glyph_line(mut c,16.0,8.5,16.0,16.0,s);glyph_line(mut c,16.0,16.0,11.0,16.0,s);glyph_line(mut c,11.0,16.0,11.0,8.0,s);glyph_line(mut c,11.0,8.0,7.2,16.0,s);glyph_line(mut c,7.2,16.0,2.0,16.0,s);
+    } else if id == "global/aws_eu-us" {
+        glyph_line(mut c,3.0,10.0,5.0,5.0,s);glyph_line(mut c,5.0,5.0,7.0,10.0,s);
+        glyph_line(mut c,4.0,8.0,6.0,8.0,s);
+        glyph_line(mut c,8.0,5.0,8.8,10.0,s);glyph_line(mut c,8.8,10.0,10.0,7.0,s);glyph_line(mut c,10.0,7.0,11.3,10.0,s);glyph_line(mut c,11.3,10.0,12.0,5.0,s);
+        service_curve(mut c,16.0,6.0,13.0,4.0,12.6,8.0,15.0,8.0,s);
+        service_curve(mut c,15.0,8.0,18.0,8.0,16.0,12.0,13.0,10.0,s);
+        service_curve(mut c,2.0,13.0,7.0,17.0,11.0,17.0,15.0,14.0,s);
+        glyph_line(mut c,12.8,14.0,15.8,13.6,s);glyph_line(mut c,15.8,13.6,15.2,16.0,s);
+    } else if id == "global/binance" {
+        glyph_line(mut c,9.0,2.5,12.6,6.1,s);glyph_line(mut c,12.6,6.1,9.0,9.7,s);glyph_line(mut c,9.0,9.7,5.4,6.1,s);glyph_line(mut c,5.4,6.1,9.0,2.5,s);
+        glyph_line(mut c,9.0,10.3,12.6,13.9,s);glyph_line(mut c,12.6,13.9,9.0,17.5,s);glyph_line(mut c,9.0,17.5,5.4,13.9,s);glyph_line(mut c,5.4,13.9,9.0,10.3,s);
+        glyph_line(mut c,1.7,10.0,3.6,8.1,s);glyph_line(mut c,3.6,8.1,5.5,10.0,s);glyph_line(mut c,5.5,10.0,3.6,11.9,s);glyph_line(mut c,3.6,11.9,1.7,10.0,s);
+        glyph_line(mut c,12.5,10.0,14.4,8.1,s);glyph_line(mut c,14.4,8.1,16.3,10.0,s);glyph_line(mut c,16.3,10.0,14.4,11.9,s);glyph_line(mut c,14.4,11.9,12.5,10.0,s);
+    } else if id == "global/bing.com" {
+        glyph_line(mut c,4.0,3.0,7.0,4.5,s);glyph_line(mut c,7.0,4.5,7.0,12.7,s);glyph_line(mut c,7.0,12.7,11.5,10.2,s);glyph_line(mut c,11.5,10.2,8.5,8.3,s);glyph_line(mut c,8.5,8.3,10.0,6.4,s);glyph_line(mut c,10.0,6.4,15.0,9.5,s);glyph_line(mut c,15.0,9.5,15.0,12.6,s);glyph_line(mut c,15.0,12.6,7.0,17.0,s);glyph_line(mut c,7.0,17.0,4.0,15.0,s);glyph_line(mut c,4.0,15.0,4.0,3.0,s);
+    } else if id == "global/cisco" {
+        glyph_line(mut c,2.0,6.5,2.0,9.5,s);
+        glyph_line(mut c,4.0,5.0,4.0,11.0,s);
+        glyph_line(mut c,6.0,6.0,6.0,10.0,s);
+        glyph_line(mut c,8.0,3.0,8.0,13.0,s);
+        glyph_line(mut c,10.0,6.0,10.0,10.0,s);
+        glyph_line(mut c,12.0,5.0,12.0,11.0,s);
+        glyph_line(mut c,14.0,6.5,14.0,9.5,s);
+        glyph_line(mut c,16.0,6.0,16.0,10.0,s);
+        glyph_line(mut c,3.0,14.0,3.0,16.0,s);glyph_line(mut c,3.0,16.0,5.7,16.0,s);
+        glyph_line(mut c,7.5,14.0,7.5,16.0,s);
+        glyph_line(mut c,10.0,14.0,8.8,14.0,s);glyph_line(mut c,8.8,14.0,8.8,15.0,s);glyph_line(mut c,8.8,15.0,10.0,15.0,s);glyph_line(mut c,10.0,15.0,10.0,16.0,s);glyph_line(mut c,10.0,16.0,8.8,16.0,s);
+        glyph_line(mut c,12.8,14.0,11.4,14.0,s);glyph_line(mut c,11.4,14.0,11.4,16.0,s);glyph_line(mut c,11.4,16.0,12.8,16.0,s);
+        service_round_box(mut c,14.0,14.0,2.5,2.0,0.5,s);
+    } else if id == "global/cloudflare" {
+        service_curve(mut c,2.0,14.0,1.0,10.0,4.0,8.5,6.4,10.0,s);
+        service_curve(mut c,6.4,10.0,7.0,4.0,14.0,4.0,14.0,10.0,s);
+        service_curve(mut c,14.0,10.0,17.0,10.0,17.5,13.0,16.0,14.0,s);
+        glyph_line(mut c,2.0,14.0,16.0,14.0,s);
+        glyph_line(mut c,2.0,12.0,12.0,12.0,s);
+    } else if id == "global/copilot" {
+        service_curve(mut c,2.0,9.0,2.0,5.0,5.0,3.0,8.0,3.0,s);
+        service_curve(mut c,8.0,3.0,10.0,3.0,11.0,4.4,11.0,7.0,s);
+        glyph_line(mut c,11.0,7.0,8.0,7.0,s);glyph_line(mut c,8.0,7.0,8.0,12.0,s);glyph_line(mut c,8.0,12.0,14.0,12.0,s);
+        service_curve(mut c,14.0,12.0,17.0,12.0,16.0,7.0,14.0,7.0,s);
+        glyph_line(mut c,14.0,7.0,12.0,7.0,s);
+        service_curve(mut c,2.0,9.0,1.0,15.0,5.0,17.0,8.0,17.0,s);
+        service_curve(mut c,8.0,17.0,11.0,17.0,14.0,15.0,14.0,12.0,s);
+        glyph_line(mut c,5.0,12.0,5.0,9.0,s);glyph_line(mut c,5.0,9.0,8.0,9.0,s);
+    } else if id == "global/deepl" {
+        glyph_line(mut c,2.0,7.0,9.0,3.0,s);glyph_line(mut c,9.0,3.0,16.0,7.0,s);glyph_line(mut c,16.0,7.0,16.0,13.0,s);glyph_line(mut c,16.0,13.0,9.0,17.0,s);glyph_line(mut c,9.0,17.0,2.0,13.0,s);glyph_line(mut c,2.0,13.0,2.0,7.0,s);
+        glyph_line(mut c,5.0,10.0,9.0,7.5,s);glyph_line(mut c,9.0,7.5,13.0,11.5,s);glyph_line(mut c,13.0,11.5,9.0,13.0,s);glyph_line(mut c,9.0,13.0,5.0,10.0,s);
+        c.arc(ui.canvas.Pt.new(5.0,10.0),0.8,0.0,6.283185,s);
+        c.arc(ui.canvas.Pt.new(9.0,7.5),0.8,0.0,6.283185,s);
+        c.arc(ui.canvas.Pt.new(13.0,11.5),0.8,0.0,6.283185,s);
+    } else if id == "global/dell.com" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.0,0.0,6.283185,s);
+        glyph_line(mut c,5.0,7.0,5.0,13.0,s);glyph_line(mut c,5.0,13.0,7.2,13.0,s);
+        service_curve(mut c,7.2,13.0,10.5,12.0,10.5,8.0,7.2,7.0,s);
+        glyph_line(mut c,7.2,7.0,5.0,7.0,s);
+        glyph_line(mut c,11.0,7.0,11.0,13.0,s);glyph_line(mut c,11.0,13.0,14.0,13.0,s);
+    } else if id == "global/duolingo" {
+        service_curve(mut c,2.0,6.0,4.0,3.0,7.0,4.0,9.0,6.0,s);
+        service_curve(mut c,9.0,6.0,11.0,4.0,14.0,3.0,16.0,6.0,s);
+        service_curve(mut c,16.0,6.0,18.0,11.0,15.0,16.0,9.0,16.5,s);
+        service_curve(mut c,9.0,16.5,3.0,16.0,0.0,11.0,2.0,6.0,s);
+        c.arc(ui.canvas.Pt.new(6.0,9.0),2.1,0.0,6.283185,s);
+        c.arc(ui.canvas.Pt.new(12.0,9.0),2.1,0.0,6.283185,s);
+        service_pin(mut c,6.0,9.0,ink);
+        service_pin(mut c,12.0,9.0,ink);
+        glyph_line(mut c,7.8,12.0,9.0,13.4,s);glyph_line(mut c,9.0,13.4,10.2,12.0,s);
+    } else if id == "global/ea" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.2,0.0,6.283185,s);
+        glyph_line(mut c,3.9,7.3,10.0,7.3,s);glyph_line(mut c,10.0,7.3,8.0,9.5,s);glyph_line(mut c,8.0,9.5,5.0,9.5,s);glyph_line(mut c,5.0,9.5,3.5,12.7,s);glyph_line(mut c,3.5,12.7,9.0,12.7,s);glyph_line(mut c,9.0,12.7,13.0,7.3,s);glyph_line(mut c,13.0,7.3,15.2,12.7,s);
+        glyph_line(mut c,11.5,11.0,14.4,11.0,s);
+    } else if id == "global/epic games" {
+        glyph_line(mut c,2.4,3.0,15.6,3.0,s);glyph_line(mut c,15.6,3.0,15.6,13.1,s);glyph_line(mut c,15.6,13.1,9.0,17.0,s);glyph_line(mut c,9.0,17.0,2.4,13.1,s);glyph_line(mut c,2.4,13.1,2.4,3.0,s);
+        glyph_line(mut c,4.5,6.0,7.0,6.0,s);glyph_line(mut c,7.0,6.0,4.5,6.0,s);glyph_line(mut c,4.5,6.0,4.5,10.0,s);glyph_line(mut c,4.5,10.0,7.0,10.0,s);
+        glyph_line(mut c,4.5,8.0,6.5,8.0,s);
+        glyph_line(mut c,8.5,10.0,8.5,6.0,s);glyph_line(mut c,8.5,6.0,11.0,6.0,s);glyph_line(mut c,11.0,6.0,11.0,8.0,s);glyph_line(mut c,11.0,8.0,8.5,8.0,s);
+        glyph_line(mut c,12.5,6.0,12.5,10.0,s);
+    } else if id == "global/figma" {
+        service_curve(mut c,6.0,3.0,1.4,3.0,1.4,8.0,6.0,8.0,s);
+        glyph_line(mut c,6.0,3.0,11.0,3.0,s);
+        service_curve(mut c,11.0,3.0,16.0,3.0,16.0,8.0,11.0,8.0,s);
+        glyph_line(mut c,11.0,8.0,6.0,8.0,s);
+        service_curve(mut c,6.0,8.0,1.4,8.0,1.4,13.0,6.0,13.0,s);
+        glyph_line(mut c,6.0,13.0,8.5,13.0,s);glyph_line(mut c,8.5,13.0,8.5,3.0,s);
+        service_curve(mut c,6.0,13.0,1.4,13.0,1.4,18.0,6.0,18.0,s);
+        service_curve(mut c,6.0,18.0,8.4,18.0,8.5,15.0,8.5,13.0,s);
+        c.arc(ui.canvas.Pt.new(11.2,10.6),2.6,0.0,6.283185,s);
+    } else if id == "global/grok" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),6.4,0.0,6.283185,s);
+        glyph_line(mut c,3.0,15.0,15.0,4.0,s);
+        glyph_line(mut c,7.0,12.0,13.0,6.0,s);
+        glyph_line(mut c,9.8,13.3,14.6,13.3,s);
+    } else if id == "global/intel" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.2,0.0,6.283185,s);
+        glyph_line(mut c,5.0,8.0,5.0,13.0,s);
+        service_pin(mut c,5.0,6.4,ink);
+        glyph_line(mut c,7.5,13.0,7.5,8.7,s);glyph_line(mut c,7.5,8.7,10.5,8.7,s);glyph_line(mut c,10.5,8.7,10.5,13.0,s);
+        glyph_line(mut c,12.5,6.5,12.5,13.0,s);glyph_line(mut c,12.5,13.0,14.0,13.0,s);
+    } else if id == "global/linkedin" {
+        service_round_box(mut c,2.0,3.0,14.0,14.0,1.2,s);
+        glyph_line(mut c,5.0,8.0,5.0,14.0,s);
+        service_pin(mut c,5.0,6.0,ink);
+        glyph_line(mut c,8.0,14.0,8.0,8.0,s);glyph_line(mut c,8.0,8.0,8.0,10.0,s);
+        service_curve(mut c,8.0,10.0,11.0,7.0,14.0,8.0,14.0,11.0,s);
+        glyph_line(mut c,14.0,11.0,14.0,14.0,s);
+    } else if id == "global/medium" {
+        c.arc(ui.canvas.Pt.new(5.0,10.0),4.2,0.0,6.283185,s);
+        service_curve(mut c,11.0,5.9,15.0,6.0,15.0,14.0,11.0,14.1,s);
+        service_curve(mut c,11.0,14.1,8.7,14.0,8.7,6.0,11.0,5.9,s);
+        service_curve(mut c,16.0,6.6,18.0,9.0,18.0,11.0,16.0,13.4,s);
+        service_curve(mut c,16.0,13.4,14.7,11.0,14.7,9.0,16.0,6.6,s);
+    } else if id == "global/meta" {
+        service_curve(mut c,9.0,10.0,5.0,2.0,1.0,6.0,1.8,12.0,s);
+        service_curve(mut c,1.8,12.0,2.7,18.0,6.0,15.0,9.0,10.0,s);
+        service_curve(mut c,9.0,10.0,13.0,2.0,17.0,6.0,16.2,12.0,s);
+        service_curve(mut c,16.2,12.0,15.3,18.0,12.0,15.0,9.0,10.0,s);
+    } else if id == "global/miro" {
+        glyph_line(mut c,3.0,3.0,5.0,3.0,s);glyph_line(mut c,5.0,3.0,7.0,16.0,s);glyph_line(mut c,7.0,16.0,5.0,16.0,s);glyph_line(mut c,5.0,16.0,3.0,3.0,s);
+        glyph_line(mut c,7.0,3.0,9.0,3.0,s);glyph_line(mut c,9.0,3.0,12.0,16.0,s);glyph_line(mut c,12.0,16.0,10.0,16.0,s);glyph_line(mut c,10.0,16.0,7.0,3.0,s);
+        glyph_line(mut c,11.0,3.0,13.0,3.0,s);glyph_line(mut c,13.0,3.0,16.0,16.0,s);glyph_line(mut c,16.0,16.0,14.0,16.0,s);glyph_line(mut c,14.0,16.0,11.0,3.0,s);
+    } else if id == "global/notion" {
+        glyph_line(mut c,2.5,5.5,12.5,3.0,s);glyph_line(mut c,12.5,3.0,16.0,6.0,s);glyph_line(mut c,16.0,6.0,16.0,15.5,s);glyph_line(mut c,16.0,15.5,5.2,17.0,s);glyph_line(mut c,5.2,17.0,2.5,14.0,s);glyph_line(mut c,2.5,14.0,2.5,5.5,s);
+        glyph_line(mut c,5.2,17.0,5.2,7.0,s);glyph_line(mut c,5.2,7.0,16.0,6.0,s);
+        glyph_line(mut c,6.5,7.7,6.5,14.7,s);glyph_line(mut c,6.5,14.7,8.0,14.7,s);glyph_line(mut c,8.0,14.7,8.0,8.8,s);glyph_line(mut c,8.0,8.8,12.0,14.2,s);glyph_line(mut c,12.0,14.2,14.0,14.2,s);glyph_line(mut c,14.0,14.2,14.0,7.5,s);glyph_line(mut c,14.0,7.5,12.5,7.5,s);glyph_line(mut c,12.5,7.5,12.5,12.3,s);glyph_line(mut c,12.5,12.3,8.9,7.7,s);glyph_line(mut c,8.9,7.7,6.5,7.7,s);
+    } else if id == "global/nvidia" {
+        glyph_line(mut c,4.0,5.0,16.0,5.0,s);glyph_line(mut c,16.0,5.0,16.0,15.0,s);glyph_line(mut c,16.0,15.0,4.0,15.0,s);
+        service_curve(mut c,1.0,9.0,6.0,3.0,12.0,6.0,13.0,9.0,s);
+        service_curve(mut c,13.0,9.0,12.0,13.0,4.0,14.0,4.0,10.0,s);
+        service_curve(mut c,4.0,10.0,4.0,7.0,10.0,7.0,10.0,10.0,s);
+        service_curve(mut c,10.0,10.0,10.0,11.0,8.0,11.0,8.0,10.0,s);
+    } else if id == "global/outlook" {
+        glyph_line(mut c,2.0,5.0,10.0,3.0,s);glyph_line(mut c,10.0,3.0,10.0,17.0,s);glyph_line(mut c,10.0,17.0,2.0,15.0,s);glyph_line(mut c,2.0,15.0,2.0,5.0,s);
+        c.arc(ui.canvas.Pt.new(6.0,10.0),2.1,0.0,6.283185,s);
+        glyph_line(mut c,10.0,7.0,16.0,7.0,s);glyph_line(mut c,16.0,7.0,16.0,15.0,s);glyph_line(mut c,16.0,15.0,10.0,15.0,s);
+        glyph_line(mut c,10.0,7.0,13.0,10.5,s);glyph_line(mut c,13.0,10.5,16.0,7.0,s);
+    } else if id == "global/patreon" {
+        glyph_line(mut c,3.0,3.0,5.3,3.0,s);glyph_line(mut c,5.3,3.0,5.3,17.0,s);glyph_line(mut c,5.3,17.0,3.0,17.0,s);glyph_line(mut c,3.0,17.0,3.0,3.0,s);
+        c.arc(ui.canvas.Pt.new(11.3,7.8),4.7,0.0,6.283185,s);
+    } else if id == "global/pinterest" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.0,0.0,6.283185,s);
+        glyph_line(mut c,7.0,16.0,8.8,7.5,s);
+        service_curve(mut c,8.8,7.5,7.5,5.0,5.0,8.0,6.0,11.0,s);
+        service_curve(mut c,8.3,11.3,11.0,14.0,14.0,9.0,11.2,6.0,s);
+        service_curve(mut c,11.2,6.0,8.0,3.0,3.8,5.5,4.7,10.0,s);
+    } else if id == "global/protonmail" {
+        glyph_line(mut c,2.0,4.0,9.0,9.0,s);glyph_line(mut c,9.0,9.0,16.0,4.0,s);glyph_line(mut c,16.0,4.0,16.0,14.0,s);glyph_line(mut c,16.0,14.0,9.0,17.0,s);glyph_line(mut c,9.0,17.0,2.0,13.0,s);glyph_line(mut c,2.0,13.0,2.0,4.0,s);
+        glyph_line(mut c,2.0,4.0,6.0,4.0,s);glyph_line(mut c,6.0,4.0,9.0,6.5,s);glyph_line(mut c,9.0,6.5,12.0,4.0,s);glyph_line(mut c,12.0,4.0,16.0,4.0,s);
+    } else if id == "global/signal" {
+        service_curve(mut c,3.5,14.1,0.0,9.0,4.0,3.0,9.0,3.0,s);
+        service_curve(mut c,9.0,3.0,14.0,3.0,17.0,6.0,16.0,11.0,s);
+        service_curve(mut c,16.0,11.0,15.0,16.0,9.0,17.0,6.4,15.6,s);
+        glyph_line(mut c,6.4,15.6,2.5,17.0,s);glyph_line(mut c,2.5,17.0,3.5,14.1,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,0.0,0.5,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,0.785,1.285,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,1.57,2.07,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,2.355,2.855,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,3.14,3.64,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,3.925,4.425,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,4.71,5.21,s);
+        c.arc(ui.canvas.Pt.new(9.0,10.0),5.2,5.495,5.995,s);
+    } else if id == "global/snapchat" {
+        service_curve(mut c,9.0,3.0,5.0,3.0,5.0,7.0,5.4,9.0,s);
+        service_curve(mut c,5.4,9.0,4.8,10.0,2.0,9.0,2.2,11.0,s);
+        service_curve(mut c,2.2,11.0,2.6,12.0,5.0,12.0,5.0,13.0,s);
+        service_curve(mut c,5.0,13.0,4.0,14.0,2.5,14.0,2.0,15.0,s);
+        service_curve(mut c,2.0,15.0,5.0,16.0,6.0,15.3,7.0,16.5,s);
+        service_curve(mut c,7.0,16.5,8.0,18.0,10.0,18.0,11.0,16.5,s);
+        service_curve(mut c,11.0,16.5,12.0,15.3,13.0,16.0,16.0,15.0,s);
+        service_curve(mut c,16.0,15.0,15.5,14.0,14.0,14.0,13.0,13.0,s);
+        service_curve(mut c,13.0,13.0,13.0,12.0,15.4,12.0,15.8,11.0,s);
+        service_curve(mut c,15.8,11.0,16.0,9.0,13.2,10.0,12.6,9.0,s);
+        service_curve(mut c,12.6,9.0,13.0,7.0,13.0,3.0,9.0,3.0,s);
+    } else if id == "global/sonyplaystationnetwork" {
+        glyph_line(mut c,7.0,3.0,7.0,16.0,s);glyph_line(mut c,7.0,16.0,9.0,17.0,s);glyph_line(mut c,9.0,17.0,9.0,6.0,s);
+        service_curve(mut c,9.0,6.0,14.0,7.0,15.0,12.0,11.0,12.0,s);
+        glyph_line(mut c,11.0,12.0,11.0,8.0,s);
+        service_curve(mut c,6.0,11.0,0.0,13.0,1.0,15.0,7.0,15.0,s);
+        service_curve(mut c,11.0,13.0,17.0,12.0,18.0,15.0,11.0,17.0,s);
+        glyph_line(mut c,11.0,17.0,9.0,17.0,s);
+    } else if id == "global/soundcloud" {
+        glyph_line(mut c,2.0,10.0,2.0,12.0,s);
+        glyph_line(mut c,3.5,9.0,3.5,13.0,s);
+        glyph_line(mut c,5.0,8.0,5.0,14.0,s);
+        glyph_line(mut c,6.5,7.0,6.5,15.0,s);
+        glyph_line(mut c,8.0,6.5,8.0,15.5,s);
+        service_curve(mut c,9.5,6.0,11.5,3.0,15.0,5.0,15.0,9.0,s);
+        service_curve(mut c,15.0,9.0,18.0,9.0,18.0,15.5,14.0,15.5,s);
+        glyph_line(mut c,14.0,15.5,9.5,15.5,s);glyph_line(mut c,9.5,15.5,9.5,6.0,s);
+    } else if id == "global/speedtest" {
+        c.arc(ui.canvas.Pt.new(9.0,11.0),7.0,3.14,6.28,s);
+        glyph_line(mut c,2.0,11.0,2.0,14.0,s);glyph_line(mut c,2.0,14.0,16.0,14.0,s);glyph_line(mut c,16.0,14.0,16.0,11.0,s);
+        glyph_line(mut c,9.0,11.0,13.5,6.5,s);
+        c.arc(ui.canvas.Pt.new(9.0,11.0),1.0,0.0,6.283185,s);
+    } else if id == "global/strava.com" {
+        glyph_line(mut c,2.0,11.0,7.0,3.0,s);glyph_line(mut c,7.0,3.0,12.0,11.0,s);glyph_line(mut c,12.0,11.0,9.0,11.0,s);glyph_line(mut c,9.0,11.0,7.0,7.3,s);glyph_line(mut c,7.0,7.3,5.0,11.0,s);glyph_line(mut c,5.0,11.0,2.0,11.0,s);
+        glyph_line(mut c,8.0,12.0,11.0,12.0,s);glyph_line(mut c,11.0,12.0,13.0,15.4,s);glyph_line(mut c,13.0,15.4,15.0,12.0,s);glyph_line(mut c,15.0,12.0,18.0,12.0,s);glyph_line(mut c,18.0,12.0,13.0,18.0,s);glyph_line(mut c,13.0,18.0,8.0,12.0,s);
+    } else if id == "global/tidal" {
+        glyph_line(mut c,4.0,5.8,6.2,8.0,s);glyph_line(mut c,6.2,8.0,4.0,10.2,s);glyph_line(mut c,4.0,10.2,1.8,8.0,s);glyph_line(mut c,1.8,8.0,4.0,5.8,s);
+        glyph_line(mut c,9.0,5.8,11.2,8.0,s);glyph_line(mut c,11.2,8.0,9.0,10.2,s);glyph_line(mut c,9.0,10.2,6.8,8.0,s);glyph_line(mut c,6.8,8.0,9.0,5.8,s);
+        glyph_line(mut c,14.0,5.8,16.2,8.0,s);glyph_line(mut c,16.2,8.0,14.0,10.2,s);glyph_line(mut c,14.0,10.2,11.8,8.0,s);glyph_line(mut c,11.8,8.0,14.0,5.8,s);
+        glyph_line(mut c,9.0,10.8,11.2,13.0,s);glyph_line(mut c,11.2,13.0,9.0,15.2,s);glyph_line(mut c,9.0,15.2,6.8,13.0,s);glyph_line(mut c,6.8,13.0,9.0,10.8,s);
+    } else if id == "global/tor" {
+        service_curve(mut c,9.0,3.0,3.0,7.0,1.0,11.0,4.0,15.0,s);
+        service_curve(mut c,4.0,15.0,6.0,18.0,12.0,18.0,14.0,15.0,s);
+        service_curve(mut c,14.0,15.0,17.0,11.0,15.0,7.0,9.0,3.0,s);
+        service_curve(mut c,9.0,6.0,5.0,10.0,5.0,14.0,9.0,16.0,s);
+        service_curve(mut c,9.0,6.0,13.0,10.0,13.0,14.0,9.0,16.0,s);
+        glyph_line(mut c,9.0,3.0,9.0,1.5,s);
+    } else if id == "global/tuta.io" {
+        glyph_line(mut c,2.0,6.0,16.0,6.0,s);glyph_line(mut c,16.0,6.0,16.0,15.0,s);glyph_line(mut c,16.0,15.0,2.0,15.0,s);glyph_line(mut c,2.0,15.0,2.0,6.0,s);
+        glyph_line(mut c,2.0,6.0,9.0,11.0,s);glyph_line(mut c,9.0,11.0,16.0,6.0,s);
+        glyph_line(mut c,2.0,15.0,6.0,11.0,s);
+        glyph_line(mut c,16.0,15.0,12.0,11.0,s);
+    } else if id == "global/ubiquiti" {
+        glyph_line(mut c,2.5,4.0,5.0,4.0,s);glyph_line(mut c,5.0,4.0,5.0,11.5,s);
+        service_curve(mut c,5.0,11.5,5.0,15.0,9.0,16.0,11.0,13.0,s);
+        glyph_line(mut c,11.0,13.0,11.0,4.0,s);glyph_line(mut c,11.0,4.0,14.0,4.0,s);glyph_line(mut c,14.0,4.0,14.0,12.0,s);
+        service_curve(mut c,14.0,12.0,14.0,15.8,11.0,18.0,8.0,17.5,s);
+        service_curve(mut c,8.0,17.5,4.0,17.5,2.5,14.5,2.5,11.0,s);
+        glyph_line(mut c,2.5,11.0,2.5,4.0,s);
+    } else if id == "global/unifi" {
+        glyph_line(mut c,2.5,4.0,5.0,4.0,s);glyph_line(mut c,5.0,4.0,5.0,11.5,s);
+        service_curve(mut c,5.0,11.5,5.0,15.0,9.0,16.0,11.0,13.0,s);
+        glyph_line(mut c,11.0,13.0,11.0,4.0,s);glyph_line(mut c,11.0,4.0,14.0,4.0,s);glyph_line(mut c,14.0,4.0,14.0,12.0,s);
+        service_curve(mut c,14.0,12.0,14.0,15.8,11.0,18.0,8.0,17.5,s);
+        service_curve(mut c,8.0,17.5,4.0,17.5,2.5,14.5,2.5,11.0,s);
+        glyph_line(mut c,2.5,11.0,2.5,4.0,s);
+    } else if id == "global/ubisoft" {
+        service_curve(mut c,2.0,8.0,5.0,0.0,18.0,4.0,16.0,12.0,s);
+        service_curve(mut c,16.0,12.0,14.0,20.0,1.0,17.0,2.0,10.0,s);
+        service_curve(mut c,2.0,10.0,7.0,4.0,14.0,7.0,13.0,11.0,s);
+        service_curve(mut c,13.0,11.0,12.0,15.0,5.0,14.0,5.0,10.0,s);
+        service_curve(mut c,5.0,10.0,6.0,8.0,10.0,8.0,10.0,11.0,s);
+    } else if id == "global/udemy" {
+        glyph_line(mut c,4.0,8.0,4.0,12.0,s);
+        service_curve(mut c,4.0,12.0,4.0,18.0,14.0,18.0,14.0,12.0,s);
+        glyph_line(mut c,14.0,12.0,14.0,8.0,s);
+        glyph_line(mut c,4.0,6.0,9.0,3.0,s);glyph_line(mut c,9.0,3.0,14.0,6.0,s);
+    } else if id == "global/viber" {
+        service_round_box(mut c,2.0,4.0,14.0,11.0,3.0,s);
+        glyph_line(mut c,5.0,15.0,5.0,18.0,s);glyph_line(mut c,5.0,18.0,9.0,15.0,s);
+        service_curve(mut c,5.6,7.0,5.3,11.0,9.0,13.0,12.0,12.0,s);
+        glyph_line(mut c,5.6,7.0,7.0,8.0,s);glyph_line(mut c,7.0,8.0,6.8,9.5,s);glyph_line(mut c,6.8,9.5,10.0,11.0,s);glyph_line(mut c,10.0,11.0,11.0,10.0,s);glyph_line(mut c,11.0,10.0,12.0,12.0,s);
+        c.arc(ui.canvas.Pt.new(9.0,6.0),3.0,0.0,1.2,s);
+        c.arc(ui.canvas.Pt.new(9.0,6.0),5.0,0.0,1.2,s);
+    } else if id == "global/wikipedia" {
+        glyph_line(mut c,1.7,5.0,5.2,15.0,s);glyph_line(mut c,5.2,15.0,8.2,8.0,s);glyph_line(mut c,8.2,8.0,11.5,15.0,s);glyph_line(mut c,11.5,15.0,16.5,5.0,s);
+        glyph_line(mut c,5.6,5.0,9.0,15.0,s);glyph_line(mut c,9.0,15.0,12.5,5.0,s);
+        glyph_line(mut c,1.0,5.0,5.0,5.0,s);
+        glyph_line(mut c,7.0,5.0,10.0,5.0,s);
+        glyph_line(mut c,13.0,5.0,17.0,5.0,s);
+    } else if id == "global/xbox" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.2,0.0,6.283185,s);
+        service_curve(mut c,4.0,4.8,7.0,6.0,13.0,10.0,14.7,15.0,s);
+        service_curve(mut c,14.0,4.8,11.0,6.0,5.0,10.0,3.3,15.0,s);
+    } else if id == "global/zoom" {
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.4,0.0,6.283185,s);
+        service_round_box(mut c,3.8,7.2,6.7,5.6,1.0,s);
+        glyph_line(mut c,10.5,9.0,14.2,7.2,s);glyph_line(mut c,14.2,7.2,14.2,12.8,s);glyph_line(mut c,14.2,12.8,10.5,11.0,s);
+    } else if id == "global/zscaler" {
+        service_curve(mut c,2.5,13.0,1.0,9.0,4.0,6.0,7.0,8.0,s);
+        service_curve(mut c,7.0,8.0,8.0,3.6,14.0,4.0,14.5,9.0,s);
+        service_curve(mut c,14.5,9.0,18.0,9.0,18.0,15.0,14.0,15.0,s);
+        glyph_line(mut c,14.0,15.0,3.5,15.0,s);glyph_line(mut c,3.5,15.0,10.8,9.0,s);glyph_line(mut c,10.8,9.0,5.5,9.0,s);
+    } else if id == "global/2407.pl" || id == "global/aliexpress" || id == "global/allegro.pl" || id == "global/ebay" || id == "global/etsy.com" || id == "global/ggsel.net" || id == "global/mouser.com" {
+        // Category: shopping; no invented brand mark.
+        glyph_line(mut c,3.0,7.0,15.0,7.0,s);glyph_line(mut c,15.0,7.0,16.0,16.0,s);glyph_line(mut c,16.0,16.0,2.0,16.0,s);glyph_line(mut c,2.0,16.0,3.0,7.0,s);
+        c.arc(ui.canvas.Pt.new(9.0,7.0),3.0,3.14,6.28,s);
+    } else if id == "global/3dwarehouse.sketchup.com" || id == "global/bizagi" || id == "global/canva" || id == "global/envato.com" || id == "global/jetbrains.com" || id == "global/lovable" || id == "global/lucid" || id == "global/notepad++" || id == "global/qoder" || id == "global/trae.ai" || id == "global/windsurf" {
+        // Category: design; no invented brand mark.
+        glyph_line(mut c,3.0,14.0,12.0,4.0,s);glyph_line(mut c,12.0,4.0,15.0,7.0,s);glyph_line(mut c,15.0,7.0,6.0,17.0,s);glyph_line(mut c,6.0,17.0,3.0,17.0,s);glyph_line(mut c,3.0,17.0,3.0,14.0,s);
+        glyph_line(mut c,10.0,6.0,13.0,9.0,s);
+        glyph_line(mut c,2.0,4.0,7.0,4.0,s);
+        glyph_line(mut c,2.0,7.0,5.0,7.0,s);
+    } else if id == "global/akamai" || id == "global/fastly" || id == "global/hetzner" || id == "global/demonware limited" || id == "global/videocdn.tv" {
+        // Category: cloud; no invented brand mark.
+        service_curve(mut c,2.0,14.0,0.0,10.0,4.0,7.0,6.0,10.0,s);
+        service_curve(mut c,6.0,10.0,8.0,3.0,14.0,4.0,14.0,10.0,s);
+        service_curve(mut c,14.0,10.0,18.0,10.0,18.0,14.0,15.0,14.0,s);
+        glyph_line(mut c,2.0,14.0,15.0,14.0,s);
+    } else if id == "global/anilibria" || id == "global/animego.org" || id == "global/bigfangroup.org" || id == "global/digash.live" || id == "global/hdrezka" || id == "global/lampa" || id == "global/lostfilm.tv" || id == "global/pornhub" {
+        // Category: video; no invented brand mark.
+        service_round_box(mut c,2.0,5.0,14.0,10.0,1.4,s);
+        glyph_line(mut c,7.0,7.5,12.0,10.0,s);glyph_line(mut c,12.0,10.0,7.0,12.5,s);glyph_line(mut c,7.0,12.5,7.0,7.5,s);
+    } else if id == "global/battlefield5" || id == "global/bethesda.net" || id == "global/blizzard" || id == "global/brawlstars" || id == "global/clash royale" || id == "global/cs-2" || id == "global/efootball" || id == "global/hay day" || id == "global/nintendo" || id == "global/pubg" || id == "global/raid shadow legends" || id == "global/squad busters" || id == "global/supercell" || id == "global/throne and liberty" || id == "global/warzone(xbox)" || id == "global/world of warplanes" || id == "global/wot" {
+        // Category: game; no invented brand mark.
+        service_curve(mut c,4.0,7.0,2.0,7.0,1.5,10.0,1.5,13.0,s);
+        service_curve(mut c,1.5,13.0,2.0,17.0,5.0,14.0,6.5,13.0,s);
+        glyph_line(mut c,6.5,13.0,11.5,13.0,s);
+        service_curve(mut c,11.5,13.0,14.0,16.0,17.0,17.0,16.5,13.0,s);
+        service_curve(mut c,16.5,13.0,16.5,10.0,16.0,7.0,14.0,7.0,s);
+        glyph_line(mut c,14.0,7.0,4.0,7.0,s);
+        glyph_line(mut c,4.0,10.0,8.0,10.0,s);
+        glyph_line(mut c,6.0,8.0,6.0,12.0,s);
+        service_pin(mut c,12.0,10.0,ink);
+        service_pin(mut c,14.0,12.0,ink);
+    } else if id == "global/bestchange" || id == "global/coinglass.com" || id == "global/tari wallet" {
+        // Category: exchange; no invented brand mark.
+        glyph_line(mut c,2.0,7.0,15.0,7.0,s);glyph_line(mut c,15.0,7.0,12.0,4.0,s);
+        glyph_line(mut c,15.0,7.0,12.0,10.0,s);
+        glyph_line(mut c,16.0,13.0,3.0,13.0,s);glyph_line(mut c,3.0,13.0,6.0,10.0,s);
+        glyph_line(mut c,3.0,13.0,6.0,16.0,s);
+    } else if id == "ru/kino.pub" {
+        // Kino.pub disc-and-stylus mark, from the identifiable site icon.
+        c.arc(ui.canvas.Pt.new(9.0,10.0),7.2,0.0,6.283185,s)
+        c.arc(ui.canvas.Pt.new(9.0,10.0),3.0,0.0,6.283185,s)
+        glyph_line(mut c,6.0,10.0,6.0,16.0,s)
+        glyph_line(mut c,6.0,16.0,9.0,10.0,s)
+        service_pin(mut c,9.0,10.0,ink)
+        service_pin(mut c,5.6,6.6,ink)
+    } else if id == "global/rutor.info" {
+        // RuTor favicon: peaked badge and small central crossed emblem.
+        glyph_line(mut c,2.1,13.7,1.8,8.2,s)
+        glyph_line(mut c,1.8,8.2,9.0,2.7,s)
+        glyph_line(mut c,9.0,2.7,16.2,8.2,s)
+        glyph_line(mut c,16.2,8.2,15.9,13.7,s)
+        glyph_line(mut c,15.9,13.7,13.8,13.7,s)
+        glyph_line(mut c,13.8,13.7,13.8,17.0,s)
+        glyph_line(mut c,13.8,17.0,4.2,17.0,s)
+        glyph_line(mut c,4.2,17.0,4.2,13.7,s)
+        glyph_line(mut c,4.2,13.7,2.1,13.7,s)
+        c.arc(ui.canvas.Pt.new(9.0,10.5),4.0,4.5,8.25,s)
+        glyph_line(mut c,7.3,7.5,11.3,12.0,s)
+        glyph_line(mut c,5.6,9.0,8.9,6.2,s)
+    } else if id == "global/rutracker" {
+        // RuTracker's three-star favicon, separated at instrument scale.
+        for j in 0u64..3u64 {
+            let cx=if j==0u64 { 9.0 } else if j==1u64 { 5.2 } else { 12.8 }
+            let cy=if j==0u64 { 5.9 } else { 13.0 }
+            for i in 0u64..10u64 {
+                let t=i.to_f32()*0.62831853-1.570796
+                let u=t+0.62831853
+                let r=if i%2u64==0u64 { 3.55 } else { 1.65 }
+                let q=if i%2u64==0u64 { 1.65 } else { 3.55 }
+                c.line(ui.canvas.Pt.new(cx+r*std.f32.cos(t),cy+r*std.f32.sin(t)),ui.canvas.Pt.new(cx+q*std.f32.cos(u),cy+q*std.f32.sin(u)),s)
+            }
+        }
+    } else if id == "global/bato.to" || id == "global/myanimelist" || id == "global/nnmclub.to" || id == "global/themoviedb" || id == "global/thetvdb" || id == "global/imdb.com" {
+        // Category: book; no invented brand mark.
+        glyph_line(mut c,2.0,4.0,7.4,4.0,s);glyph_line(mut c,7.4,4.0,9.0,6.0,s);glyph_line(mut c,9.0,6.0,10.6,4.0,s);glyph_line(mut c,10.6,4.0,16.0,4.0,s);glyph_line(mut c,16.0,4.0,16.0,15.0,s);glyph_line(mut c,16.0,15.0,10.6,15.0,s);glyph_line(mut c,10.6,15.0,9.0,17.0,s);glyph_line(mut c,9.0,17.0,7.4,15.0,s);glyph_line(mut c,7.4,15.0,2.0,15.0,s);glyph_line(mut c,2.0,15.0,2.0,4.0,s);
+        glyph_line(mut c,9.0,6.0,9.0,17.0,s);
+        glyph_line(mut c,4.0,7.0,7.0,7.0,s);
+        glyph_line(mut c,11.0,7.0,14.0,7.0,s);
+        glyph_line(mut c,4.0,10.0,7.0,10.0,s);
+        glyph_line(mut c,11.0,10.0,14.0,10.0,s);
+    } else if id == "global/dreame" || id == "global/eufy" || id == "global/ewelink" || id == "global/home-connect" || id == "global/lg thinq" || id == "global/petlibro" || id == "global/tevas" {
+        // Category: smart_home; no invented brand mark.
+        glyph_line(mut c,1.5,9.0,9.0,3.0,s);glyph_line(mut c,9.0,3.0,16.5,9.0,s);
+        glyph_line(mut c,3.5,8.0,3.5,16.0,s);glyph_line(mut c,3.5,16.0,14.5,16.0,s);glyph_line(mut c,14.5,16.0,14.5,8.0,s);
+        c.arc(ui.canvas.Pt.new(9.0,11.0),3.0,3.6,5.82,s);
+        c.arc(ui.canvas.Pt.new(9.0,11.0),5.0,3.6,5.82,s);
+        service_pin(mut c,9.0,12.0,ink);
+    } else if id == "global/boosty" || id == "global/element" || id == "global/hornet" || id == "global/pixiv.net" {
+        // Category: community; no invented brand mark.
+        c.arc(ui.canvas.Pt.new(6.5,6.5),2.6,0.0,6.283185,s);
+        c.arc(ui.canvas.Pt.new(12.0,8.0),2.0,0.0,6.283185,s);
+        service_curve(mut c,1.5,15.0,1.5,10.0,11.0,10.0,11.0,15.0,s);
+        service_curve(mut c,11.0,12.0,14.0,10.0,17.0,13.0,17.0,15.0,s);
+    } else if id == "global/dw" || id == "global/meduza.io" {
+        // Category: news; no invented brand mark.
+        glyph_line(mut c,2.0,4.0,14.0,4.0,s);glyph_line(mut c,14.0,4.0,14.0,16.0,s);glyph_line(mut c,14.0,16.0,2.0,16.0,s);glyph_line(mut c,2.0,16.0,2.0,4.0,s);
+        glyph_line(mut c,14.0,7.0,16.0,7.0,s);glyph_line(mut c,16.0,7.0,16.0,14.0,s);glyph_line(mut c,16.0,14.0,14.0,16.0,s);
+        glyph_line(mut c,4.0,7.0,12.0,7.0,s);
+        glyph_line(mut c,4.0,10.0,12.0,10.0,s);
+        glyph_line(mut c,4.0,13.0,9.0,13.0,s);
+    } else if id == "global/lenovo" || id == "global/logo" {
+        // Category: hardware; no invented brand mark.
+        service_round_box(mut c,2.0,5.0,14.0,10.0,0.9,s);
+        glyph_line(mut c,5.0,15.0,4.0,17.0,s);glyph_line(mut c,4.0,17.0,14.0,17.0,s);glyph_line(mut c,14.0,17.0,13.0,15.0,s);
+        glyph_line(mut c,4.0,12.0,14.0,12.0,s);
+    } else if id == "global/manus" {
+        // Category: ai; no invented brand mark.
+        glyph_line(mut c,2.0,10.0,5.0,7.0,s);glyph_line(mut c,5.0,7.0,8.0,10.0,s);glyph_line(mut c,8.0,10.0,5.0,13.0,s);glyph_line(mut c,5.0,13.0,2.0,10.0,s);
+        glyph_line(mut c,8.0,10.0,12.0,4.0,s);glyph_line(mut c,12.0,4.0,16.0,10.0,s);glyph_line(mut c,16.0,10.0,12.0,16.0,s);glyph_line(mut c,12.0,16.0,8.0,10.0,s);
+        service_pin(mut c,12.0,10.0,ink);
+    } else if id == "global/wetransfer.com" {
+        // Category: transfer; no invented brand mark.
+        glyph_line(mut c,3.0,8.0,9.0,3.0,s);glyph_line(mut c,9.0,3.0,15.0,8.0,s);
+        glyph_line(mut c,9.0,3.0,9.0,13.0,s);
+        glyph_line(mut c,3.0,12.0,3.0,17.0,s);glyph_line(mut c,3.0,17.0,15.0,17.0,s);glyph_line(mut c,15.0,17.0,15.0,12.0,s);
+    } else if id == "global/wunderground" {
+        // Category: weather; no invented brand mark.
+        c.arc(ui.canvas.Pt.new(6.5,7.0),3.0,3.14,6.15,s);
+        glyph_line(mut c,6.5,1.5,6.5,3.0,s);
+        glyph_line(mut c,1.5,4.0,3.0,5.0,s);
+        glyph_line(mut c,11.0,3.0,10.0,4.0,s);
+        service_curve(mut c,2.0,14.0,0.0,10.0,4.0,8.0,6.0,10.0,s);
+        service_curve(mut c,6.0,10.0,7.0,5.0,14.0,5.0,14.0,10.0,s);
+        service_curve(mut c,14.0,10.0,18.0,10.0,18.0,14.0,15.0,14.0,s);
+        glyph_line(mut c,2.0,14.0,15.0,14.0,s);
+    } else {
+        // Unknown/new pack: neutral connectivity mark.
+        c.arc(ui.canvas.Pt.new(4.0,6.0),1.4,0.0,6.283185,s);
+        c.arc(ui.canvas.Pt.new(14.0,10.0),1.4,0.0,6.283185,s);
+        c.arc(ui.canvas.Pt.new(4.0,14.0),1.4,0.0,6.283185,s);
+        glyph_line(mut c,5.4,6.5,12.7,9.5,s);
+        glyph_line(mut c,5.4,13.5,12.7,10.5,s);
+    }
+}
+// Instrument sort marks in the 25 × 18 pt slot: a shared compact direction
+// indicator and three different silhouettes, rather than a full-height arrow
+// competing with each symbol. All ink comes from the actual control state.
+fn sort_glyph(mut c:ui.canvas.Ctx,sort:CatalogSort,ink:ui.Color,descending:bool) {
+    let st=ui.canvas.StrokeStyle { width:0.88,ink,caps:ui.CAP_ROUND }
+    if sort==.Name {
+        // A Z on one baseline, narrow engraved capitals, optically spaced.
+        glyph_line(mut c,1.8,13.3,4.6,4.7,st)
+        glyph_line(mut c,4.6,4.7,7.4,13.3,st)
+        glyph_line(mut c,2.9,10.2,6.3,10.2,st)
+        glyph_line(mut c,10.1,4.7,15.7,4.7,st)
+        glyph_line(mut c,15.7,4.7,10.1,13.3,st)
+        glyph_line(mut c,10.1,13.3,15.7,13.3,st)
+    } else if sort==.Coverage {
+        // A calibrated coverage dial. Leave clear negative space below the
+        // sweep and between the needle and rim, not a busy pie-chart target.
+        c.arc(ui.canvas.Pt.new(8.7,9.3),6.2,2.35,7.08,st)
+        glyph_line(mut c,4.1,5.1,5.3,6.2,st)
+        glyph_line(mut c,8.7,3.1,8.7,4.7,st)
+        glyph_line(mut c,13.3,5.1,12.1,6.2,st)
+        glyph_line(mut c,8.7,9.3,11.9,6.3,st)
+        c.arc(ui.canvas.Pt.new(8.7,9.3),0.95,0.0,6.283185,st)
+    } else {
+        // Missing network ranges: a strip of three route addresses,
+        // with a clearly interrupted middle record (its slot is unfilled).
+        glyph_line(mut c,2.5,5.0,2.5,13.0,st)
+        glyph_line(mut c,2.5,5.0,5.1,5.0,st)
+        glyph_line(mut c,2.5,13.0,5.1,13.0,st)
+        glyph_line(mut c,14.9,5.0,14.9,13.0,st)
+        glyph_line(mut c,12.3,5.0,14.9,5.0,st)
+        glyph_line(mut c,12.3,13.0,14.9,13.0,st)
+        glyph_line(mut c,5.9,5.0,11.5,5.0,st)
+        glyph_line(mut c,5.9,13.0,11.5,13.0,st)
+        glyph_line(mut c,5.9,9.0,7.0,9.0,st)
+        glyph_line(mut c,10.4,9.0,11.5,9.0,st)
+    }
+    // Compact keyed sort direction. Same size and position for all three.
+    let x=20.7
+    if descending {
+        glyph_line(mut c,x,5.5,x,12.2,st)
+        glyph_line(mut c,x-2.7,9.5,x,12.2,st)
+        glyph_line(mut c,x,12.2,x+2.7,9.5,st)
+    } else {
+        glyph_line(mut c,x,5.8,x,12.5,st)
+        glyph_line(mut c,x-2.7,8.5,x,5.8,st)
+        glyph_line(mut c,x,5.8,x+2.7,8.5,st)
+    }
+}
+// Two opposed, precision-cut circular sweeps. The tangent arrows rotate
+// with their tracks: angle is a real animation phase in radians.
+fn catalog_refresh_glyph(mut c:ui.canvas.Ctx,ink:ui.Color,angle:f32) {
+    let st=ui.canvas.StrokeStyle { width:0.88,ink,caps:ui.CAP_ROUND }
+    let cx=12.5;let cy=9.0;let r=5.8
+    for i in 0u64..2u64 {
+        let start=angle+i.to_f32()*3.141593+0.12
+        let end=start+2.35
+        c.arc(ui.canvas.Pt.new(cx,cy),r,start,end,st)
+        let nx=std.f32.cos(end);let ny=std.f32.sin(end)
+        let x=cx+r*nx;let y=cy+r*ny
+        let bx=x+2.6*ny;let by=y-2.6*nx
+        glyph_line(mut c,bx-1.6*nx,by-1.6*ny,x,y,st)
+        glyph_line(mut c,x,y,bx+1.6*nx,by+1.6*ny,st)
+    }
+}
+fn catalog_check(mut c: ui.canvas.Ctx, selected: bool) {
+    let ink = if selected { ui.Color.srgb(255u8,66u8,88u8,1.0) } else { ui.Color.srgb(116u8,112u8,106u8,1.0) }
+    let s = ui.canvas.StrokeStyle { width:1.0,ink,caps:ui.CAP_ROUND }
+    glyph_box(mut c,2.0,2.0,11.0,11.0,s)
+    if selected { glyph_line(mut c,4.0,7.5,6.8,10.0,s);glyph_line(mut c,6.8,10.0,11.0,5.0,s) }
+}
+// A tilted orbit made of independent dashes; the globe disc occludes it.
+fn orbit_pt(t: f32) -> ui.canvas.Pt {
+    let x = 170.0*std.f32.cos(t);let y = 49.0*std.f32.sin(t)
+    ui.canvas.Pt.new(216.0+x*0.91+y*0.414,175.0-x*0.414+y*0.91)
+}
+fn orbit_outside(p: ui.canvas.Pt) -> bool {
+    let x = p.x-216.0;let y = p.y-175.0
+    x*x+y*y > 126.0*126.0
+}
+fn routes_orbit(mut c: ui.canvas.Ctx) {
+    let s = ui.canvas.StrokeStyle { width:1.15,ink:ui.Color.srgb(202u8,197u8,188u8,0.82),caps:ui.CAP_ROUND }
+    for i in 0u64..72u64 {
+        let t = i.to_f32()*6.283185/72.0
+        let a = orbit_pt(t);let b = orbit_pt(t+0.048)
+        if orbit_outside(a) && orbit_outside(b) { if i >= 5u64 && i <= 8u64 { c.line(a,b,ui.canvas.StrokeStyle { width:1.55+(i-5u64).to_f32()*0.43,ink:ui.Color.srgb(202u8,197u8,188u8,0.65),caps:ui.CAP_ROUND }) } else { c.line(a,b,s) } }
+    }
+}
+
+fn routes_overlay(mut c: ui.canvas.Ctx) {
+    let red = ui.Color.srgb(255u8,66u8,88u8,1.0)
+    let pale = ui.Color.srgb(230u8,226u8,217u8,1.0)
+    let rw = ui.canvas.StrokeStyle { width:2.0,ink:red,caps:ui.CAP_ROUND }
+    let pw = ui.canvas.StrokeStyle { width:1.55,ink:pale,caps:ui.CAP_ROUND }
+    // Owner-approved illustrative positions on the engraved globe. These are not live geographic telemetry.
+    let vx = 171.0;let vy = 111.0;let dx = 213.0;let dy = 101.0
+    glyph_line(mut c,63.0,43.0,103.0,43.0,rw);glyph_line(mut c,103.0,43.0,vx-14.0,vy-14.0,rw)
+    let black = ui.Color.srgb(0u8,0u8,0u8,0.94)
+    c.arc(ui.canvas.Pt.new(vx,vy),10.0,0.0,6.283185,ui.canvas.StrokeStyle { width:20.0,ink:black })
+    c.arc(ui.canvas.Pt.new(vx,vy),19.6,0.0,6.283185,rw);c.arc(ui.canvas.Pt.new(vx,vy),8.8,0.0,6.283185,ui.canvas.StrokeStyle { width:0.9,ink:ui.Color.srgb(163u8,49u8,63u8,1.0) })
+    c.arc(ui.canvas.Pt.new(vx,vy),3.0,0.0,6.283185,ui.canvas.StrokeStyle { width:6.0,ink:red,caps:ui.CAP_ROUND })
+    glyph_line(mut c,vx-26.0,vy,vx-15.0,vy,rw);glyph_line(mut c,vx+15.0,vy,vx+26.0,vy,rw);glyph_line(mut c,vx,vy-26.0,vx,vy-15.0,rw);glyph_line(mut c,vx,vy+15.0,vx,vy+26.0,rw)
+    c.arc(ui.canvas.Pt.new(dx,dy),4.0,0.0,6.283185,ui.canvas.StrokeStyle { width:8.0,ink:black })
+    c.arc(ui.canvas.Pt.new(dx,dy),7.5,0.0,6.283185,pw);c.arc(ui.canvas.Pt.new(dx,dy),2.1,0.0,6.283185,ui.canvas.StrokeStyle { width:4.2,ink:pale,caps:ui.CAP_ROUND })
+    glyph_line(mut c,dx+5.0,dy+5.0,dx+85.0,dy+85.0,pw);glyph_line(mut c,dx+85.0,dy+85.0,357.0,dy+85.0,pw)
+}
+fn service_plural(n: u64) -> str { if n%100u64 >= 11u64 && n%100u64 <= 14u64 { "сервисов" } else if n%10u64 == 1u64 { "сервис" } else if n%10u64 >= 2u64 && n%10u64 <= 4u64 { "сервиса" } else { "сервисов" } }
+fn subnet_plural(n: u64) -> str { if n%100u64 >= 11u64 && n%100u64 <= 14u64 { "подсетей" } else if n%10u64 == 1u64 { "подсеть" } else if n%10u64 >= 2u64 && n%10u64 <= 4u64 { "подсети" } else { "подсетей" } }
+fn draw_route_scene(s: State, mut v: ui.View<Msg>) {
+    let ink = ui.Color.srgb(238u8,236u8,230u8,1.0)
+    let dim = ui.Color.srgb(159u8,154u8,147u8,1.0)
+    let muted = ui.Color.srgb(100u8,96u8,91u8,1.0)
+    let red = ui.Color.srgb(255u8,66u8,88u8,1.0)
+    let border = ui.Color.srgb(55u8,51u8,48u8,1.0)
+    let title = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(30.0,ui.FACE_SEMIBOLD) })
+    let description = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(13.0,ui.FACE_MONO) })
+    let mono = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(13.0,ui.FACE_MONO) })
+    let hint = v.style(ui.Style { color:.Some(dim),font:ui.Font.sized(11.0,ui.FACE_MONO) })
+    let count = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(12.0,ui.FACE_MONO) })
+    let inactive = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(12.0,ui.FACE_MONO) })
+    let active = v.style(ui.Style { color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO) })
+    let vpn = v.style(ui.Style { color:.Some(red),font:ui.Font.sized(15.0,ui.FACE_MONO) })
+    let direct = v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(14.0,ui.FACE_MONO) })
+    let rule = v.style(ui.Style { bg:.Some(border) })
+    let selectedRule = v.style(ui.Style { bg:.Some(red) })
+    let row = v.style(ui.Style { hover_bg:.Some(ui.Color.srgb(20u8,19u8,18u8,1.0)),pad:ui.Insets.xy(6.0,0.0) })
+    let searchBox = v.style(ui.Style { border:if s.etchSearch.is_none() { .Some(border) } else { .None },border_w:1.0,radius:4.0,pad:ui.Insets.xy(9.0,0.0) })
+    let emptySearch = s.work.catalogQuery.value.len() == 0u64 && s.work.catalogQuery.marked_line.len() == 0u64
+    let showPrompt = emptySearch && s.focusedControl == catalog_search_id()
+    let prompt = v.style(ui.Style { bg:.Some(ui.Color.srgb(255u8,59u8,78u8,if showPrompt { 1.0 } else { 0.0 })) })
+    let search = v.style(ui.Style { bg:.Some(ui.Color.srgb(0u8,0u8,0u8,1.0)),color:.Some(ink),font:ui.Font.sized(13.0,ui.FACE_MONO),caret_ink:.Some(ui.Color.srgb(255u8,59u8,78u8,if emptySearch { 0.0 } else { 1.0 })),pad:ui.Insets.xy(0.0,7.0) })
+    let catalogW = v.width()-498.0
+    let catalogH = 410.3+(v.height()-620.0)
+    let dividerH = 406.3+(v.height()-620.0)
+    v.row("route-station",ui.Box { h:.Fill,gap:12.0 }) { mut v =>
+        v.col("world",ui.Box { w:.Fixed(435.0),h:.Fill,gap:8.0 }) { mut v =>
+            v.row("title-inset",ui.Box { gap:0.0 }) { mut v => v.rect("inset",ui.Box { w:.Fixed(20.0),h:.Fixed(1.0) });v.text("title","Добавить маршруты",title) }
+            v.row("desc-inset",ui.Box { gap:0.0 }) { mut v => v.rect("inset",ui.Box { w:.Fixed(20.0),h:.Fixed(1.0) });v.text("desc","Выберите сервисы, которые пойдут через VPN.",description) }
+            v.stack("atlas",ui.Box { w:.Fixed(435.0),h:.Fixed(335.0) }) { mut v =>
+                if s.globeClean { v.canvas("orbit",ui.Size { w:435.0,h:335.0 }) { mut c,_ => routes_orbit(mut c) } }
+                if !s.globe.is_none() { v.image("halftone-world",ui.Size { w:435.0,h:335.0 },s.globe) }
+                if !s.globeOwner {
+                v.canvas("annotations",ui.Size { w:435.0,h:335.0 }) { mut c, _ => routes_overlay(mut c) }
+                v.col("vpn-label",ui.Box { h:.Fill }) { mut v =>
+                    v.rect("y",ui.Box { h:.Fixed(30.0) })
+                    v.row("label",ui.Box { gap:8.0 }) { mut v =>
+                        v.rect("x",ui.Box { w:.Fixed(20.0),h:.Fixed(1.0) })
+                        v.col("words",ui.Box { gap:3.0 }) { mut v => v.text("vpn","VPN",vpn);v.text("tunnel","Туннель",hint) }
+                    }
+                }
+                v.col("direct-label",ui.Box { h:.Fill }) { mut v =>
+                    v.rect("y",ui.Box { h:.Fixed(172.0) })
+                    v.row("label",ui.Box { gap:0.0 }) { mut v =>
+                        v.rect("x",ui.Box { w:.Fixed(360.0),h:.Fixed(1.0) })
+                        v.col("words",ui.Box { gap:3.0 }) { mut v => v.text("direct","DIRECT",direct);v.text("directly","Напрямую",hint) }
+                    }
+                }
+                }
+            }
+        }
+        if s.etchVertical.is_none() { v.rect("divider",ui.Box { w:.Fixed(1.0),h:.Fill,style:rule }) } else { v.image("divider",ui.Size { w:1.0,h:dividerH },s.etchVertical) }
+        v.col("catalog",ui.Box { w:.Fixed(catalogW),h:.Fixed(catalogH),gap:0.0 }) { mut v =>
+            v.rect("catalog-placement",ui.Box { h:.Fixed(8.0) })
+            v.stack("search-outline",ui.Box { w:.Fill,h:.Fixed(34.0) }) { mut v =>
+            if !s.etchSearch.is_none() { v.image("etched-rim",ui.Size { w:catalogW,h:34.0 },s.etchSearch) }
+            v.row("search",ui.Box { h:.Fixed(34.0),style:searchBox,align:.Center,gap:6.0 }) { mut v =>
+                v.canvas("lens",ui.Size { w:15.0,h:15.0 }) { mut c,_ =>
+                    let st = ui.canvas.StrokeStyle { width:1.15,ink:ink,caps:ui.CAP_ROUND }
+                    c.arc(ui.canvas.Pt.new(6.3,6.3),4.5,0.0,6.283185,st);glyph_line(mut c,9.6,9.6,14.0,14.0,st)
+                }
+                v.rect("prompt-space",ui.Box { w:.Fixed(2.2),h:.Fixed(15.0),style:prompt })
+                v.text_field("query","Найти сервис...",s.work.catalogQuery,ui.FieldSpec { w:.Fill,h:.Fixed(28.0),style:search },{ move change => .CatalogQuery { change:move change } })
+                v.text("shortcut",if std.os.macos() { "⌘ F" } else { "Ctrl F" },hint)
+            }
+            }
+            v.rect("search-air",ui.Box { h:.Fixed(11.0) })
+            // All text uses the same line box and baseline; the active ink sits below it.
+            v.col("filter-strip",ui.Box { w:.Fill,h:.Fixed(25.0),gap:3.0 }) { mut v =>
+                v.row("filter-text",ui.Box { w:.Fill,h:.Fixed(18.0),align:.Center,gap:0.0 }) { mut v =>
+                    v.row("filters",ui.Box { w:.Fixed(204.0),h:.Fixed(18.0),gap:8.0,align:.Center }) { mut v =>
+                        for f in [CatalogFilter.Popular,CatalogFilter.All,CatalogFilter.Selected] {
+                            let on = f == s.work.catalogFilter
+                            let name = match f { .Popular => "Популярные", .All => "Все", .Selected => "Выбранные" }
+                            let w: f32 = match f { .Popular => 86.0,.All => 26.0,.Selected => 76.0 }
+                            v.row(name,ui.Box { w:.Fixed(w),h:.Fixed(18.0),align:.Center }) { mut v =>
+                                v.on_click(.CatalogFilter { filter:f }); v.text("label",name,if on { active } else { inactive })
+                            }
+                        }
+                    }
+                    v.space()
+                    v.row("sort-controls",ui.Box { w:.Fixed(104.0),h:.Fixed(18.0),gap:7.0,align:.Center,justify:.End }) { mut v =>
+                        v.row("sort-name",ui.Box { w:.Fixed(27.0),h:.Fixed(18.0),align:.Center,justify:.Center }) { mut v =>
+                            v.on_click(.CatalogSort { sort:.Name })
+                            v.canvas("glyph",ui.Size { w:25.0,h:18.0 }) { mut c,_ => sort_glyph(mut c,.Name,if s.work.catalogSort==.Name { red } else { ink },s.work.catalogSort==.Name && s.work.catalogDescending) }
+                        }
+                        v.row("sort-missing",ui.Box { w:.Fixed(27.0),h:.Fixed(18.0),align:.Center,justify:.Center }) { mut v =>
+                            if s.work.coverageKnown { v.on_click(.CatalogSort { sort:.Missing }) }
+                            v.canvas("glyph",ui.Size { w:25.0,h:18.0 }) { mut c,_ => sort_glyph(mut c,.Missing,if s.work.catalogSort==.Missing { red } else if s.work.coverageKnown { ink } else { muted },s.work.catalogSort==.Missing && s.work.catalogDescending) }
+                        }
+                        v.row("refresh",ui.Box { w:.Fixed(27.0),h:.Fixed(18.0),align:.Center,justify:.Center }) { mut v =>
+                            if !s.catalogRefreshBusy { v.on_click(.RefreshCatalog) }
+                            v.canvas("glyph",ui.Size { w:25.0,h:18.0 }) { mut c,_ => catalog_refresh_glyph(mut c,if s.catalogRefreshBusy { red } else { ink },s.catalogRefreshAngle) }
+                        }
+                    }
+                }
+                v.row("underline-track",ui.Box { h:.Fixed(1.5),gap:0.0 }) { mut v =>
+                    let x: f32 = match s.work.catalogFilter { .Popular => 0.0,.All => 94.0,.Selected => 128.0 }
+                    let w: f32 = match s.work.catalogFilter { .Popular => 74.0,.All => 22.0,.Selected => 66.0 }
+                    if x > 0.0 { v.rect("offset",ui.Box { w:.Fixed(x),h:.Fixed(1.5) }) }
+                    if !s.etchRed.is_none() { v.image("underline",ui.Size { w,h:1.5 },s.etchRed) } else { v.rect("underline",ui.Box { w:.Fixed(w),h:.Fixed(1.5),style:selectedRule }) }
+                }
+            }
+            v.rect("catalog-top-air",ui.Box { h:.Fixed(11.0) })
+            v.scroll("services",ui.Box { h:.Fill,gap:1.0 }) { mut v =>
+                let visible = visible_pack_indices(s.routeCatalog,s.work)
+                for j in 0u64..visible.len() {
+                    let i = visible[j]
+                    let p = s.routeCatalog.packs[i]
+                    let selected = pack_selected(s.work,i)
+                    let covered = if s.work.coverageKnown && i<s.work.coveredCounts.len() { "${s.work.coveredCounts[i]}" } else { "—" }
+                    v.col_ix(i,ui.Box { h:.Fixed(35.0),gap:0.0 }) { mut v =>
+                        v.row("pack",ui.Box { h:.Fixed(34.0),style:row,gap:9.0,align:.Center }) { mut v =>
+                            v.on_click(.TogglePack { index:i })
+                            v.canvas("glyph",ui.Size { w:18.0,h:20.0 }) { mut c,_ => service_mark(mut c,p.id) }
+                            v.text("name",p.name,mono);v.space()
+                            v.row("cidr-slot",ui.Box { w:.Fixed(83.0),justify:.End }) { mut v => v.text("cidr","$covered/${p.ranges.len()}",count) }
+                            v.rect("check-space",ui.Box { w:.Fixed(15.0),h:.Fixed(1.0) })
+                            v.canvas("check",ui.Size { w:15.0,h:15.0 }) { mut c,_ => catalog_check(mut c,selected) }
+                        }
+                        if j+1u64 < visible.len() {
+                        v.row("row-rule",ui.Box { h:.Fixed(1.0),gap:0.0 }) { mut v => v.rect("indent",ui.Box { w:.Fixed(33.0) });if s.etchShort.is_none() { v.rect("rule",ui.Box { w:.Fill,h:.Fixed(1.0),style:rule }) } else { v.image("rule",ui.Size { w:catalogW-41.0,h:1.0 },s.etchShort) };v.rect("right-inset",ui.Box { w:.Fixed(8.0) }) }
+                        } else { v.rect("end-space",ui.Box { h:.Fixed(1.0) }) }
+                    }
+                }
+                if visible.len() == 0u64 { v.text("empty",if s.routeCatalog.packs.len()==0u64 { "Каталог недоступен" } else { "Сервисы не найдены" },hint) }
+            }
+            // Owner-approved lower list boundary and fixed centered count.
+            v.col("summary-handle",ui.Box { w:.Fill,h:.Fixed(11.0),gap:0.0 }) { mut v =>
+                v.rect("summary-air",ui.Box { h:.Fixed(8.0) })
+                if s.etchShort.is_none() { v.rect("summary-rule",ui.Box { h:.Fixed(1.0),style:rule }) }
+                else { v.image("summary-rule",ui.Size { w:catalogW,h:1.0 },s.etchShort) }
+                v.rect("handle-bottom",ui.Box { h:.Fixed(2.0) })
+            }
+            v.rect("summary-text-air",ui.Box { h:.Fixed(7.5) })
+            v.row("summary",ui.Box { h:.Fixed(22.0),align:.Center,justify:.End }) { mut v => if s.catalogRefreshNotice!="" { v.text("refresh-state",s.catalogRefreshNotice,hint);v.space() };let n = s.work.selectedPacks.len();v.text("count","$n ${service_plural(n)} · ${s.work.catalogRangeCount} ${subnet_plural(s.work.catalogRangeCount)}",mono) }
+        }
+    }
+}
+
+test "catalog selection survives filtering and merges overlap" {
+    let cat = RouteCatalog { packs:[ServicePack { id:"Global/A",name:"A",scope:"Global",popular:true,ranges:["192.0.2.0/25","198.51.100.0/24"] },ServicePack { id:"RU/B",name:"B",scope:"RU",popular:false,ranges:["192.0.2.0/24","198.51.100.0/25"] }] }
+    let w = Work {}
+    toggle_pack(mut w,cat,0u64);toggle_pack(mut w,cat,1u64)
+    assert w.selectedPacks.len() == 2u64 && w.catalogRangeCount == 2u64
+    w.catalogFilter = .Selected
+    assert pack_visible(cat.packs[1],1u64,w)
+    w.catalogQuery.value = "no-match"
+    assert !pack_visible(cat.packs[0],0u64,w) && w.selectedPacks.len() == 2u64
+    toggle_pack(mut w,cat,0u64);assert w.selectedPacks.len() == 1u64 && w.catalogRangeCount == 2u64
+}
+
+
+test "catalog all alphabetical, popular curated, search global" {
+    let catalog = RouteCatalog { packs:[
+        ServicePack { id:"Global/Adobe",name:"Adobe",scope:"Global",popular:false,ranges:[] },
+        ServicePack { id:"Global/Telegram",name:"Telegram",scope:"Global",popular:true,ranges:[] },
+        ServicePack { id:"Global/Youtube",name:"YouTube",scope:"Global",popular:true,ranges:[] }
+    ], popularOrder:[2u64,1u64] }
+    let w = Work { catalogFilter:.All }
+    let all = visible_pack_indices(catalog,w)
+    assert all.len() == 3u64 && all[0] == 0u64 && all[1] == 1u64 && all[2] == 2u64
+    w.catalogFilter = .Popular
+    let popular = visible_pack_indices(catalog,w)
+    assert popular.len() == 2u64 && popular[0] == 2u64 && popular[1] == 1u64
+    w.catalogQuery.value = "adobe"
+    let results = visible_pack_indices(catalog,w)
+    assert results.len() == 1u64 && results[0] == 0u64
+}
+
+test "installed package evidence uses exact union and target, not shared IP or default" {
+    let cat = RouteCatalog { packs:[
+        ServicePack { id:"Global/Complete",name:"Complete",scope:"Global",popular:true,ranges:["192.0.2.0/24"] },
+        ServicePack { id:"Global/Partial",name:"Partial",scope:"Global",popular:true,ranges:["198.51.100.0/24"] },
+        ServicePack { id:"Global/Different",name:"Different",scope:"Global",popular:true,ranges:["203.0.113.0/24"] }
+    ] }
+    let snap=Snapshot { routeState:.Counted,routeMappingKnown:true,routeRecords:[
+        RouteRecord { range:address_range("192.0.2.0/25") ?? AddressRange { first:0u64,last:0u64 },target:"wireguard1" },
+        RouteRecord { range:address_range("192.0.2.128/25") ?? AddressRange { first:0u64,last:0u64 },target:"wireguard1" },
+        RouteRecord { range:address_range("198.51.100.0/25") ?? AddressRange { first:0u64,last:0u64 },target:"wireguard1" },
+        RouteRecord { range:address_range("203.0.113.0/24") ?? AddressRange { first:0u64,last:0u64 },target:"wireguard2" }
+    ] }
+    let w=Work { intent:.AddRoutes,target:"Wireguard1" }
+    seed_existing_packs(mut w,cat,snap)
+    assert w.installedPacks.len()==1u64 && w.installedPacks[0]==0u64
+    assert w.partialPacks.len()==1u64 && w.partialPacks[0]==1u64
+    assert w.selectedPacks.len()==0u64 && w.catalogRangeCount==0u64 && w.catalogDisplayRangeCount==0u64
+    w.catalogFilter=.Selected
+    assert !pack_visible(cat.packs[0],0u64,w) && !pack_visible(cat.packs[1],1u64,w)
+    assert w.coveredCounts[0]==1u64 && w.coveredCounts[1]==0u64
+    toggle_pack(mut w,cat,0u64)
+    assert w.selectedPacks.len()==1u64 && w.catalogRangeCount==0u64
+    assert pack_visible(cat.packs[0],0u64,w)
+    toggle_pack(mut w,cat,0u64)
+    toggle_pack(mut w,cat,1u64)
+    assert w.selectedPacks.len()==1u64 && w.catalogRangeCount==1u64 && w.catalogDisplayRangeCount==1u64
+    let missing=missing_ranges(cat,w)
+    assert missing.len()==1u64 && missing[0].first==(address_range("198.51.100.128/25") ?? AddressRange { first:0u64,last:0u64 }).first
+    let conflicting=snap.clone()
+    conflicting.routeRecords.push(RouteRecord { range:address_range("192.0.2.0/26") ?? AddressRange { first:0u64,last:0u64 },target:"other" })
+    seed_existing_packs(mut w,cat,conflicting)
+    assert w.installedPacks.len()==0u64 && w.partialPacks.len()==2u64
+    let unknown=snap.clone()
+    unknown.routeMappingKnown=false
+    seed_existing_packs(mut w,cat,unknown)
+    assert w.installedPacks.len()==0u64 && w.partialPacks.len()==0u64
+}
+
+
+test "catalog sorting toggles direction and preserves filter and manual selection" {
+    let cat=RouteCatalog { packs:[
+        ServicePack { id:"Global/A",name:"A",scope:"Global",popular:true,ranges:["192.0.2.0/25","198.51.100.0/24"] },
+        ServicePack { id:"Global/B",name:"B",scope:"Global",popular:true,ranges:["192.0.2.0/24"] },
+        ServicePack { id:"Global/C",name:"C",scope:"Global",popular:true,ranges:["203.0.113.0/25","203.0.113.128/25","198.51.100.0/24"] }
+    ],popularOrder:[2u64,0u64,1u64] }
+    let w=Work { coverageKnown:true,coveredCounts:[1u64,1u64,0u64] }
+    select_catalog_sort(mut w,.Name);let names=visible_pack_indices(cat,w)
+    assert names[0]==0u64 && names[2]==2u64
+    select_catalog_sort(mut w,.Name);let reverse=visible_pack_indices(cat,w)
+    assert reverse[0]==2u64 && reverse[2]==0u64
+    select_catalog_sort(mut w,.Coverage);let coverage=visible_pack_indices(cat,w)
+    assert coverage[0]==1u64 && coverage[1]==0u64 && coverage[2]==2u64
+    select_catalog_sort(mut w,.Missing);let missing=visible_pack_indices(cat,w)
+    assert missing[0]==1u64 && missing[1]==0u64 && missing[2]==2u64
+    toggle_pack(mut w,cat,0u64);w.catalogFilter=.Selected
+    let selected=visible_pack_indices(cat,w)
+    assert selected.len()==1u64 && selected[0]==0u64
+}

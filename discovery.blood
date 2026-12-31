@@ -1,0 +1,160 @@
+namespace cascade
+
+// Only identify the local default gateway. Never authenticate, scan subnets or change settings.
+@derive(Copy, Eq) enum SshState { Pending, Checking, Active, Unavailable, Unknown }
+struct DiscoveryResult { id: u64, name: str = "", address: str = "", ssh: SshState = .Pending }
+
+fn ssh_label(s: SshState) -> str {
+    match s { .Pending => "PENDING", .Checking => "CHECKING", .Active => "ACTIVE", .Unavailable => "CLOSED", .Unknown => "UNKNOWN" }
+}
+
+// The SSH identification is ASCII, but the same read may already include binary KEX data.
+fn ssh_banner_seen(buffer: std.bytes.Bytes) -> bool {
+    let start = 0u64
+    for i in 0u64..buffer.len() {
+        if buffer.byte(i) == 10u8 {
+            if i >= start + 4u64 && buffer.byte(start) == 83u8 && buffer.byte(start + 1u64) == 83u8 && buffer.byte(start + 2u64) == 72u8 && buffer.byte(start + 3u64) == 45u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+fn probe_ssh(address: str, port: u16) -> SshState needs { std.sys.Net, std.sys.Clock } {
+    let ip = std.sys.Ipv4Addr.parse(address) ?? return .Unknown
+    let fd = try {
+        std.sys.Net.connect(.V4 { ip, port }, .Some(std.os.Timespec { sec: 0, nsec: 700000000 }))?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } { if code == std.os.ECONNREFUSED { return .Unavailable } }
+            return .Unknown
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? return .Unknown
+    let response = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 900000000u64 && response.len() < 2048u64 {
+        let available = std.sys.Net.readable(fd) ?? return .Unknown
+        if available > 0u64 {
+            let count = std.sys.Net.recv_upto(fd, mut response, std.num.min<u64>(available, 2048u64-response.len())) ?? return .Unknown
+            if count == 0u64 { break }
+            if ssh_banner_seen(response) { return .Active }
+        } else { std.sys.Clock.sleep(std.time.millis(15)) }
+    }
+    .Unknown
+}
+
+
+fn gateway_text(out: str) -> str {
+    let words = std.text.split_whitespace(out)
+    for i in 0u64..words.len() {
+        if i + 1u64 < words.len() && (words[i] == "gateway:" || words[i] == "via") {
+            return words[i + 1u64].clone()
+        }
+    }
+    if words.len() == 1u64 { return words[0].clone() }
+    ""
+}
+
+fn parse_gateway() -> str needs { std.sys.Process } {
+    let cmd = if std.os.macos() { std.sys.argv_command(["/sbin/route", "-n", "get", "default"]) }
+    else if std.os.linux() { std.sys.argv_command(["ip", "-4", "route", "show", "default"]) }
+    else if std.os.windows() { std.sys.argv_command(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop"]) }
+    else { return "" }
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 1000000000u64)
+    let out = std.sys.Process.run(cmd) ?? std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+    gateway_text(out.stdout)
+}
+
+fn product_name(headers: str) -> str {
+    // Limit to the HTTP header block; no challenge, cookie or raw response is retained.
+    let chunks = std.text.splitn(headers, "\r\n\r\n", 2u64)
+    if chunks.len() == 0u64 { return "" }
+    let brand = ""
+    let model = ""
+    for line in std.text.split(chunks[0], "\r\n") {
+        let pair = std.text.split_once(line, ":") ?? std.text.Pair { before: "", after: "" }
+        let key = std.text.ascii_lower_str(pair.before)
+        let value = std.text.trim(pair.after)
+        if key == "x-ndm-product" { model = move value }
+        else if key == "x-ndm-realm" { brand = move value }
+    }
+    let lower = std.text.ascii_lower_str(brand)
+    if (std.text.starts_with(lower, "keenetic ") || std.text.starts_with(lower, "netcraze ")) && model.len() > 0u64 && brand.len() <= 80u64 {
+        return move brand
+    }
+    ""
+}
+
+fn local_router(ip: std.sys.Ipv4Addr) -> bool {
+    let octets = ip.octets()
+    // Refuse an internet-routable destination or loopback.
+    octets[0] == 10u8 || (octets[0] == 172u8 && octets[1] >= 16u8 && octets[1] <= 31u8) || (octets[0] == 192u8 && octets[1] == 168u8) || (octets[0] == 169u8 && octets[1] == 254u8)
+}
+
+fn panel_url(ip: std.sys.Ipv4Addr) -> str {
+    if !local_router(ip) { return "" }
+    let b = ip.octets()
+    "http://${b[0]}.${b[1]}.${b[2]}.${b[3]}/"
+}
+
+fn open_panel(ip: std.sys.Ipv4Addr) needs { std.sys.Process } {
+    let url = panel_url(ip)
+    if url == "" { return }
+    let gateway = std.sys.Ipv4Addr.parse(parse_gateway()) ?? return
+    if gateway != ip { return }
+    let cmd = if std.os.macos() { std.sys.argv_command(["/usr/bin/open",url]) }
+        else if std.os.linux() { std.sys.argv_command(["xdg-open",url]) }
+        else { return }
+    std.sys.timeout(mut cmd,3000000000u64)
+    let _ = std.sys.Process.run(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+}
+
+fn probe_router(address: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let ip = std.sys.Ipv4Addr.parse(address) ?? return ""
+    if !local_router(ip) { return "" }
+    let fd = std.sys.Net.connect(.V4 { ip, port: 80u16 }, .Some(std.os.Timespec { sec: 0, nsec: 550000000 })) ?? return ""
+    defer std.sys.Net.close_quiet(move fd)
+    let request = "GET /auth HTTP/1.1\r\nHost: $address\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of()) ?? return ""
+    std.sys.Net.set_nonblocking(fd, true) ?? return ""
+    let buffer = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 750000000u64 && buffer.len() < 8192u64 {
+        let available = std.sys.Net.readable(fd) ?? return ""
+        if available > 0u64 {
+            let count = std.sys.Net.recv_upto(fd, mut buffer, std.num.min<u64>(available, 8192u64 - buffer.len())) ?? return ""
+            if count == 0u64 { break }
+            let raw = buffer.to_str() ?? ""
+            if std.text.contains(raw, "\r\n\r\n") { return product_name(raw) }
+        } else { std.sys.Clock.sleep(std.time.millis(15)) }
+    }
+    ""
+}
+
+fn discover(id: u64) -> DiscoveryResult needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let address = parse_gateway()
+    let name = probe_router(address)
+    if name.len() == 0u64 { return DiscoveryResult { id } }
+    DiscoveryResult { id, name, address }
+}
+
+test "gateway and identification" {
+    assert gateway_text("route to: default\n gateway: 192.0.2.1\n") == "192.0.2.1"
+    assert gateway_text("default via 198.51.100.1 dev eth0") == "198.51.100.1"
+    assert product_name("HTTP/1.1 401 Unauthorized\r\nX-Ndm-Product: Giga\r\nX-NDM-Realm: Keenetic Giga\r\n\r\n") == "Keenetic Giga"
+    assert product_name("HTTP/1.1 200 OK\r\n\r\nX-NDM-Realm: Keenetic Giga") == ""
+}
+
+test "SSH banner with binary key exchange" {
+    let bytes = std.bytes.Bytes.new()
+    for b in [83u8,83u8,72u8,45u8,50u8,46u8,48u8,13u8,10u8,0u8,255u8,129u8] { bytes.push_byte(b) }
+    assert ssh_banner_seen(bytes)
+    let partial = std.bytes.Bytes.new()
+    for b in [83u8,83u8,72u8,45u8,50u8] { partial.push_byte(b) }
+    assert !ssh_banner_seen(partial)
+}

@@ -1,0 +1,333 @@
+namespace cascade
+
+// Only these native features belong to Cascade's current VPN workflow.
+// Full catalog membership is retained for dependency and queue checks, not shown.
+struct UpdateComponent {
+    id:str, version:str="", installed:str="", queuedKnown:bool=false, queued:bool=false,
+    depends:Vec<str>=[], invalid:bool=false
+}
+struct UpdateDraft { changed:Vec<str>=[], review:bool=false }
+struct UpdatePlan { valid:bool=false, install:Vec<str>=[], remove:Vec<str>=[], reason:str="" }
+fn vpn_component_ids() -> Vec<str> { ["ssh","wireguard","dns-https","dns-tls"] }
+fn update_feature_label(id:str) -> str {
+    match id { "ssh"=>"SSH-сервер","wireguard"=>"WireGuard VPN","dns-https"=>"DNS-over-HTTPS","dns-tls"=>"DNS-over-TLS",_=>"" }
+}
+fn update_feature_note(id:str) -> str {
+    match id { "ssh"=>"Управление роутером","wireguard"=>"WireGuard и AmneziaWG","dns-https"=>"Защищённые DNS-запросы","dns-tls"=>"Защищённые DNS-запросы",_=>"" }
+}
+fn component_id_valid(id:str) -> bool {
+    if id.len()==0u64 || id.len()>64u64 { return false }
+    for b in std.bytes.of_str(id) { if !(b>=97u8 && b<=122u8 || b>=48u8 && b<=57u8 || b==45u8) { return false } }
+    true
+}
+fn component_version_valid(version:str) -> bool {
+    if version.len()==0u64 || version.len()>64u64 { return false }
+    for b in std.bytes.of_str(version) { if !(b>=48u8 && b<=57u8 || b>=65u8 && b<=90u8 || b>=97u8 && b<=122u8 || b==46u8 || b==45u8 || b==43u8) { return false } }
+    true
+}
+fn update_components(body:str) -> Vec<UpdateComponent> {
+    let parts=Vec.new<UpdateComponent>()
+    let inside=false
+    let current=UpdateComponent { id:"" }
+    for raw in std.text.lines(body) {
+        let line=std.text.trim(raw)
+        if line=="component:" {
+            if inside && current.id!="" { parts.push(move current) }
+            current=UpdateComponent { id:"" };inside=true;continue
+        }
+        if !inside { continue }
+        // Real firmware catalog field names align before column 18; nested
+        // details/scripts are data and are never interpreted as instructions.
+        let indent=0u64
+        for b in std.bytes.of_str(raw) { if b==32u8 || b==9u8 { indent=indent+1u64 } else { break } }
+        if indent>18u64 { continue }
+        let pair=std.text.split_once(line,":") ?? continue
+        let key=std.text.trim(pair.before);let value=std.text.trim(pair.after)
+        if key=="name" {
+            if current.id!="" || !component_id_valid(value) { current.invalid=true }
+            else { current.id=value.clone() }
+        } else if key=="installed" {
+            if current.installed!="" || !component_version_valid(value) { current.invalid=true } else { current.installed=value.clone() }
+        } else if key=="version" {
+            if current.version!="" || !component_version_valid(value) { current.invalid=true } else { current.version=value.clone() }
+        } else if key=="queued" {
+            if current.queuedKnown || (value!="yes" && value!="no") { current.invalid=true }
+            else { current.queuedKnown=true;current.queued=value=="yes" }
+        } else if key=="depend" {
+            for dep in std.text.split(value,",") {
+                let id=std.text.trim(dep)
+                if component_id_valid(id) { current.depends.push(id.clone()) } else { current.invalid=true }
+            }
+        }
+    }
+    if inside && current.id!="" { parts.push(move current) }
+    move parts
+}
+fn component_for(c:Catalog,id:str) -> Option<UpdateComponent> {
+    for part in c.parts { if part.id==id { return .Some(part.clone()) } }
+    .None
+}
+fn draft_changed(d:UpdateDraft,id:str) -> bool {
+    for selected in d.changed { if selected==id { return true } }
+    false
+}
+fn feature_allowed(id:str) -> bool {
+    for feature in vpn_component_ids() { if feature==id { return true } }
+    false
+}
+fn update_catalog_complete(c:Catalog) -> bool {
+    if c.uncertain || c.parts.len()==0u64 { return false }
+    for i in 0u64..c.parts.len() {
+        let p=c.parts[i]
+        if p.invalid || !p.queuedKnown || p.version=="" || p.queued!=(p.installed!="") { return false }
+        for j in i+1u64..c.parts.len() { if c.parts[j].id==p.id { return false } }
+    }
+    true
+}
+fn update_lock(s:Snapshot,id:str) -> str {
+    if !feature_allowed(id) { return "Вне области Cascade" }
+    let part=component_for(s.updateCatalog,id) ?? return "Недоступно"
+    if !update_catalog_complete(s.updateCatalog) { return "Неполный каталог или есть внешние изменения" }
+    if part.installed=="" {
+        for dep in part.depends {
+            let item=component_for(s.updateCatalog,dep) ?? return "Неизвестная зависимость"
+            if item.installed=="" { return "Требуется дополнительный компонент" }
+        }
+        return ""
+    }
+    if id=="ssh" { return "Требуется для Cascade" }
+    if id=="wireguard" && (!inventory_known(s.inventory) || s.vpn>0u64) { return "Есть VPN-подключения" }
+    if (id=="dns-https" || id=="dns-tls") && (!s.auditConfig.known || (id=="dns-https" && s.auditConfig.doh>0u64) || (id=="dns-tls" && s.auditConfig.dot>0u64)) { return "Используется в настройках DNS" }
+    for other in s.updateCatalog.parts {
+        if other.installed=="" { continue }
+        for dep in other.depends { if dep==id { return "Нужен другому компоненту" } }
+    }
+    ""
+}
+fn make_update_plan(s:Snapshot,d:UpdateDraft) -> UpdatePlan {
+    let p=UpdatePlan {}
+    if s.update!=.Idle || (s.availability!=.Available && s.availability!=.Current) || !update_catalog_complete(s.updateCatalog) { p.reason="Каталог неизвестен или очередь уже изменена.";return move p }
+    for id in d.changed {
+        if !feature_allowed(id) || update_lock(s,id)!="" { p.reason="Компонент недоступен для изменения.";return move p }
+        let part=component_for(s.updateCatalog,id) ?? return move p
+        if part.installed=="" { p.install.push(id.clone()) } else { p.remove.push(id.clone()) }
+    }
+    p.valid=s.availability==.Available || p.install.len()>0u64 || p.remove.len()>0u64
+    move p
+}
+fn toggle_update_component(mut s:State,id:str) {
+    if !s.updateOpen || s.updateDraft.review || update_lock(s.device.snapshot,id)!="" { return }
+    for i in 0u64..s.updateDraft.changed.len() {
+        if s.updateDraft.changed[i]==id { let _=s.updateDraft.changed.remove(i) ?? "";return }
+    }
+    s.updateDraft.changed.push(id.clone())
+}
+fn updater_open(mut s:State) {
+    if !can_manage_components(s) { return }
+    s.updateOpen=true;s.updateDraft=UpdateDraft {};s.preparationHelp=false
+}
+fn can_manage_components(s:State) -> bool {
+    s.stage==.Router && inspected(s.device) && s.device.snapshot.update==.Idle && (s.device.snapshot.availability==.Available || s.device.snapshot.availability==.Current)
+}
+// A small schematic, not a decorative app logo. The protected path stays
+// monochrome; red is reserved for the user's desired membership.
+fn update_module_glyph(mut c:ui.canvas.Ctx,id:str) {
+    let light=ui.Color.srgb(202u8,199u8,191u8,0.92)
+    let graphite=ui.Color.srgb(115u8,111u8,105u8,0.90)
+    let st=ui.canvas.StrokeStyle { width:1.0,ink:light,caps:ui.CAP_ROUND }
+    let fine=ui.canvas.StrokeStyle { width:0.8,ink:graphite,caps:ui.CAP_ROUND }
+    if id=="ssh" {
+        glyph_box(mut c,2.0,6.0,43.0,31.0,st)
+        glyph_line(mut c,2.0,13.0,45.0,13.0,fine)
+        for x in [6.0f32,10.0,14.0] { glyph_line(mut c,x,9.5,x+1.0,9.5,st) }
+        glyph_line(mut c,10.0,19.0,15.0,24.0,st);glyph_line(mut c,15.0,24.0,10.0,29.0,st)
+        glyph_line(mut c,20.0,29.0,28.0,29.0,st)
+    } else if id=="wireguard" {
+        glyph_box(mut c,1.0,14.0,10.0,13.0,st);glyph_box(mut c,36.0,14.0,10.0,13.0,st)
+        glyph_line(mut c,11.0,20.5,36.0,20.5,st)
+        c.arc(ui.canvas.Pt.new(23.5,20.5),12.0,0.0,6.283185,fine)
+        c.arc(ui.canvas.Pt.new(23.5,20.5),8.0,0.0,6.283185,st)
+        glyph_line(mut c,20.0,17.0,27.0,24.0,st);glyph_line(mut c,20.0,24.0,27.0,17.0,st)
+        glyph_line(mut c,5.0,19.0,7.0,19.0,fine);glyph_line(mut c,40.0,19.0,42.0,19.0,fine)
+    } else if id=="dns-https" {
+        glyph_box(mut c,2.0,5.0,43.0,32.0,st)
+        glyph_line(mut c,2.0,12.0,45.0,12.0,fine)
+        for x in [6.0f32,10.0,14.0] { glyph_line(mut c,x,9.0,x+1.0,9.0,st) }
+        glyph_line(mut c,8.0,23.0,20.0,23.0,st)
+        glyph_line(mut c,8.0,28.0,16.0,28.0,fine)
+        glyph_box(mut c,27.0,24.0,11.0,9.0,st)
+        c.arc(ui.canvas.Pt.new(32.5,24.0),4.0,3.14159,6.283185,st)
+        glyph_line(mut c,32.5,28.0,32.5,30.0,st)
+    } else {
+        glyph_box(mut c,2.0,15.0,9.0,12.0,st);glyph_box(mut c,36.0,15.0,9.0,12.0,st)
+        glyph_line(mut c,11.0,21.0,14.0,21.0,st);glyph_line(mut c,33.0,21.0,36.0,21.0,st)
+        glyph_box(mut c,14.0,10.0,19.0,23.0,st)
+        glyph_box(mut c,19.0,20.0,9.0,8.0,st)
+        c.arc(ui.canvas.Pt.new(23.5,20.0),3.0,3.14159,6.283185,st)
+        glyph_line(mut c,23.5,23.0,23.5,26.0,fine)
+    }
+}
+fn draw_update_module(s:State,mut v:ui.View<Msg>,id:str,w:f32) {
+    let part=component_for(s.device.snapshot.updateCatalog,id)
+    let installed=if part is .Some(p) {p.installed!=""} else {false}
+    let desired=if draft_changed(s.updateDraft,id) {!installed} else {installed}
+    let locked=update_lock(s.device.snapshot,id)
+    let ink=ui.Color.srgb(238u8,236u8,230u8,1.0);let dim=ui.Color.srgb(151u8,148u8,143u8,1.0)
+    let red=ui.Color.srgb(255u8,66u8,88u8,1.0)
+    let panel=v.style(ui.Style { bg:.Some(ui.Color.srgb(9u8,9u8,9u8,1.0)),border:.Some(ui.Color.srgb(54u8,51u8,48u8,1.0)),border_w:1.0,radius:2.0,pad:ui.Insets.all(12.0) })
+    let label=v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD) })
+    let note=v.style(ui.Style { color:.Some(dim),font:ui.Font.sized(11.0,ui.FACE_MONO) })
+    let active=v.style(ui.Style { color:.Some(red),font:ui.Font.sized(10.0,ui.FACE_MONO) })
+    let faint=v.style(ui.Style { color:.Some(dim),font:ui.Font.sized(10.0,ui.FACE_MONO) })
+    let edge=v.style(ui.Style { bg:.Some(if desired {red} else {ui.Color.srgb(54u8,51u8,48u8,1.0)}) })
+    v.stack("module-$id",ui.Box { w:.Fixed(w),h:.Fixed(124.0) }) { mut v =>
+        v.col("surface",ui.Box { w:.Fixed(w),h:.Fixed(124.0),style:panel,gap:5.0 }) { mut v =>
+            if locked=="" { v.on_click(.ToggleUpdateComponent { id:id.clone() }) }
+            v.row("top",ui.Box { h:.Fixed(42.0),align:.Start,gap:5.0 }) { mut v =>
+                v.canvas("schematic",ui.Size {w:48.0,h:42.0}) { mut c,_ => update_module_glyph(mut c,id) }
+                v.space()
+                v.canvas("choice",ui.Size {w:15.0,h:15.0}) { mut c,_ => catalog_check(mut c,desired) }
+            }
+            v.text("title",update_feature_label(id),label)
+            v.text("sub",update_feature_note(id),note)
+            v.space()
+            v.text("status",if part is .None {"НЕДОСТУПНО"} else if locked!="" && desired {"СОХРАНИТЬ"} else if desired && !installed {"ДОБАВИТЬ"} else if !desired && installed {"УДАЛИТЬ"} else if desired {"УСТАНОВЛЕН"} else {"НЕ УСТАНОВЛЕН"},if desired && locked=="" {active} else {faint})
+        }
+        v.rect("left-edge",ui.Box {w:.Fixed(1.0),h:.Fixed(if desired {36.0} else {16.0}),style:edge})
+    }
+}
+fn draw_updater(s:State,mut v:ui.View<Msg>) {
+    let snap=s.device.snapshot
+    let plan=make_update_plan(snap,s.updateDraft)
+    let ink=ui.Color.srgb(238u8,236u8,230u8,1.0);let dim=ui.Color.srgb(151u8,148u8,143u8,1.0)
+    let red=ui.Color.srgb(255u8,66u8,88u8,1.0);let amber=ui.Color.srgb(215u8,178u8,94u8,1.0)
+    let matte=v.style(ui.Style { color:.Some(dim),font:ui.Font.sized(11.0,ui.FACE_MONO) })
+    let label=v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD) })
+    let version=v.style(ui.Style { color:.Some(ink),font:ui.Font.sized(26.0,ui.FACE_MONO) })
+    let signal=v.style(ui.Style { color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO) })
+    let caution=v.style(ui.Style { color:.Some(amber),font:ui.Font.sized(11.0,ui.FACE_MONO) })
+    let divider=v.style(ui.Style { bg:.Some(ui.Color.srgb(55u8,51u8,48u8,1.0)) })
+    let rule=v.style(ui.Style { bg:.Some(red) })
+    let width=v.width()-64.0
+    v.row("update-layout",ui.Box { w:.Fixed(width),h:.Fill,gap:20.0 }) { mut v =>
+        v.col("firmware",ui.Box { w:.Fixed(270.0),h:.Fill,gap:12.0 }) { mut v =>
+            v.row("section",ui.Box { h:.Fixed(20.0),gap:7.0,align:.Center }) { mut v => v.rect("mark",ui.Box {w:.Fixed(2.0),h:.Fixed(16.0),style:rule});v.text("caption","KEENETICOS / FIRMWARE",matte) }
+            v.rect("rule",ui.Box { h:.Fixed(1.0),style:divider })
+            v.col("current",ui.Box { h:.Fixed(68.0),gap:5.0 }) { mut v => v.text("state","УСТАНОВЛЕНО",matte);v.text("release",display_release(snap.version),version) }
+            v.row("trace",ui.Box { h:.Fixed(22.0),align:.Center,gap:8.0 }) { mut v => v.text("flow","│  ↓",signal);v.text("state",if snap.availability==.Available { "ДОСТУПНА НОВАЯ ВЕРСИЯ" } else { "ТЕКУЩАЯ ВЕРСИЯ" },matte) }
+            v.text("offer",display_release(if snap.offer!="" {snap.offer} else {snap.version}),version)
+            v.text("channel","Канал: ${snap.updateCatalog.channel}",matte)
+            v.rect("plan-line",ui.Box { h:.Fixed(1.0),style:divider })
+            v.text_box("reboot","Обновление и компоненты устанавливаются за один цикл. Роутер перезагрузится.",.Fill,.Hug,matte)
+            v.text("backup","Резервная копия обязательна",caution)
+        }
+        v.rect("vertical",ui.Box { w:.Fixed(1.0),h:.Fill,style:divider })
+        v.col("components",ui.Box { w:.Fill,h:.Fill,gap:4.0 }) { mut v =>
+            v.row("section",ui.Box { h:.Fixed(20.0),gap:7.0,align:.Center }) { mut v => v.rect("mark",ui.Box {w:.Fixed(2.0),h:.Fixed(16.0),style:rule});v.text("caption",if s.updateDraft.review {"ПЛАН ИЗМЕНЕНИЙ"} else {"КОМПОНЕНТЫ / VPN"},matte) }
+            v.rect("rule",ui.Box {h:.Fixed(1.0),style:divider})
+            if s.updateDraft.review {
+                v.text_box("firmware","Прошивка: ${display_release(snap.version)} → ${display_release(if snap.offer!="" {snap.offer} else {snap.version})}",.Fill,.Hug,label)
+                for id in plan.install { v.text("install-$id","+ ${update_feature_label(id)}",signal) }
+                for id in plan.remove { v.text("remove-$id","− ${update_feature_label(id)}",caution) }
+                if plan.install.len()==0u64 && plan.remove.len()==0u64 { v.text("keep","Набор компонентов без изменений",matte) }
+                v.text_box("preserve","Остальные установленные компоненты сохраняются.",.Fill,.Hug,matte)
+                v.text_box("gate","Запись пока заблокирована: не подтверждён автоматический резервный экспорт прошивки и настроек.",.Fill,.Hug,caution)
+            } else {
+                let tileWidth=(width-270.0-1.0-40.0-12.0)/2.0
+                v.row("essential",ui.Box {h:.Fixed(124.0),gap:12.0}) { mut v =>
+                    draw_update_module(s,mut v,"ssh",tileWidth)
+                    draw_update_module(s,mut v,"wireguard",tileWidth)
+                }
+                v.rect("row-gap",ui.Box {h:.Fixed(5.0)})
+                v.row("secure-dns",ui.Box {h:.Fixed(124.0),gap:12.0}) { mut v =>
+                    draw_update_module(s,mut v,"dns-https",tileWidth)
+                    draw_update_module(s,mut v,"dns-tls",tileWidth)
+                }
+                v.text_box("foot","Только компоненты, нужные Cascade. Остальные модули не меняются.",.Fill,.Hug,matte)
+                if plan.reason!="" { v.text_box("blocked",plan.reason,.Fill,.Hug,caution) }
+            }
+        }
+    }
+}
+
+test "update catalogue and draft protect dependencies, installed functions and unrelated queue" {
+    let body="component:\n name: ssh\n installed: 2026.91-6\n version: 2026.91-6\n queued: yes\ncomponent:\n name: wireguard\n installed: 4.9+1.0.20200623-27-1\n version: 4.9+1.0.20200623-28-1\n queued: yes\ncomponent:\n name: dns-https\n version: 2.0-23-1\n queued: no\ncomponent:\n name: dns-tls\n installed: 0.4.0-1\n version: 0.4.0-1\n queued: yes\n"
+    let c=Catalog { parts:update_components(body) }
+    assert update_catalog_complete(c)
+    let snap=Snapshot { updateCatalog:c.clone(),update:.Idle,availability:.Available,vpn:1u64,auditConfig:AuditConfig { known:true,dot:1u64 } }
+    assert update_lock(snap,"ssh")!="" && update_lock(snap,"wireguard")!="" && update_lock(snap,"dns-tls")!="" && update_lock(snap,"dns-https")==""
+    let plan=make_update_plan(snap,UpdateDraft { changed:["dns-https"] })
+    assert plan.valid && plan.install.len()==1u64 && plan.remove.len()==0u64
+    assert !make_update_plan(snap,UpdateDraft { changed:["ssh"] }).valid
+    let plan=make_update_plan(snap,UpdateDraft { changed:["dns-tls"] })
+    assert !plan.valid
+}
+
+// Mutation intent is typed and isolated from ReadCommand. No native UI action
+// currently dispatches it; the backup/recovery contract is a hard prerequisite.
+@derive(Copy, Eq) enum UpdateChannel { Stable, Preview, Draft }
+enum UpdateOperation { SelectChannel { channel:UpdateChannel }, Install { id:str }, Remove { id:str }, PreviewSize, Commit }
+fn update_channel(raw:str) -> Option<UpdateChannel> {
+    match raw { "stable"=>.Some(.Stable),"preview"=>.Some(.Preview),"draft"=>.Some(.Draft),_=>.None }
+}
+fn update_operation_text(op:UpdateOperation) -> Option<str> {
+    match op {
+        .SelectChannel { channel } => .Some(match channel { .Stable=>"components list stable",.Preview=>"components list preview",.Draft=>"components list draft" })
+        .Install { id } => if feature_allowed(id) { .Some("components install $id") } else { .None }
+        .Remove { id } => if feature_allowed(id) && id!="ssh" { .Some("components remove $id") } else { .None }
+        .PreviewSize => .Some("components preview")
+        .Commit => .Some("components commit")
+    }
+}
+fn update_stage_ops(s:Snapshot,d:UpdateDraft) -> Vec<UpdateOperation> {
+    let plan=make_update_plan(s,d)
+    let channel=update_channel(s.updateCatalog.channel) ?? return []
+    if !plan.valid { return [] }
+    let actions:Vec<UpdateOperation>=[.SelectChannel { channel }]
+    for id in plan.install { actions.push(.Install { id:id.clone() }) }
+    for id in plan.remove { actions.push(.Remove { id:id.clone() }) }
+    actions.push(.PreviewSize)
+    move actions
+}
+// Fresh metadata must preserve exact versions, channel, all component IDs and
+// every installed membership. Post-staging only the approved queue may differ.
+fn verify_update_queue(before:Catalog,after:Catalog,d:UpdateDraft,staged:bool) -> bool {
+    if before.uncertain || after.uncertain || !update_catalog_complete(before) ||
+       before.local!=after.local || before.offered!=after.offered || before.channel!=after.channel ||
+       before.localChannel!=after.localChannel || before.parts.len()!=after.parts.len() { return false }
+    for old in before.parts {
+        let next=component_for(after,old.id) ?? return false
+        if next.invalid || !next.queuedKnown || old.version!=next.version || old.installed!=next.installed { return false }
+        let expected=if staged && draft_changed(d,old.id) {!old.queued} else {old.queued}
+        if next.queued!=expected { return false }
+        if old.depends.len()!=next.depends.len() { return false }
+        for dep in old.depends {
+            let found=false
+            for other in next.depends { if dep==other { found=true } }
+            if !found { return false }
+        }
+    }
+    true
+}
+test "firmware staging is typed, excludes unrelated components and rejects any unexpected queue delta" {
+    let c=Catalog { local:"5.02.B.4.0-0",offered:"5.02.C.3.0-0",channel:"draft",localChannel:"draft",parts:[
+        UpdateComponent { id:"ssh",version:"1",installed:"1",queuedKnown:true,queued:true },
+        UpdateComponent { id:"dns-tls",version:"1",queuedKnown:true,queued:false },
+        UpdateComponent { id:"opkg",version:"1",installed:"1",queuedKnown:true,queued:true }
+    ] }
+    let draft=UpdateDraft { changed:["dns-tls"] }
+    let snap=Snapshot { updateCatalog:c.clone(),update:.Idle,availability:.Available }
+    let ops=update_stage_ops(snap,draft)
+    assert ops.len()==3u64 && update_operation_text(ops[0]) is .Some("components list draft")
+    assert update_operation_text(ops[1]) is .Some("components install dns-tls")
+    assert update_operation_text(ops[2]) is .Some("components preview")
+    assert update_operation_text(.Remove { id:"ssh" }) is .None
+    assert update_operation_text(.Install { id:"opkg" }) is .None
+    assert verify_update_queue(c,c,draft,false)
+    let after=c.clone()
+    after.parts[1].queued=true
+    assert verify_update_queue(c,after,draft,true)
+    assert !verify_update_queue(c,after,draft,false)
+    after.parts[2].queued=false
+    assert !verify_update_queue(c,after,draft,true)
+}

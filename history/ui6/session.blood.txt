@@ -1,0 +1,196 @@
+namespace cascade
+
+fn failed(id: u64, fault: Fault) -> AuthResult {
+    let note = match fault {
+        .ModelMismatch => "Проверьте модель роутера."
+        .HostKey => "Ключ SSH не подтверждён."
+        .Credentials => "Проверьте логин и пароль."
+        .Timeout => "Нет ответа от роутера."
+        .Eof => "Связь потеряна. Войдите снова."
+        .Io => "Ошибка связи SSH."
+        .Cancelled => "Вход отменён."
+        .Overflow => "Слишком большой ответ."
+        .Rejected => "Роутер отклонил запрос."
+        .Unexpected | .Boundary | .None => "Ответ CLI не распознан."
+    }
+    AuthResult { id, phase: .Failed, fault, note: move note }
+}
+
+fn cancelled(id: u64, controls: std.sync.Channel<AuthControl>) -> bool {
+    loop {
+        match controls.try_recv() {
+            .Ok(c) => if c.id == id && !c.accept { return true }
+            .Err(.Closed) => return true
+            .Err(.Empty) => return false
+        }
+    }
+}
+
+// One short poll is not the deadline. Zero returned by read_within means EOF.
+fn poll_pty(mut term: pty.Pty, mut chunk: std.bytes.Bytes) -> Fault needs { pty.PtySys, std.os.Libc } {
+    chunk.truncate_zeroize(0u64)
+    let n = try { term.read_within(mut chunk, std.time.millis(120))? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut {
+                if term.is_eof() || term.try_wait() is .Some(_) { return .Eof }
+                return .None
+            }
+            return .Io
+        }
+    }
+    if n == 0u64 || term.is_eof() { return .Eof }
+    .None
+}
+
+fn read_frame(mut term: pty.Pty, mut frame: Frame, id: u64, controls: std.sync.Channel<AuthControl>, limit: u64) -> Fault needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let chunk = std.bytes.Bytes.new()
+    defer chunk.truncate_zeroize(0u64)
+    loop {
+        if cancelled(id, controls) { return .Cancelled }
+        if frame.prompt && frame.escape == .Plain { return .None }
+        if std.sys.Clock.now() - started >= limit { return .Timeout }
+        let status = poll_pty(mut term, mut chunk)
+        if status != .None { return status }
+        let err = feed(mut frame, chunk.view_of())
+        if err != .None { return err }
+    }
+}
+
+fn request(mut term: pty.Pty, cmd: ReadCommand, id: u64, controls: std.sync.Channel<AuthControl>) -> Reply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    let ignored=Proof {}
+    request_proved(mut term,cmd,id,controls,mut ignored,"")
+}
+
+fn request_proved(mut term: pty.Pty, cmd: ReadCommand, id: u64, controls: std.sync.Channel<AuthControl>,mut proof:Proof,target:str) -> Reply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    if cancelled(id, controls) { return .Failure { fault: .Cancelled } }
+    let line = command_text(cmd)
+    term.write_all("$line\r") ?? return .Failure { fault: .Io }
+    let frame = Frame { routesOnly: cmd == .Routes }
+    defer frame.data.truncate_zeroize(0u64)
+    let err = read_frame(mut term, mut frame, id, controls, 12000000000u64)
+    if err != .None { return .Failure { fault: err } }
+    if cmd==.AuditDns || cmd==.AuditDefault {runtime_proof(mut proof,cmd,frame.data.to_str() ?? "",target)}
+    decode(cmd, frame)
+}
+
+fn inspect_session(mut term: pty.Pty, initial: [u8], realm: str, home:str, id: u64, identity: Identity, replies: std.sync.Channel<AuthResult>, controls: std.sync.Channel<AuthControl>,mut job:AuthJob) -> AuthResult needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs,std.sys.Random } {
+    if identity == .Unverified { return failed(id, .HostKey) }
+    let ready = Frame {}
+    let err = feed(mut ready, initial)
+    if err != .None { return failed(id, err) }
+    err = read_frame(mut term, mut ready, id, controls, 10000000000u64)
+    ready.data.truncate_zeroize(0u64)
+    if err != .None { return failed(id, err) }
+    let reviewed=0u64;let lastScan=0u64;let lastSwap=0u64;let history=SwapHistory {};let first=SetupHistory {}
+    let snapshot = Snapshot {}
+    let retry=job.resume is .Some(_)
+    if !retry && replies.try_send(AuthResult { id, phase: .Verified, identity }) is .Err(_) { return failed(id,.Cancelled) }
+    let queue: [ReadCommand; 5] = [.Version, .Interfaces, .Components, .List, .Routes]
+    for cmd in queue {
+        match request(mut term, cmd, id, controls) {
+            .Version { value, model, wireguard } => {
+                if !matches_model(realm, model) { return failed_command(id,cmd,.ModelMismatch) }
+                snapshot.version = move value
+                snapshot.model = move model
+                snapshot.wgComponent = wireguard == .Listed
+                snapshot.wireguard = wireguard
+            }
+            .Interfaces { count, vpn, wg, inventory } => {
+                snapshot.inventory = move inventory
+                snapshot.interfaces = count
+                snapshot.vpn = vpn
+                snapshot.wgInterface = wg
+                if wg { snapshot.wireguard = .Listed }
+            }
+            .Routes { scan } => {
+                if scan.model && scan.version && scan.ended && !scan.invalid {
+                    snapshot.stamp=scan.swap.stamp;snapshot.auditConfig=scan.audit.clone();snapshot.auditConfig.known=true
+                    snapshot.routes = scan.count
+                    snapshot.routeState = .Counted
+                    snapshot.routeMappingKnown = !scan.mappingUnknown && scan.records.len()==scan.count
+                    if snapshot.routeMappingKnown { snapshot.routeRecords = move scan.records }
+                } else { snapshot.routeState = .Unknown }
+            }
+            .Catalog { data } => assess_catalog(mut snapshot,data)
+            .Components { state } => snapshot.update = state
+            .AuditDns { .. } | .AuditIPv6 { .. } | .AuditDefault { .. } => return failed_command(id,cmd,.Unexpected)
+            .Failure { fault } => return failed_command(id,cmd,fault)
+        }
+        if !retry && cmd != .Routes && replies.try_send(AuthResult { id, phase: .Verified, identity, snapshot: snapshot.clone() }) is .Err(_) { return failed(id,.Cancelled) }
+    }
+    if cancelled(id, controls) { return failed(id, .Cancelled) }
+    if term.try_wait() is .Some(_) { return failed(id, .Eof) }
+    if job.resume.clone() is .Some(c) {
+        if identity!=.KnownHost || !reboot_matches(job.prior,snapshot,["wireguard"]) {return failed(id,.Unexpected)}
+        let draft=c.setup ?? return failed(id,.Unexpected)
+        if !draft.install || c.undo || !c.apply || !same_stamp(draft.base,snapshot.stamp) {return failed(id,.Unexpected)}
+        draft.install=false
+        lastSwap=c.serial
+        job.resume=.None
+        let ready=swap_finish(c,.Preparing,snapshot,identity)
+        ready.prep=PrepProgress {phase:.Complete}
+        if replies.try_send(move ready) is .Err(_) {return failed(id,.Cancelled)}
+        let resumed=execute_setup(mut term,mut snapshot,mut first,c,draft,identity,replies,controls,home)
+        if resumed.phase==.Failed {return move resumed}
+        if replies.try_send(move resumed) is .Err(_) {return failed(id,.Cancelled)}
+    } else {
+        if !job.saved && job.pin!="" && snapshot.model!="" && snapshot.version!="" && inventory_known(snapshot.inventory) {
+            job.saved=remember_router(job)
+        }
+        // If storage is unavailable, the current installation can still finish.
+        if job.saved || snapshot.vpn!=0u64 || (!setup_component(snapshot) && !prep_plan(snapshot).allowed) {job.secret.truncate_zeroize(0u64)}
+        if replies.try_send(AuthResult { id, phase: .Verified, identity, snapshot: snapshot.clone() }) is .Err(_) { return failed(id, .Cancelled) }
+    }
+    let chunk = std.bytes.Bytes.new()
+    defer chunk.truncate_zeroize(0u64)
+    loop {
+        match controls.try_recv() {
+            .Ok(c) => if c.id==id {
+                if !c.accept { return failed(id,.Cancelled) }
+                if c.serial>0u64 {
+                    if c.serial<=lastSwap || c.auditSerial!=0u64 {continue}
+                    lastSwap=c.serial;reviewed=0u64
+                    let outcome=if c.setup is .Some(draft) {
+                        execute_setup(mut term,mut snapshot,mut first,c,draft,identity,replies,controls,home)
+                    } else {execute_swap(mut term,mut snapshot,mut history,c,identity,replies,controls,home)}
+                    if outcome.componentPending {job.resume=.Some(c.clone());job.prior=snapshot.clone()}
+                    if outcome.phase==.Failed {return move outcome}
+                    if replies.try_send(move outcome) is .Err(_) {return failed(id,.Cancelled)}
+                } else if c.auditSerial>0u64 {
+                    if c.apply {
+                        if c.auditSerial!=reviewed {continue}
+                        reviewed=0u64
+                        let outcome=execute_repairs(mut term,mut snapshot,c,identity,replies,controls,home)
+                        if outcome.phase==.Failed {return move outcome}
+                        if replies.try_send(move outcome) is .Err(_) {return failed(id,.Cancelled)}
+                    } else if c.auditSerial>lastScan {
+                        lastScan=c.auditSerial
+                        let fault=refresh_audit(mut term,mut snapshot,id,controls)
+                        if fault!=.None {return failed(id,fault)}
+                        if !matches_model(realm,snapshot.model) {return failed(id,.ModelMismatch)}
+                        reviewed=c.auditSerial
+                        if replies.try_send(AuthResult { id,phase:.Verified,identity,snapshot:snapshot.clone(),auditSerial:c.auditSerial }) is .Err(_) { return failed(id,.Cancelled) }
+                    }
+                }
+            }
+            .Err(.Closed) => return failed(id,.Cancelled)
+            .Err(.Empty) => {}
+        }
+        let status=poll_pty(mut term,mut chunk)
+        if status!=.None { return failed(id,status) }
+    }
+}
+
+fn ssh_failure(lower: str) -> Fault {
+    if std.text.contains(lower, "remote host identification has changed") || std.text.contains(lower, "host key verification failed") ||
+        std.text.contains(lower, "revoked host key") || std.text.contains(lower, "host key revoked") { return .HostKey }
+    if std.text.contains(lower, "permission denied") || std.text.contains(lower, "authentication failed") { return .Credentials }
+    .None
+}
+
+fn failed_command(id: u64, cmd: ReadCommand, fault: Fault) -> AuthResult {
+    let result = failed(id,fault)
+    result.failedCommand = .Some(cmd)
+    move result
+}

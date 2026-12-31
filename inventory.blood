@@ -1,0 +1,135 @@
+namespace cascade
+
+@derive(Copy, Eq) enum RouteEvidence { Pending, Unknown, Counted }
+@derive(Copy, Eq) enum RouteMode { Unknown, Auto, Manual }
+struct RouteRecord { range:AddressRange, target:str, mode:RouteMode = .Unknown }
+struct RouteScan {
+    audit:AuditConfig = AuditConfig {},
+    model: bool = false, version: bool = false, ended: bool = false,
+    invalid: bool = false, count: u64 = 0u64, mappingUnknown:bool = false, records:Vec<RouteRecord> = []
+}
+
+fn begins(bytes: [u8], prefix: [u8]) -> bool {
+    bytes.len() >= prefix.len() && std.bytes.cmp(bytes[..prefix.len()],prefix) is .Equal
+}
+
+// A dotted mask is accepted only if it is contiguous. A gateway IPv4 token
+// is not guessed to be a mask. Prefix zero is handled by the default route skip.
+fn route_mask_prefix(raw:str) -> Option<u16> {
+    let mask = std.sys.Ipv4Addr.parse(raw) ?? return .None
+    let bytes = mask.octets()
+    let prefix = 0u16
+    let tail = false
+    for bit in 0u64..32u64 {
+        let set = (bytes[bit/8u64] & (128u8 >> (bit%8u64).to_u8())) != 0u8
+        if set && tail { return .None }
+        if set { prefix = prefix+1u16 } else { tail = true }
+    }
+    if prefix==0u16 { .None } else { .Some(prefix) }
+}
+
+fn route_is_ip(raw:str) -> bool { let _ = std.sys.Ipv4Addr.parse(raw) ?? return false; true }
+
+fn route_record(parts:Vec<str>) -> Option<RouteRecord> {
+    if parts.len() < 4u64 { return .None }
+    let raw = parts[2]
+    let fields = std.text.split(raw,"/")
+    if fields.len() > 2u64 { return .None }
+    let at = 3u64
+    let cidr = raw.clone()
+    if fields.len()==1u64 {
+        if route_mask_prefix(parts[3]) is .Some(bits) && parts.len()>=5u64 {
+            cidr = "${raw}/$bits"
+            at = 4u64
+        } else {
+            // An unrecognized IP next-hop record cannot prove interface ownership.
+            if route_is_ip(parts[3]) { return .None }
+            cidr = "${raw}/32"
+        }
+    }
+    if at>=parts.len() { return .None }
+    let network = address_range(cidr) ?? return .None
+    let name = parts[at]
+    if name=="" || name=="auto" || route_is_ip(name) { return .None }
+    let target = if wg_id(name) { std.text.ascii_lower_str(name) } else { "other" }
+    let mode=if parts.len()==at+1u64 { RouteMode.Manual } else if parts.len()==at+2u64 && parts[at+1u64]=="auto" { RouteMode.Auto } else { RouteMode.Unknown }
+    .Some(RouteRecord { range:network,target,mode })
+}
+
+// Only the ip route command is decoded into text. All other lines stay in the
+// bounded zeroized byte buffer. Headers and footer distinguish denial/truncation.
+fn route_line(mut scan: RouteScan, line: [u8]) {
+    if line.len() == 0u64 { return }
+    scan.ended = line.len() == 1u64 && line[0] == 33u8
+    if begins(line,"! $$$$$$ Model:") { scan.model = true }
+    if begins(line,"! $$$$$$ Version:") { scan.version = true }
+    if begins(line,"%") || begins(line,"Command::") || begins(line,"--More") { scan.invalid = true }
+    audit_config_line(mut scan.audit,line)
+    if !begins(line,"ip route ") { return }
+    let text = std.bytes.to_str(line) ?? { scan.invalid = true; return }
+    let parts = std.text.split_whitespace(text)
+    if parts.len() < 4u64 { scan.invalid = true; return }
+    let dest = parts[2].clone()
+    if dest == "default" || dest == "0.0.0.0/0" || (dest == "0.0.0.0" && parts[3] == "0.0.0.0") { return }
+    let fields = std.text.split(dest,"/")
+    if fields.len() > 2u64 { scan.invalid = true; return }
+    let _ = std.sys.Ipv4Addr.parse(fields[0]) ?? { scan.invalid = true; return }
+    if fields.len() == 2u64 {
+        let n = std.num.parse_u16(fields[1]) ?? { scan.invalid = true; return }
+        if n == 0u16 || n > 32u16 { scan.invalid = true; return }
+    }
+    scan.count = scan.count + 1u64
+    if route_record(parts) is .Some(r) { scan.records.push(move r) } else { scan.mappingUnknown = true }
+}
+
+struct Inventory {
+    targets: Vec<str> = [], records: u64 = 0u64, typed: u64 = 0u64, uncertain: bool = false,
+    current: str = "", hasType: bool = false
+}
+
+fn wg_id(id: str) -> bool {
+    let n = std.text.strip_prefix(std.text.ascii_lower_str(id),"wireguard") ?? return false
+    let index = std.num.parse_u16(n) ?? return false
+    n == "$index"
+}
+
+fn observe_interface(mut inv: Inventory, key: str, value: str) {
+    if key == "id" {
+        inv.records = inv.records + 1u64
+        inv.current = value.clone()
+        inv.hasType = false
+    } else if key == "type" && (inv.current == "" || inv.hasType) {
+        if std.text.ascii_lower_str(value) == "wireguard" { inv.uncertain = true }
+    } else if key == "type" {
+        inv.hasType = true
+        inv.typed = inv.typed + 1u64
+        let wg = std.text.ascii_lower_str(value) == "wireguard"
+        if wg != wg_id(inv.current) { inv.uncertain = true; return }
+        if wg {
+            for id in inv.targets { if id == inv.current { inv.uncertain = true; return } }
+            inv.targets.push(inv.current.clone())
+        }
+    }
+}
+
+fn inventory_known(inv: Inventory) -> bool {
+    !inv.uncertain && inv.records > 0u64 && inv.typed == inv.records
+}
+
+fn route_label(snap: Snapshot) -> str {
+    match snap.routeState { .Counted => "${snap.routes} FOUND", .Pending => "CHECKING", .Unknown => "UNKNOWN" }
+}
+
+test "route inventory retains only normalized destination and verified interface" {
+    let scan=RouteScan {}
+    route_line(mut scan,"ip route 192.0.2.0 255.255.255.0 Wireguard1 auto")
+    route_line(mut scan,"ip route 198.51.100.5 Wireguard2")
+    route_line(mut scan,"ip route 203.0.113.0/24 ISP auto")
+    route_line(mut scan,"ip route 0.0.0.0/0 ISP")
+    assert scan.count==3u64 && scan.records.len()==3u64 && !scan.mappingUnknown
+    assert scan.records[0].target=="wireguard1" && scan.records[0].range.last-scan.records[0].range.first==255u64
+    assert scan.records[1].target=="wireguard2" && scan.records[1].range.first==scan.records[1].range.last
+    assert scan.records[2].target=="other"
+    route_line(mut scan,"ip route 192.0.2.1 192.0.2.2 auto")
+    assert scan.mappingUnknown
+}

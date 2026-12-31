@@ -1,0 +1,47 @@
+namespace cascade
+
+// Offline reconstruction. No transport capabilities and no automatic install.
+@derive(Copy, Eq) enum LegacyEvidence { Unknown, SshListed, Missing }
+@derive(Copy, Eq) enum Activation { Inspect, RequestConsent, Backup, VerifyBackup, Components, Restart, VerifyAccess, Login, Stopped }
+struct WebResult {
+    state:LegacyEvidence=.Unknown,update:UpdateState=.Unknown,
+    sshEnabled:Option<bool>=.None,sshScope:str="",sshPort:u16=0u16
+}
+fn web_ssh_port(r:WebResult) -> u16 {
+    if r.state==.SshListed && r.update==.Idle && r.sshEnabled is .Some(true) && r.sshScope=="private" {return r.sshPort}
+    0u16
+}
+
+fn replay_activation(stage:Activation,r:WebResult,confirmed:bool,sameDevice:bool,active:bool) -> Activation {
+    if !sameDevice {return .Stopped}
+    if stage==.Inspect || stage==.VerifyAccess {
+        if web_ssh_port(r)!=0u16 && active {return .Login}
+        if stage==.Inspect && r.update==.Idle && (r.state==.Missing ||
+            (r.state==.SshListed && r.sshEnabled is .Some(false) && r.sshScope=="private")) {return .RequestConsent}
+        return .Stopped
+    }
+    if !confirmed {return .Stopped}
+    match stage {
+        .RequestConsent=>.Backup, .Backup=>.VerifyBackup, .VerifyBackup=>.Components,
+        .Components=>.Restart, .Restart=>.VerifyAccess, _=>.Stopped
+    }
+}
+
+test "legacy activation offline consent reboot and LAN verification" {
+    let absent=WebResult {state:.Missing,update:.Idle}
+    let ready=WebResult {state:.SshListed,update:.Idle,sshEnabled:.Some(true),sshScope:"private",sshPort:2222u16}
+    assert replay_activation(.Inspect,WebResult {},false,true,false)==.Stopped
+    assert replay_activation(.Inspect,ready,false,true,true)==.Login
+    let stage=replay_activation(.Inspect,absent,false,true,false)
+    assert stage==.RequestConsent
+    assert replay_activation(stage,absent,false,true,false)==.Stopped
+    for next in [Activation.Backup,Activation.VerifyBackup,Activation.Components,Activation.Restart,Activation.VerifyAccess] {
+        stage=replay_activation(stage,absent,true,true,false)
+        assert stage==next
+    }
+    assert replay_activation(stage,ready,true,false,true)==.Stopped
+    assert replay_activation(stage,ready,true,true,false)==.Stopped
+    assert replay_activation(stage,ready,true,true,true)==.Login
+    ready.sshScope="public"
+    assert replay_activation(stage,ready,true,true,true)==.Stopped
+}
