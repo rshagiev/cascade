@@ -1,0 +1,562 @@
+namespace cascade
+
+// File browser retains names and paths only. The profile's contents are never printed or displayed.
+@derive(Copy, Eq) enum ProfileSort { Name, Modified }
+struct BrowserItem { name: str, kind: std.sys.FileKind, modified: std.time.Timestamp, date: str }
+struct ProfilePicker {
+    digest:[u8;32]=std.crypto.sha256("none")
+    evidence:FileEvidence=FileEvidence {}
+    pending: Option<ProfileAction> = .None
+    inputPath: str = ""
+    kind: ProfileKind = .Unselected
+    home: str = ""
+    configDir:str="", downloads:str="", desktop:str="", documents:str=""
+    directory: str = ""
+    entries: Vec<BrowserItem> = []
+    past: Vec<str> = []
+    future: Vec<str> = []
+    sort: ProfileSort = .Modified
+    descending: bool = true
+    opened: bool = false
+    selectedPath: str = ""
+    selectedName: str = ""
+    selectedDate: str = ""
+    error: str = ""
+}
+
+fn is_conf(name: str) -> bool { std.text.ends_with(std.text.ascii_lower_str(name), ".conf") }
+
+fn profile_shape(text: str) -> bool {
+    let interface = false
+    let peer = false
+    let privateKey = false
+    let publicKey = false
+    for raw in std.text.lines(text) {
+        let line = std.text.trim(raw)
+        if line == "[Interface]" { interface = true }
+        else if line == "[Peer]" { peer = true }
+        else {
+            let kv = std.text.split_once(line, "=") ?? std.text.Pair { before: "", after: "" }
+            let key = std.text.trim(kv.before)
+            let value = std.text.trim(kv.after)
+            if value.len() > 0u64 && key == "PrivateKey" { privateKey = true }
+            if value.len() > 0u64 && key == "PublicKey" { publicKey = true }
+        }
+    }
+    interface && peer && privateKey && publicKey
+}
+
+fn sort_profiles(mut p: ProfilePicker) {
+    let order = p.sort
+    let desc = p.descending
+    p.entries.sort_by { a, b =>
+        if a.kind == .Dir && b.kind != .Dir { .Less }
+        else if a.kind != .Dir && b.kind == .Dir { .Greater }
+        else {
+            let comparison = if order == .Modified { a.modified.cmp(b.modified) } else { std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)) }
+            if comparison == .Equal { a.name.cmp(b.name) }
+            else if desc { if comparison == .Less { .Greater } else { .Less } }
+            else { comparison }
+        }
+    }
+}
+
+fn profile_dir(mut p: ProfilePicker, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.list(path) ?? {
+        p.error = "Не удалось открыть папку."
+        return false
+    }
+    let entries: Vec<BrowserItem> = []
+    for item in raw {
+        if !item.hidden && !std.text.starts_with(item.name, ".") && (item.kind == .Dir || (item.kind == .File && is_conf(item.name))) {
+            let info = std.sys.Fs.stat(std.path.join(path, item.name)) ?? continue
+            let modified = info.modified
+            let date = std.time.format_civil(std.time.local(modified) ?? std.time.utc(modified), "%d.%m.%Y %H:%M")
+            entries.push(BrowserItem { name: item.name.clone(), kind: item.kind, modified, date })
+        }
+    }
+    p.entries = move entries
+    if p.directory != path {
+        p.kind = .Unselected
+        p.selectedPath = ""
+        p.selectedName = ""
+        p.selectedDate = ""
+    }
+    p.directory = path.clone()
+    p.error = ""
+    p.opened = true
+    sort_profiles(mut p)
+    true
+}
+
+fn navigate(mut p: ProfilePicker, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let previous = p.directory.clone()
+    if profile_dir(mut p, path) && previous.len() > 0u64 && previous != path {
+        p.past.push(move previous)
+        p.future = []
+    }
+}
+fn navigate_back(mut p: ProfilePicker) needs { std.sys.Fs, std.sys.Clock } {
+    let target = p.past.pop() ?? return
+    let previous = p.directory.clone()
+    if profile_dir(mut p, target) { p.future.push(move previous) } else { p.past.push(move target) }
+}
+fn navigate_forward(mut p: ProfilePicker) needs { std.sys.Fs, std.sys.Clock } {
+    let target = p.future.pop() ?? return
+    let previous = p.directory.clone()
+    if profile_dir(mut p, target) { p.past.push(move previous) } else { p.future.push(move target) }
+}
+// Treat user-dirs.dirs as data. Accept absolute paths or a literal HOME prefix.
+fn profile_place(config:str,key:str,home:str,defaultName:str) -> str {
+    let dollar="$";let literal="${dollar}HOME/"
+    for raw in std.text.lines(config) {
+        let pair=std.text.split_once(std.text.trim(raw),"=") ?? continue
+        if std.text.trim(pair.before)!=key {continue}
+        let quoted=std.text.strip_prefix(std.text.trim(pair.after),"\"") ?? continue
+        let value=std.text.strip_suffix(quoted,"\"") ?? continue
+        if value=="${dollar}HOME" || value==literal {return home.clone()}
+        if std.text.starts_with(value,literal) {
+            let tail=std.text.strip_prefix(value,literal) ?? continue
+            return std.path.join(home,tail)
+        }
+        if std.path.is_abs(value) {return move value}
+    }
+    std.path.join(home,defaultName)
+}
+fn profile_places(mut p:ProfilePicker) needs {std.sys.Fs} {
+    let config=""
+    if std.os.linux() && p.configDir!="" {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(p.configDir,"user-dirs.dirs"),65536u64)) is .Ok(bytes) {
+            config=bytes.to_str() ?? ""
+        }
+    }
+    p.downloads=profile_place(config,"XDG_DOWNLOAD_DIR",p.home,"Downloads")
+    p.desktop=profile_place(config,"XDG_DESKTOP_DIR",p.home,"Desktop")
+    p.documents=profile_place(config,"XDG_DOCUMENTS_DIR",p.home,"Documents")
+    if !(std.sys.Fs.exists(p.downloads) ?? false) {p.downloads=""}
+    if !(std.sys.Fs.exists(p.desktop) ?? false) {p.desktop=""}
+    if !(std.sys.Fs.exists(p.documents) ?? false) {p.documents=""}
+}
+
+fn browse_profile(mut p: ProfilePicker) needs { std.sys.Fs, std.sys.Clock } {
+    p.opened = true
+    profile_places(mut p)
+    if p.directory.len() > 0u64 && profile_dir(mut p, p.directory.clone()) {return}
+    if p.downloads=="" || !profile_dir(mut p,p.downloads.clone()) { let _ = profile_dir(mut p, p.home.clone()) }
+}
+
+fn choose_profile(mut p: ProfilePicker, index: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if index >= p.entries.len() { return }
+    let entry = p.entries[index].clone()
+    let path = std.path.join(p.directory, entry.name)
+    if entry.kind == .Dir { navigate(mut p, path); return }
+    if entry.kind != .File || !is_conf(entry.name) { return }
+    read_profile(mut p,path)
+}
+
+// One validation path for the system chooser and the embedded browser.
+fn read_profile(mut p:ProfilePicker,path:str) needs {std.sys.Fs,std.sys.Clock} {
+    let name=std.path.file_name(path) ?? ""
+    p.evidence=FileEvidence {};p.kind=.Unselected;p.selectedPath="";p.selectedName="";p.selectedDate=""
+    if !std.path.is_abs(path) || !is_conf(name) || name.len()<=5u64 {
+        p.error="Выберите файл с расширением .conf."
+        return
+    }
+    let buffer = std.sys.Fs.read_regular_bounded_nofollow(path, 512000u64) ?? {
+        p.error = "Не удалось прочитать файл .conf."
+        return
+    }
+    let contents = buffer.to_str() ?? ""
+    let valid = profile_shape(contents)
+    if valid { p.digest=std.crypto.sha256(buffer.view_of());p.evidence=inspect_replacement_file(contents);p.evidence.compilable=profile_commands(contents,"Wireguard0") is .Some(_);p.kind=if p.evidence.asc {.Amnezia} else {profile_kind(contents)} }
+    buffer.truncate_zeroize(0u64)
+    if !valid {
+        p.error = "В файле нет профиля WireGuard / AmneziaWG."
+        return
+    }
+    p.selectedPath = path.clone()
+    p.selectedName = move name
+    if (try std.sys.Fs.stat(path)) is .Ok(info) {
+        p.selectedDate=std.time.format_civil(std.time.local(info.modified) ?? std.time.utc(info.modified),"%d.%m.%Y %H:%M")
+    }
+    p.opened=false
+    p.error = ""
+}
+
+fn document_icon(mut c: ui.canvas.Ctx, selected: bool) {
+    let ink = ui.Color.srgb(198u8, 193u8, 184u8, 1.0)
+    let dark = ui.Color.srgb(77u8, 73u8, 69u8, 1.0)
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let edge = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    let hatch = ui.canvas.StrokeStyle { width: 0.8, ink: dark, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(12.0, 7.0), ui.canvas.Pt.new(42.0, 7.0), edge)
+    c.line(ui.canvas.Pt.new(42.0, 7.0), ui.canvas.Pt.new(57.0, 22.0), edge)
+    c.line(ui.canvas.Pt.new(57.0, 22.0), ui.canvas.Pt.new(57.0, 65.0), edge)
+    c.line(ui.canvas.Pt.new(57.0, 65.0), ui.canvas.Pt.new(12.0, 65.0), edge)
+    c.line(ui.canvas.Pt.new(12.0, 65.0), ui.canvas.Pt.new(12.0, 7.0), edge)
+    c.line(ui.canvas.Pt.new(42.0, 7.0), ui.canvas.Pt.new(42.0, 22.0), edge)
+    c.line(ui.canvas.Pt.new(42.0, 22.0), ui.canvas.Pt.new(57.0, 22.0), edge)
+    for i in 0u64..5u64 {
+        let y = 28.0 + i.to_f32() * 6.0
+        c.line(ui.canvas.Pt.new(20.0, y), ui.canvas.Pt.new(if i == 3u64 { 39.0 } else { 49.0 }, y), hatch)
+    }
+    let accent = ui.canvas.StrokeStyle { width: 2.0, ink: red, caps: ui.CAP_ROUND }
+    if selected {
+        c.line(ui.canvas.Pt.new(45.0, 55.0), ui.canvas.Pt.new(52.0, 62.0), accent)
+        c.line(ui.canvas.Pt.new(52.0, 62.0), ui.canvas.Pt.new(67.0, 46.0), accent)
+    } else {
+        c.line(ui.canvas.Pt.new(45.0, 55.0), ui.canvas.Pt.new(67.0, 55.0), accent)
+        c.line(ui.canvas.Pt.new(56.0, 44.0), ui.canvas.Pt.new(56.0, 66.0), accent)
+    }
+}
+
+fn draw_profile_browser(p: ProfilePicker, busy: bool, mut v: ui.View<Msg>) {
+    let ink = ui.Color.srgb(238u8, 236u8, 230u8, 1.0)
+    let dim = ui.Color.srgb(151u8, 148u8, 143u8, 1.0)
+    let border = ui.Color.srgb(55u8, 51u8, 48u8, 1.0)
+    let surface = ui.Color.srgb(16u8, 15u8, 15u8, 1.0)
+    let hover = ui.Color.srgb(34u8, 33u8, 32u8, 1.0)
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let mutedRed = ui.Color.srgb(42u8, 25u8, 28u8, 1.0)
+    let nameStyle = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    let label = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let small = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let accent = v.style(ui.Style { color: .Some(red), font: ui.Font.sized(11.0, ui.FACE_MONO) })
+    let separator = v.style(ui.Style { bg: .Some(border) })
+    let rowStyle = v.style(ui.Style { hover_bg: .Some(hover), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    let selectedRow = v.style(ui.Style { bg: .Some(mutedRed), border: .Some(red), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    let button = v.style(ui.Style { bg: .Some(surface), hover_bg: .Some(hover), border: .Some(border), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let side = v.style(ui.Style { bg: .Some(surface), pad: ui.Insets.all(10.0), clip_children: true })
+    let panel = v.style(ui.Style { pad: ui.Insets.all(10.0), clip_children: true })
+    let clipName=v.style(ui.Style {clip_children:true})
+    let selected = p.selectedName.len() > 0u64
+    v.row("file-browser", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("favorites", ui.Box { w: .Fixed(154.0), h: .Fill, gap: 6.0, style: side }) { mut v =>
+            v.text("fav", "ИЗБРАННОЕ", small)
+            v.rect("spacer", ui.Box { h: .Fixed(5.0) })
+            if p.downloads!="" && p.downloads!=p.home {
+                v.row("downloads", ui.Box { h: .Fixed(32.0), style: if p.directory == p.downloads { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.ProfileDownloads); v.text("icon", "↓", if p.directory==p.downloads {accent}else{small}); v.text("name", "Загрузки", label)
+                }
+            }
+            if p.desktop!="" && p.desktop!=p.home {
+                v.row("desktop", ui.Box { h: .Fixed(32.0), style: if p.directory == p.desktop { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.ProfileDesktop); v.text("icon", "▣", small); v.text("name", "Рабочий стол", label)
+                }
+            }
+            if p.documents!="" && p.documents!=p.home {
+                v.row("documents", ui.Box { h: .Fixed(32.0), style: if p.directory == p.documents { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                    v.on_click(.ProfileDocuments); v.text("icon", "◇", small); v.text("name", "Документы", label)
+                }
+            }
+            v.row("home", ui.Box { h: .Fixed(32.0), style: if p.directory == p.home { selectedRow } else { rowStyle }, align: .Center, gap: 7.0 }) { mut v =>
+                v.on_click(.ProfileHome); v.text("icon", "⌂", small); v.text("name", "Домой", label)
+            }
+        }
+        v.rect("split-left", ui.Box { w: .Fixed(1.0), h: .Fill, style: separator })
+        v.col("directory", ui.Box { h: .Fill, gap: 6.0, style: panel }) { mut v =>
+            v.row("history", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center }) { mut v =>
+                v.row("back", ui.Box { w:.Fixed(28.0),h:.Fixed(26.0),justify:.Center,style: button, align: .Center }) { mut v => if p.past.len()>0u64 && !busy { v.on_click(.ProfileHistoryBack) }; v.text("label", "‹", if p.past.len()>0u64 { label } else { small }) }
+                v.row("forward", ui.Box { w:.Fixed(28.0),h:.Fixed(26.0),justify:.Center,style: button, align: .Center }) { mut v => if p.future.len()>0u64 && !busy { v.on_click(.ProfileHistoryForward) }; v.text("label", "›", if p.future.len()>0u64 { label } else { small }) }
+                v.row("up", ui.Box { w:.Fixed(28.0),h:.Fixed(26.0),justify:.Center,style: button, align: .Center }) { mut v => if !busy {v.on_click(.ProfileUp)}; v.text("label", "↑", label) }
+                v.text_box("crumb",if busy {"Загрузка…"} else {profile_folder(p)},.Fill,.Fixed(20.0),nameStyle)
+            }
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: separator })
+            v.row("columns", ui.Box { h: .Fixed(26.0), align: .Center, gap: 5.0 }) { mut v =>
+                v.row("name-sort", ui.Box { style: button, align: .Center }) { mut v => v.on_click(.ProfileSortName); v.text("label", if p.sort == .Name { if p.descending { "Имя  ↓" } else { "Имя  ↑" } } else { "Имя" }, if p.sort == .Name { accent } else { small }) }
+                v.row("date-sort", ui.Box { w: .Fixed(132.0), style: button, align: .Center }) { mut v => v.on_click(.ProfileSortDate); v.text("label", if p.sort == .Modified { if p.descending { "Изменён  ↓" } else { "Изменён  ↑" } } else { "Изменён" }, if p.sort == .Modified { accent } else { small }) }
+            }
+            if p.error.len() > 0u64 { v.text_box("error", p.error, .Fill, .Hug, accent) }
+            v.scroll("files", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                if p.entries.len() == 0u64 && !busy && p.error=="" { v.text("empty", "Нет файлов .conf", small) }
+                for i in 0u64..p.entries.len() {
+                    let item = p.entries[i]
+                    v.row_ix(i, ui.Box { h: .Fixed(30.0), style: if item.name == p.selectedName { selectedRow } else { rowStyle }, align: .Center, gap: 5.0 }) { mut v =>
+                        if !busy { v.on_click(.ChooseProfile { index: i }) }
+                        v.text("kind", if item.kind == .Dir { "▱" } else { "◇" }, if item.kind == .Dir { small } else { accent })
+                        v.row("filename-slot", ui.Box { style: clipName, align: .Center }) { mut v => v.text_box("filename",profile_short(item.name,26u64),.Fill,.Fixed(17.0),label) }
+                        v.row("date-slot", ui.Box { w: .Fixed(122.0), align: .Center }) { mut v => v.text("date", item.date, small) }
+                    }
+                }
+            }
+        }
+        v.rect("split-right", ui.Box { w: .Fixed(1.0), h: .Fill, style: separator })
+        v.col("preview", ui.Box { w: .Fixed(194.0), h: .Fill, gap: 9.0, style: side, align: .Center, justify: .Center }) { mut v =>
+            v.canvas("profile-document", ui.Size { w: 76.0, h: 76.0 }) { mut c, _ => document_icon(mut c, selected) }
+            v.text_box("filename", if selected { profile_short(p.selectedName,21u64) } else { "Выберите профиль" }, .Fill, .Hug, nameStyle)
+            v.text("format", if selected { if p.kind==.Amnezia {"AmneziaWG"} else {"WireGuard"} } else { "AMNEZIAWG  /  .CONF" }, small)
+            if selected {
+                v.rect("preview-rule", ui.Box { h: .Fixed(1.0), style: separator })
+                v.text("date-label", "ИЗМЕНЁН", small)
+                v.text("modified", p.selectedDate, label)
+            }
+        }
+    }
+}
+
+test "profile structure without exposing secrets" {
+    assert is_conf("Example.CONF")
+    assert !is_conf("Example.txt")
+    assert profile_shape("[Interface]\nPrivateKey = placeholder\n[Peer]\nPublicKey = placeholder\n")
+    assert !profile_shape("[Interface]\nPrivateKey = placeholder\n")
+}
+
+@derive(Copy) enum ProfileAction { Recent, Dialog, Read, Browse, Up, Home, Downloads, Desktop, Documents, HistoryBack, HistoryForward, Pick { index: u64 } }
+struct ProfileJob { id: u64, profile: ProfilePicker, action: ProfileAction }
+
+fn execute_profile_job(mut job: ProfileJob) needs { std.sys.Fs, std.sys.Clock } {
+    match job.action {
+        .Recent => recent_profile(mut job.profile)
+        .Dialog => {}
+        .Read => {
+            let path=job.profile.inputPath.clone()
+            job.profile.inputPath=""
+            read_profile(mut job.profile,path)
+        }
+        .Browse => browse_profile(mut job.profile)
+        .Up => { let parent = std.path.parent(job.profile.directory) ?? job.profile.home.clone(); navigate(mut job.profile, parent) }
+        .Home => navigate(mut job.profile, job.profile.home.clone())
+        .Downloads => navigate(mut job.profile, job.profile.downloads.clone())
+        .Desktop => navigate(mut job.profile, job.profile.desktop.clone())
+        .Documents => navigate(mut job.profile, job.profile.documents.clone())
+        .HistoryBack => navigate_back(mut job.profile)
+        .HistoryForward => navigate_forward(mut job.profile)
+        .Pick { index } => choose_profile(mut job.profile, index)
+    }
+}
+
+fn profile_folder(p:ProfilePicker) -> str {
+    if p.directory=="" {return "Папка"}
+    if p.directory==p.home {return "Домой"}
+    if p.directory==p.downloads {return "Загрузки"}
+    if p.directory==p.desktop {return "Рабочий стол"}
+    if p.directory==p.documents {return "Документы"}
+    profile_short(std.path.file_name(p.directory) ?? p.directory.clone(),27u64)
+}
+fn profile_short(name:str,limit:u64) -> str {
+    let clean=std.text.replace(std.text.replace(std.text.replace(name,"\n"," "),"\r"," "),"\t"," ")
+    if std.text.grapheme_count(clean)<=limit || limit<10u64 {return move clean}
+    let bytes=std.bytes.of_str(clean)
+    let cut=0u64
+    for _i in 0u64..(limit-9u64) {cut=std.text.next_grapheme_bytes(bytes.view_of(),cut)}
+    let end=clean.len()
+    for _i in 0u64..8u64 {end=std.text.prev_grapheme_bytes(bytes.view_of(),end)}
+    let left=std.bytes.to_str(bytes.view_range(0u64,cut)) ?? ""
+    let right=std.bytes.to_str(bytes.view_range(end,clean.len())) ?? ""
+    "$left…$right"
+}
+fn profile_back(mut s:State) -> bool {
+    let wasOpen=s.profile.opened
+    s.profile.pending=.None;s.profile.opened=false;s.profileBusy=false
+    s.profileJob+=1u64;s.profile.error=""
+    wasOpen
+}
+fn request_profile(mut s:State,action:ProfileAction) {
+    if s.stage!=.Connection || s.profileBusy || s.work.previewReplacement!=0u64 || swap_busy(s.work.swap) || s.work.swap==.Attention {return}
+    if s.demo.active {
+        if action is .Dialog {
+            if s.work.intent==.Replace {preview_tunnel(mut s)}
+            else {s.profile=ProfilePicker {selectedName:"пример.conf",kind:.Amnezia}}
+        }
+        return
+    }
+    s.profileJob+=1u64;s.profileBusy=true;s.profile.pending=.Some(action)
+}
+fn profile_job(mut s:State) -> Option<ProfileJob> needs {ui.desktop.Host} {
+    let action=s.profile.pending ?? return .None
+    s.profile.pending=.None
+    if s.stage!=.Connection {s.profileBusy=false;return .None}
+    if action is .Dialog {
+        match try ui.desktop.open_files(ui.desktop.OpenFileOptions {title:.Some("Выберите профиль VPN"),prompt:.Some("Выбрать"),allowed_extensions:["conf"]}) {
+            .Ok(.Some(paths)) => {
+                if paths.len()!=1u64 {s.profileBusy=false;return .None}
+                s.profile.inputPath=paths[0].clone()
+                action=.Read
+            }
+            .Ok(.None) => {s.profileBusy=false;return .None}
+            .Err(.Unsupported) => {s.profile.opened=true;action=.Browse}
+            .Err(_) => {s.profileBusy=false;s.profile.error="Не удалось открыть окно выбора файла.";return .None}
+        }
+    }
+    let job=ProfileJob {id:s.profileJob,profile:s.profile.clone(),action}
+    s.profile.inputPath=""
+    .Some(move job)
+}
+fn accept_profile(mut s:State,move job:ProfileJob) {
+    if s.stage!=.Connection || !s.profileBusy || s.profileJob!=job.id {return}
+    s.profile=move job.profile;s.profileBusy=false
+    if setup_screen(s) {s.work.swap=.Idle;s.work.backupPath=""}
+    if s.work.intent==.Replace {
+        s.work.swap=.Idle;s.work.backupPath=""
+        s.device.plan=if s.profile.evidence.scanned && s.profile.selectedName!="" {
+            replacement_draft(s.device,s.profile,s.profileJob,s.work.target)
+        } else {ChangePlan {}}
+    }
+}
+// Orthographic file sheet. The engraving contains no profile data.
+fn profile_sheet(mut c:ui.canvas.Ctx,selected:bool) {
+    let white=ui.Color.srgb(220u8,216u8,206u8,1.0)
+    let silver=ui.Color.srgb(141u8,135u8,125u8,1.0)
+    let gray=ui.Color.srgb(70u8,66u8,60u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let edge=ui.canvas.StrokeStyle {width:1.15,ink:white}
+    let faint=ui.canvas.StrokeStyle {width:0.72,ink:gray}
+    let hair=ui.canvas.StrokeStyle {width:0.8,ink:silver}
+    let signal=ui.canvas.StrokeStyle {width:1.3,ink:red}
+    for i in 0u64..5u64 {
+        let n=2.2*i.to_f32()
+        glyph_line(mut c,125.0+n,276.0+n,286.0+n,276.0+n,hair)
+        glyph_line(mut c,286.0+n,96.0+n,286.0+n,276.0+n,hair)
+    }
+    for i in 0u64..30u64 {
+        let n=i.to_f32()*1.28
+        glyph_line(mut c,247.0+n,57.0+n,247.0+n,95.0,faint)
+    }
+    glyph_line(mut c,125.0,56.0,247.0,56.0,edge)
+    glyph_line(mut c,247.0,56.0,286.0,95.0,edge)
+    glyph_line(mut c,247.0,56.0,247.0,95.0,edge)
+    glyph_line(mut c,247.0,95.0,286.0,95.0,edge)
+    glyph_line(mut c,286.0,95.0,286.0,276.0,edge)
+    glyph_line(mut c,125.0,276.0,286.0,276.0,edge)
+    glyph_line(mut c,125.0,56.0,125.0,276.0,edge)
+    for i in 0u64..14u64 {
+        let y=111.0+9.0*i.to_f32()
+        glyph_line(mut c,136.0,y,139.0,y,hair)
+        if i!=5u64 && i!=6u64 && i!=7u64 && i!=8u64 {
+            let width=if i==0u64 || i==9u64 {56.0} else {72.0+((i*37u64)%47u64).to_f32()}
+            glyph_line(mut c,149.0,y,149.0+width,y,if i==0u64 || i==9u64 {edge} else {hair})
+            glyph_line(mut c,149.0,y+2.0,149.0+width,y+2.0,faint)
+        }
+    }
+    for i in 0u64..39u64 {
+        let x=148.0+3.0*i.to_f32()
+        glyph_line(mut c,x,246.0,x,257.0,if (i*37u64)%13u64<6u64 {edge}else{faint})
+    }
+    c.arc(ui.canvas.Pt.new(168.0,169.0),13.0,0.0,6.284,signal)
+    c.arc(ui.canvas.Pt.new(164.0,169.0),3.7,0.0,6.284,signal)
+    glyph_line(mut c,180.8,166.0,252.0,166.0,signal)
+    glyph_line(mut c,252.0,166.0,252.0,178.0,signal)
+    glyph_line(mut c,252.0,178.0,244.0,178.0,signal)
+    glyph_line(mut c,244.0,178.0,244.0,172.0,signal)
+    glyph_line(mut c,244.0,172.0,235.0,172.0,signal)
+    glyph_line(mut c,235.0,172.0,235.0,181.0,signal)
+    glyph_line(mut c,235.0,181.0,228.0,181.0,signal)
+    glyph_line(mut c,228.0,181.0,228.0,172.0,signal)
+    glyph_line(mut c,228.0,172.0,180.8,172.0,signal)
+    flash_leader(mut c,ui.canvas.Pt.new(145.0,80.0),102.0,37.0,22.0,red)
+    flash_leader(mut c,ui.canvas.Pt.new(267.0,251.0),312.0,296.0,397.0,if selected {red} else {white})
+}
+fn draw_profile(s:State,mut v:ui.View<Msg>) {
+    let p=s.profile
+    let selected=p.selectedName!=""
+    let busy=s.profileBusy
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let dim=ui.Color.srgb(159u8,154u8,146u8,1.0)
+    let mono=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(13.0,ui.FACE_MONO)})
+    let hint=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let accent=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(13.0,ui.FACE_MONO)})
+    let title=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(20.0,ui.FACE_SEMIBOLD)})
+    let line=v.style(ui.Style {bg:.Some(ui.Color.srgb(68u8,64u8,59u8,1.0))})
+    let mark=v.style(ui.Style {bg:.Some(red)})
+    let format=if p.kind==.Amnezia {"AmneziaWG"} else {"WireGuard"}
+    v.row("profile",ui.Box {h:.Fill,align:.Center}) {mut v=>
+        v.stack("sheet",ui.Box {w:.Fixed(427.0),h:.Fixed(330.0)}) {mut v=>
+            if !busy {v.on_click(.BrowseProfile);v.describe_click_label("Выбрать файл профиля")}
+            v.canvas("document",ui.Size {w:427.0,h:330.0}) {mut c,_=>profile_sheet(mut c,selected)}
+            v.col("type",ui.Box {pad:ui.Insets {left:22.0,top:15.0,specified:true}}) {mut v=>v.text("label",".CONF",accent)}
+            v.col("destination",ui.Box {align:.End,w:.Fixed(397.0),pad:ui.Insets {top:274.0,specified:true}}) {mut v=>
+                v.text("name",if s.work.target=="" {"VPN"} else {s.work.target.clone()},if selected {accent}else{mono})
+            }
+        }
+        v.stack("rail",ui.Box {w:.Fixed(2.0),h:.Fixed(258.0)}) {mut v=>
+            v.rect("line",ui.Box {w:.Fixed(1.0),h:.Fill,style:line})
+            v.col("position",ui.Box {pad:ui.Insets {top:10.0,specified:true}}) {mut v=>v.rect("tick",ui.Box {w:.Fixed(2.0),h:.Fixed(16.0),style:mark})}
+        }
+        v.rect("gutter",ui.Box {w:.Fixed(18.0)})
+        v.col("summary",ui.Box {h:.Fixed(if setup_screen(s) {340.0} else {258.0})}) {mut v=>
+            v.row("heading",ui.Box {h:.Fixed(36.0),align:.Center}) {mut v=>
+                v.text("title",if selected {"ПРОФИЛЬ ВЫБРАН"} else {"ФАЙЛ ПРОФИЛЯ"},mono)
+                v.space()
+                if selected {v.text("ok","✓",accent)}
+            }
+            v.rect("rule",ui.Box {h:.Fixed(1.0),style:line})
+            v.rect("air",ui.Box {h:.Fixed(22.0)})
+            v.text_box("name",if busy {"Проверяем файл…"} else if selected {profile_short(p.selectedName,28u64)} else if p.error!="" {"Проверьте файл"} else {"WireGuard / AmneziaWG"},.Fill,.Hug,title)
+            v.rect("space",ui.Box {h:.Fixed(11.0)})
+            v.text_box("help",if p.error!="" {p.error.clone()} else if selected {if p.selectedDate=="" {format.clone()} else {"$format  ·  ${p.selectedDate}"}} else {"Выберите .conf, который вы получили от своего VPN-сервиса."},.Fill,.Hug,if p.error!="" {accent}else{hint})
+            v.space()
+            if selected && !setup_screen(s) {
+                v.row("replace",ui.Box {h:.Fixed(32.0),align:.Center}) {mut v=>
+                    if !busy {v.on_click(.BrowseProfile)}
+                    v.text("label","Выбрать другой файл  →",mono)
+                }
+            }
+            v.rect("bottom",ui.Box {h:.Fixed(1.0),style:line})
+            v.rect("gap",ui.Box {h:.Fixed(12.0)})
+            v.text_box("local",if selected {"Формат распознан. Ключи скрыты."} else {"Cascade проверит формат файла на этом устройстве."},.Fill,.Hug,hint)
+        }
+    }
+}
+
+test "single conf chooser, cancellation, invalid files and fallback" {
+    provide { ui.desktop.Host.Memory,std.sys.MemFs(),std.sys.Clock.Fixed } {
+        let s=State {visualPreview:true,device:preview_device(),stage:.Connection}
+        let scene=ui.Scene.new<Msg>(840.0,620.0)
+        let shell=ui.FakeShell {}
+        let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        for ev in [ui.Input.Down {x:702.0,y:575.0},.Up {x:702.0,y:575.0}] {
+            scene.input_with(mut s,ev,draw,{mut ss,move msg,move cmds=>preview_reduce(mut ss,move msg,move cmds)})
+        }
+        assert s.profileBusy && !can_continue(s)
+        assert profile_job(mut s) is .None && !s.profileBusy
+        let calls=ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls.len()==1u64 && !calls[0].allows_multiple && !calls[0].can_choose_directories
+        assert calls[0].allowed_extensions.len()==1u64 && calls[0].allowed_extensions[0]=="conf"
+        let path="/profile.CONF"
+        std.sys.Fs.write(path,std.bytes.of_str("[Interface]\nPrivateKey = placeholder\nJc = 4\n[Peer]\nPublicKey = placeholder\n"))?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+        request_profile(mut s,.Dialog)
+        let job=profile_job(mut s) ?? fail std.NotFound {}
+        execute_profile_job(mut job)
+        accept_profile(mut s,move job)
+        assert s.profile.kind==.Amnezia && s.profile.selectedName=="profile.CONF" && can_continue(s)
+        request_profile(mut s,.Dialog)
+        assert profile_job(mut s) is .None && can_continue(s)
+        std.sys.Fs.write("/bad.conf",std.bytes.of_str("invalid"))?
+        read_profile(mut s.profile,"/bad.conf")
+        assert s.profile.error!="" && s.profile.selectedName=="" && !can_continue(s)
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        request_profile(mut s,.Dialog)
+        assert profile_job(mut s) is .Some(_) && s.profile.opened
+    }
+}
+test "localized user directories and long filenames" {
+    let dollar="$"
+    let config="XDG_DOWNLOAD_DIR=\"${dollar}HOME/Загрузки\"\nXDG_DOCUMENTS_DIR=\"/data/Документы\""
+    assert profile_place(config,"XDG_DOWNLOAD_DIR","/home/test","Downloads")==std.path.join("/home/test","Загрузки")
+    if !std.os.windows() {assert profile_place(config,"XDG_DOCUMENTS_DIR","/home/test","Documents")=="/data/Документы"}
+    let short=profile_short("Профиль для нового подключения 2026.conf",18u64)
+    assert std.text.ends_with(short,".conf") && std.text.grapheme_count(short)==18u64
+}
+
+test "profile browser controls stay compact and Back discards a late result" {
+    let s=State {visualPreview:true,device:preview_device(),stage:.Connection}
+    s.profile=ProfilePicker {opened:true,home:"/home/test",downloads:"/home/test/Загрузки",directory:"/home/test/Загрузки"}
+    assert profile_folder(s.profile)=="Загрузки"
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let history=ui.Id.root().child("window-frame").child("root").child("body").child("network").child("file-browser").child("directory").child("history")
+    for key in ["back","forward","up"] {
+        let control=scene.rect_of(history.child(key)) ?? fail std.NotFound {}
+        assert control.w==28.0 && control.h==26.0
+    }
+    let crumb=scene.rect_of(history.child("crumb")) ?? fail std.NotFound {}
+    assert crumb.w>200.0 && crumb.x+crumb.w<=647.0
+    request_profile(mut s,.Up)
+    let stale=ProfileJob {id:s.profileJob,action:.Up,profile:ProfilePicker {selectedName:"unused.conf"}}
+    let _=preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    accept_profile(mut s,move stale)
+    assert !s.profileBusy && !s.profile.opened && s.stage==.Connection && !can_continue(s)
+}

@@ -1,0 +1,134 @@
+namespace cascade
+@target(os:"macos")
+test "fold session proves exact routes, partial rollback, drift, EOF and saved readback" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        for mode in ["ok","rejected","partial","health","drift","inactive","backup","lost","unsaved","undo"] {
+            let script="mode=$mode; a=1; b=1; parent=0; saved=0; drift=0; probe=0\nwhile read -r cmd; do\ncase \"$$cmd\" in\n'show version') echo 'release: 5.2'; echo 'components: base,wireguard'; echo 'device: Alpha';;\n'show interface') echo 'id: Wireguard1'; echo ' type: Wireguard'; echo ' state: up';;\n'show components status') echo 'state: idle';;\n'show running-config'|'more startup-config')\n echo '! $$$$$$ Model: Alpha'; echo '! $$$$$$ Version: 5.2'\n echo 'interface Wireguard1'\n if [ \"$$mode\" = unsaved ] && [ \"$$cmd\" = 'more startup-config' ]; then echo '    ip global 23'; fi\n [ \"$$drift\" = 1 ] && echo '    ip global 22'\n for ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9; do echo \"ip name-server $$ip\"; echo \"ip route $$ip Wireguard1 auto\"; done\n [ $$a = 1 ] && echo 'ip route 93.184.216.0 255.255.255.128 Wireguard1 auto reject'\n [ $$b = 1 ] && echo 'ip route 93.184.216.128 255.255.255.128 Wireguard1 auto reject'\n [ $$parent = 1 ] && echo 'ip route 93.184.216.0 255.255.255.0 Wireguard1 auto reject'\n echo '!';;\n'show ip name-server') echo 'server:'; for ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9;do echo \" address: $$ip\";done;;\n'show ip route')\n echo '0.0.0.0/0 192.0.2.1 ISP U 10'\n for ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1 9.9.9.9;do echo \"$$ip/32 0.0.0.0 Wireguard1 UH 20\";done\n [ $$a = 1 ] && echo '93.184.216.0/25 0.0.0.0 Wireguard1 U 1000'\n [ $$b = 1 ] && echo '93.184.216.128/25 0.0.0.0 Wireguard1 U 1000'\n [ $$parent = 1 ] && [ \"$$mode\" != inactive ] && echo '93.184.216.0/24 0.0.0.0 Wireguard1 U 1000';;\n'show ipv6 route') echo 'route6:';;\n'tools ping one.one.one.one count 1 source Wireguard1')\n if [ \"$$mode\" = health ] && [ $$a = 0 ];then echo '% failed';else\n echo '96 bytes from 1.1.1.1: icmp_req=1, ttl=110, time=30 ms.'\n echo '1 packets transmitted, 1 packets received, 0% packet loss,';fi;;\n'ip route 93.184.216.0 255.255.255.0 Wireguard1 auto reject')\n [ $$a$$b$$parent = 110 ] && [ \"$$mode\" != backup ] && [ \"$$mode\" != unsaved ] || exit 5\n if [ \"$$mode\" = rejected ];then echo '% rejected';else parent=1;fi\n [ \"$$mode\" = drift ] && drift=1;;\n'no ip route 93.184.216.0 255.255.255.128 Wireguard1')\n [ $$parent = 1 ] && [ \"$$mode\" != inactive ] && [ \"$$mode\" != drift ] || exit 6\n a=0\n [ \"$$mode\" = lost ] && exit 7;;\n'no ip route 93.184.216.128 255.255.255.128 Wireguard1')\n [ $$parent = 1 ] || exit 8\n if [ \"$$mode\" = partial ] || [ \"$$mode\" = undo ];then echo '% rejected';else b=0;fi;;\n'ip route 93.184.216.0 255.255.255.128 Wireguard1 auto reject')\n if [ \"$$mode\" = undo ];then echo '% rejected';else a=1;fi;;\n'ip route 93.184.216.128 255.255.255.128 Wireguard1 auto reject') b=1;;\n'no ip route 93.184.216.0 255.255.255.0 Wireguard1')\n [ $$a$$b = 11 ] || exit 9\n parent=0;;\n'system configuration save') [ \"$$mode\" = ok ] && [ $$a$$b$$parent$$saved = 0010 ] || exit 10; saved=1;;\n*) exit 12;;\nesac\nprintf '(config)> '\ndone"
+            let term=fixture_session(script)?
+            let controls=std.sync.Channel.new<AuthControl>(0u64)
+            let s=Snapshot {}
+            assert refresh_audit(mut term,mut s,7u64,controls)==.None
+            assert safe_scan(s) && s.routes==7u64 && fold_plan(s).add.len()==0u64
+            s.proof.fold.owned=["93.184.216.0 255.255.255.128 auto reject","93.184.216.128 255.255.255.128 auto reject"]
+            fold_cache(mut s)
+            assert s.proof.fold.plan.add.len()==1u64 && s.proof.fold.plan.drop.len()==2u64
+            let uiState=State {device:Device {authRequest:7u64,identity:.Remembered,authPhase:.Verified,snapshot:s.clone()},stage:.Optimize,auditStep:9u8,auditSerial:1u64}
+            audit_seed(mut uiState)
+            assert can_continue(uiState) && uiState.auditUi.selected.len()==1u64 && uiState.auditUi.selected[0]==8u64
+            assert audit_rows(s)[8].target=="6"
+            let click=ui.Scene.new<Msg>(840.0,620.0)
+            let shell=ui.FakeShell {}
+            let _=click.step_with(uiState,mut shell,ui.OutlineText {},draw)
+            let row=click.rect_of(audit_row_id(8u64)) ?? ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+            assert row.w>420.0 && row.h==34.0
+            let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+            let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+            let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+            let returns = std.sync.Channel.new<ProfileJob>(0u64)
+            let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+            let authresults = std.sync.Channel.new<AuthResult>(0u64)
+            let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+            let action=ui.Id.root().child("window-frame").child("root").child("body").child("footer").child("action")
+            let tape=ui.Tape {steps:[.Activate {id:action}]}
+            let _=tape.run_with(mut click,mut uiState,mut shell,ui.OutlineText {},draw,{mut state,move msg,move cmds=>
+                on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+            })
+            assert uiState.auditUi.applying
+            let c=match authcontrols.try_recv() {.Ok(value)=>move value,_=>AuthControl {id:0u64,accept:false}}
+            assert c.apply && c.auditSerial==1u64 && c.target=="Wireguard1" && !c.dns && !c.routes && same_stamp(c.digest,s.stamp)
+            let r=execute_repairs(mut term,mut s,c,.Remembered,authresults,controls,if mode=="backup" {""} else {dir.path()})
+            if mode=="ok" {
+                assert authresults.try_send(r.clone()) is .Ok(_)
+                let _=on(mut uiState,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+                assert uiState.auditUi.done && !uiState.auditUi.applying && uiState.auditUi.step==.Applied
+                assert uiState.device.snapshot.routes==6u64 && contains_pack(uiState.auditUi.completed,8u64)
+                assert uiState.auditUi.confirmed==3u64 && uiState.auditUi.total==3u64 && !can_continue(uiState)
+                let _=click.step_with(uiState,mut shell,ui.OutlineText {},draw)
+            }
+            std.sync.Channel.release(move requests)
+            std.sync.Channel.release(move results)
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move returns)
+            std.sync.Channel.release(move authjobs)
+            std.sync.Channel.release(move authresults)
+            std.sync.Channel.release(move authcontrols)
+            rci_close(move term)
+            std.sync.Channel.release(move controls)
+            if mode=="ok" {assert r.step==.Applied && s.routes==6u64 && s.proof.fold.owned.len()==1u64 && s.proof.fold.plan.add.len()==0u64}
+            else if mode=="backup" {assert r.step==.BackupFailed}
+            else if mode=="unsaved" {assert r.step==.Changed}
+            else if mode=="partial" || mode=="health" || mode=="rejected" {assert r.step==.Restored && s.routes==7u64}
+            else {assert r.step==.Attention}
+        }
+    }
+}
+
+// Same counts and modes as the observed inventory. Never retain real prefixes.
+test "fold keeps the legacy 581 rows and every unowned route" {
+    let s=Snapshot {routeMappingKnown:true,routeState:.Counted,routes:581u64,
+        inventory:Inventory {records:1u64,typed:1u64,targets:["Wireguard1"],wgUp:true},
+        model:"Alpha",version:"5.2",update:.Idle,wgComponent:true,
+        auditConfig:AuditConfig {known:true,manualGuide:[0u64,1u64,2u64,3u64,4u64]},
+        auditRuntime:AuditRuntime {dnsKnown:true,defaultKnown:true,ipv6Known:true},
+        proof:Proof {eligible:true,hasGateway:true,via:31u64,active:31u64}}
+    for i in 0u64..581u64 {
+        let cidr=if i<508u64 {"93.184.${i/2u64}.${128u64*(i%2u64)}/25"} else if i<513u64 {guide_dns()[i-508u64]} else {"93.185.0.${i-512u64}/32"}
+        let range=address_range(cidr) ?? fail std.NotFound {}
+        s.routeRecords.push(RouteRecord {range,target:"wireguard1",mode:if i==580u64 {.Manual} else {.Auto}})
+        s.proof.fold.active.push("$cidr 0.0.0.0 Wireguard1 U 1000")
+    }
+    assert fold_base(s) && fold_plan(s).add.len()==0u64
+    fold_cache(mut s)
+    assert audit_compact_count(s) is .None
+    let stale=audit_rows(s)[8]
+    assert stale.target=="" && stale.kind==.Info && stale.value=="581 · без изменений"
+    for i in 0u64..2u64 {
+        s.proof.fold.owned.push(fold_item(s.routeRecords[i].range))
+        assert fold_plan(s).add.len()==0u64
+        s.routeRecords[i].exclusive=true
+    }
+    let p=fold_plan(s)
+    assert p.add.len()==1u64 && p.drop.len()==2u64 && p.add[0]=="93.184.0.0 255.255.255.0 auto reject"
+    for issue in ["manual","mode","foreign","metric","gateway","policy","endpoint","dynamic","nested","ambiguous","missing","dns","stale"] {
+        let n=s.clone()
+        if issue=="manual" {n.routeRecords[0].mode=.Manual}
+        if issue=="mode" {n.routeRecords[1].exclusive=false}
+        if issue=="foreign" {n.routeRecords[1].target="wireguard2"}
+        if issue=="metric" {n.proof.fold.active[0]="93.184.0.0/25 0.0.0.0 Wireguard1 U 2000"}
+        if issue=="gateway" {n.proof.fold.active[0]="93.184.0.0/25 192.0.2.1 Wireguard1 U 1000"}
+        if issue=="policy" {n.auditConfig.policyCount=1u64}
+        if issue=="endpoint" {n.routeGuards.push(address_range("93.184.0.7") ?? fail std.NotFound {})}
+        if issue=="dynamic" {n.proof.fold.active.push("93.184.0.7/32 0.0.0.0 ISP U 1000")}
+        if issue=="nested" {n.routeRecords[580].range=address_range("93.184.0.7") ?? fail std.NotFound {}}
+        if issue=="ambiguous" {n.routeRecords[580].mode=.Unknown}
+        if issue=="missing" {let _=n.proof.fold.active.remove(1u64) ?? fail std.NotFound {}}
+        if issue=="dns" {n.proof.via=30u64}
+        if issue=="stale" {n.proof.fold.owned=[]}
+        assert fold_plan(n).add.len()==0u64
+    }
+}
+
+test "fold preference follows verified parent without conferring ownership" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home=dir.path().clone()
+        let u=State {device:preview_device(),work:Work {target:"Wireguard1"}}
+        u.recovery.pin=neighbor_id("02:00:00:00:00:01")
+        u.device.authRequest=7u64
+        let child=route_record(std.text.split_whitespace("ip route 93.184.216.128 255.255.255.128 Wireguard1 auto reject")) ?? fail std.NotFound {}
+        let parent=route_record(std.text.split_whitespace("ip route 93.184.216.0 255.255.255.0 Wireguard1 auto reject")) ?? fail std.NotFound {}
+        u.device.snapshot.routeRecords=[child.clone()]
+        let file=preference_path(u,home)
+        assert private_dir("$home/.cascade-services",true) && file!=""
+        let data=RoutePreferences {anchor:route_anchor(child),ids:["x"]}
+        assert private_write(file,std.json.encode(data))
+        let p=FoldPlan {add:[fold_item(parent.range)],drop:[fold_item(child.range)]}
+        fold_preferences(home,u.recovery.pin,u.device.routerName,7u64,.Remembered,u.device.snapshot,p,u.work.target)
+        u.device.snapshot.routeRecords=[parent.clone()]
+        let read=read_preferences(u,file) ?? fail std.NotFound {}
+        assert read.anchor==route_anchor(parent) && read.ids.len()==1u64 && read.ids[0]=="x" && u.device.snapshot.proof.fold.owned.len()==0u64
+    }
+}

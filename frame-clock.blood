@@ -1,0 +1,105 @@
+namespace cascade
+
+// The engraved strips are sampled at 60 Hz. Keep deadlines on one timeline
+// even when event handling, drawing and the native compositor take different times.
+const FRAME_NS:u64=16666667u64
+struct FrameClock { presented:u64=0u64,deadline:u64=0u64 }
+fn next_frame(mut clock:FrameClock,now:u64) -> u64 {
+    if clock.deadline==0u64 || now>=clock.deadline+FRAME_NS || now+FRAME_NS<clock.deadline {
+        clock.deadline=now
+    }
+    clock.deadline+=FRAME_NS
+    clock.deadline
+}
+fn poll_budget(end:u64,now:u64) -> u64 {
+    // Leave the sub-millisecond tail to the monotonic timer. Native event
+    // polling may wake early on input and round its millisecond timeout up.
+    if end<=now+1000000u64 {return 0u64}
+    std.num.min<u64>(16u64,(end-now-1000000u64)/1000000u64)
+}
+fn finish_frame(end:u64) needs {std.sys.Clock} {
+    let now=std.sys.Clock.now()
+    if now<end {std.sys.Clock.sleep(std.time.nanos(end-now))}
+}
+
+// Same response as the original 12% insertion / 7% withdrawal at 60 Hz.
+// Extra mouse events no longer advance the key and dropped frames catch up.
+fn key_follow(mut w:Work,now:u64,withdraw:bool) {
+    let dt=if w.keyStamp==0u64 || now<w.keyStamp {FRAME_NS} else {now-w.keyStamp}
+    w.keyStamp=now
+    let goal=if withdraw {0.0f32} else {w.profilePercent.to_f32()/100.0}
+    let retain=if withdraw {0.93f32} else {0.88f32}
+    let weight=1.0-std.f32.pow(retain,dt.to_f32()/FRAME_NS.to_f32())
+    w.keyDepth+=weight*(goal-w.keyDepth)
+}
+fn live_key(mut w:Work,now:u64) {
+    key_follow(mut w,now,false)
+    if w.swap!=.Applied || w.keyDepth<=0.996 {w.turnStart=0u64;return}
+    w.keyDepth=1.0
+    if w.turnStart==0u64 || now<w.turnStart {w.turnStart=now}
+    w.keyTurn=std.num.min<u64>(48u64,1u64+(now-w.turnStart)/FRAME_NS)
+}
+
+test "frame deadlines absorb draw time and rebase after a long pause" {
+    let clock=FrameClock {}
+    let t=1000000000u64
+    let end=next_frame(mut clock,t)
+    assert end==t+FRAME_NS && poll_budget(end,t)==15u64
+    assert poll_budget(end,t+8000000u64)==7u64 && poll_budget(end,end+1u64)==0u64
+    assert next_frame(mut clock,end+1700000u64)==t+2u64*FRAME_NS
+    assert next_frame(mut clock,t+1000000000u64)==t+1000000000u64+FRAME_NS
+}
+test "key response follows elapsed time across input bursts, pauses and rollback" {
+    let a=Work {profilePercent:100u64,swap:.Verifying}
+    let b=a.clone()
+    let t=1000000000u64
+    for i in 0u64..60u64 {live_key(mut a,t+i*FRAME_NS)}
+    live_key(mut b,t)
+    let depth=b.keyDepth
+    live_key(mut b,t)
+    assert b.keyDepth==depth
+    live_key(mut b,t+59u64*FRAME_NS)
+    assert std.f32.abs(a.keyDepth-b.keyDepth)<0.00001 && b.keyTurn==0u64
+    b.swap=.Applied
+    live_key(mut b,t+60u64*FRAME_NS)
+    assert b.keyTurn==1u64
+    live_key(mut b,t+110u64*FRAME_NS)
+    assert b.keyTurn==48u64
+    key_follow(mut b,t+111u64*FRAME_NS,true)
+    assert std.f32.abs(b.keyDepth-0.93)<0.00001
+}
+
+// Window creation and the first native presentation can block for several
+// hundred ms. Rebase only the animations that started with the window.
+// Never change worker deadlines, a live operation, or an input-driven flight.
+fn settle_launch(mut clock:FrameClock,mut s:State,end:u64,now:u64) {
+    if clock.presented>=2u64 {return}
+    clock.presented+=1u64
+    if now<=end+FRAME_NS {return}
+    let pause=now-end
+    if s.stage==.Welcome && !s.earth.active && s.earth.stamp!=0u64 {s.earth.stamp+=pause}
+    if !s.visualPreview {return}
+    if s.routerMotion.start!=0u64 {s.routerMotion.start+=pause}
+    if s.routerMotion.found!=0u64 {s.routerMotion.found+=pause}
+    if s.routerMotion.verified!=0u64 {s.routerMotion.verified+=pause}
+    if s.flash.opened!=0u64 {s.flash.opened+=pause}
+    if s.flash.epoch!=0u64 {s.flash.epoch+=pause}
+    if s.first.start!=0u64 {s.first.start+=pause}
+    if s.work.keyStamp!=0u64 {s.work.keyStamp+=pause}
+    if s.menu.born!=0u64 {s.menu.born+=pause}
+    if s.auditUi.reveal.previous!=0u64 {s.auditUi.reveal.previous+=pause}
+}
+test "cold start preserves the first frame without shifting live work" {
+    let c=FrameClock {}
+    let s=State {visualPreview:true}
+    s.routerMotion.found=1000000000u64;s.flash.opened=s.routerMotion.found
+    let end=next_frame(mut c,s.routerMotion.found)
+    settle_launch(mut c,mut s,end,end+300000000u64)
+    assert s.routerMotion.found==1300000000u64 && s.flash.opened==1300000000u64
+    s.visualPreview=false
+    settle_launch(mut c,mut s,end,end+200000000u64)
+    assert s.flash.opened==1300000000u64
+    s.visualPreview=true
+    settle_launch(mut c,mut s,end,end+200000000u64)
+    assert s.flash.opened==1300000000u64
+}

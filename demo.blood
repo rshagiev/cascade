@@ -1,0 +1,76 @@
+namespace cascade
+
+struct DemoRouter {
+    active:bool=false, installed:Vec<u64>=[], routeStart:u64=0u64
+}
+fn demo_start(mut s:State) {
+    s.demo.active=true;s.visualPreview=true;s.diagnosticStep=7u8
+    s.device=preview_device()
+    first_preview(mut s,"--preview-setup")
+    s.routerMotion=RouterMotion {}
+    s.stage=.Welcome
+}
+fn demo_commit(mut s:State) {
+    let snap=s.device.snapshot.clone()
+    snap.inventory=Inventory {targets:["Wireguard1"],records:1u64,typed:1u64}
+    snap.vpn=1u64;snap.wgComponent=true;snap.wireguard=.Listed
+    for i in s.work.selectedPacks {
+        let seen=false
+        for old in s.demo.installed {if old==i {seen=true}}
+        if !seen {s.demo.installed.push(i)}
+    }
+    snap.routes=selected_range_count(s.routeCatalog,Work {selectedPacks:s.demo.installed.clone()})
+    s.device.snapshot=move snap
+}
+fn demo_tick(mut s:State,now:u64) {
+    if !s.demo.active || !route_review(s) || !swap_busy(s.work.swap) {return}
+    if s.demo.routeStart==0u64 {s.demo.routeStart=now}
+    let ms=(now-s.demo.routeStart)/1000000u64
+    s.routeReview.total=s.routeReview.added
+    s.routeReview.confirmed=s.routeReview.total*std.num.min<u64>(ms,1400u64)/1400u64
+    s.work.swap=if ms<400u64 {.Preparing} else if ms<1400u64 {.Routing} else if ms<1900u64 {.Verifying} else if ms<2400u64 {.Saving} else {.Applied}
+    if s.work.swap==.Applied {demo_commit(mut s)}
+}
+
+test "offline demo starts empty and completes setup, routes, audit and replacement without file jobs" {
+    let s=State {routeCatalog:RouteCatalog {commit:"0123456789012345678901234567890123456789",packs:[
+        ServicePack {scope:"all",popular:true,name:"One",id:"a",ranges:["192.0.2.0/24"]},
+        ServicePack {scope:"all",popular:true,name:"Two",id:"b",ranges:["198.51.100.0/24"]}]}}
+    demo_start(mut s)
+    assert s.stage==.Welcome && s.demo.active && s.visualPreview
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert first_router(s) && can_continue(s)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert setup_screen(s)
+    let _=preview_reduce(mut s,.BrowseProfile,ui.Cmds.new<Msg>())
+    assert s.profile.kind==.Amnezia && s.profile.selectedPath=="" && s.profile.pending is .None
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.TogglePack {index:0u64},ui.Cmds.new<Msg>())
+    assert s.stage==.Routes && can_continue(s)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.updateOpen && s.first.component
+    s.flash.phase=.Complete;s.flash.elapsed=20800.0
+    first_tick(mut s,1000000000u64)
+    first_tick(mut s,8600000000u64)
+    first_tick(mut s,10000000000u64)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage==.Choice && after_inspection(s.device)==.Choice && s.device.snapshot.routes==1u64
+    let _=preview_reduce(mut s,.PickTask {intent:.AddRoutes},ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.TogglePack {index:1u64},ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert route_review(s) && s.work.swap==.Preparing && !can_continue(s) && s.work.installedPacks.len()==1u64
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    demo_tick(mut s,1000000000u64);demo_tick(mut s,4000000000u64)
+    assert s.work.swap==.Applied && s.device.snapshot.routes==2u64
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.PickTask {intent:.Optimize},ui.Cmds.new<Msg>())
+    assert s.stage==.Optimize && !s.auditPending
+    let _=preview_reduce(mut s,.Back,ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.PickTask {intent:.Replace},ui.Cmds.new<Msg>())
+    let _=preview_reduce(mut s,.BrowseProfile,ui.Cmds.new<Msg>())
+    assert s.profile.pending is .None && s.profile.selectedPath=="" && can_continue(s)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    replacement_tick(mut s,1000000000u64);replacement_tick(mut s,9000000000u64)
+    let _=preview_reduce(mut s,.Next,ui.Cmds.new<Msg>())
+    assert s.stage==.Choice && s.authSecret.len()==0u64
+}

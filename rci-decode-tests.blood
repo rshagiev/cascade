@@ -1,0 +1,80 @@
+namespace cascade
+
+fn rd_reply(cmd:ReadCommand,raw:str) -> Reply {
+    let projected=rci_decode(command_text(cmd),raw) ?? return .Failure {fault:.Unexpected}
+    let frame=Frame {}
+    if feed(mut frame,std.bytes.of_str(projected).view_of())!=.None || frame.prompt {return .Failure {fault:.Boundary}}
+    frame.prompt=true
+    decode(cmd,frame)
+}
+test "RCI read adapter preserves release and hardware, rejects fabricated empty inventory" {
+    let version="{\"title\":\"5.2.2\",\"release\":\"5.02.C.2.0-0\",\"model\":\"Alpha (KN-0000)\",\"ndw\":{\"components\":\"base,wireguard\"}}"
+    assert rd_reply(.Version,version) is .Version {value:"5.02.C.2.0-0",model:"Alpha",wireguard:.Listed}
+    assert rd_reply(.Components,"{\"update\":{\"state\":\"idle\"}}") is .Components {state:.Idle}
+    assert rd_reply(.Components,"{\"update\":{\"state\":\"running\",\"state\":\"idle\"}}") is .Failure {..}
+    let port="{\"id\":\"GigabitEthernet1/0\",\"type\":\"Port\"}"
+    let vpn="{\"id\":\"Wireguard3\",\"type\":\"Wireguard\",\"state\":\"up\",\"description\":\"ignored\\nid: Wireguard1\"}"
+    let onlyPort="{\"0\":$port}"
+    if rd_reply(.Interfaces,onlyPort) is .Interfaces {inventory,..} {assert inventory_known(inventory) && inventory.targets.len()==0u64} else {assert false}
+    if rd_reply(.Interfaces,"{\"0\":$port,\"Wireguard3\":$vpn}") is .Interfaces {inventory,..} {
+        assert inventory_known(inventory) && inventory.targets.len()==1u64 && inventory.targets[0]=="Wireguard3" && inventory.wgUp
+    } else {assert false}
+    for bad in ["{}","[]","[$port,{}]","[$vpn,$vpn]","{\"Wireguard1\":$port}","{\"0\":$port,\"0\":$vpn}","[{\"id\":\"ISP\\nid: Wireguard3\",\"type\":\"Bridge\"}]"] {
+        assert rd_reply(.Interfaces,bad) is .Failure {..}
+    }
+}
+test "RCI read adapter normalizes evidence for audit and swap" {
+    assert rd_reply(.AuditDns,"{\"server\":[{\"address\":\"1.1.1.1\"},{\"address\":\"2001:db8::53\"}]}") is .AuditDns {guide:1u64,other:1u64}
+    assert rd_reply(.AuditIPv6,"{\"route6\":[]}") is .AuditIPv6 {defaultRoute:false}
+    assert rd_reply(.AuditIPv6,"{\"route6\":[{\"destination\":\"0:0:0:0:0:0:0:0/0\"}]}") is .AuditIPv6 {defaultRoute:true}
+    assert rd_reply(.AuditIPv6,"{}") is .Failure {..}
+    let wan="{\"destination\":\"0.0.0.0/0\",\"gateway\":\"192.0.2.1\",\"interface\":\"GigabitEthernet0/Vlan2\",\"flags\":\"UG\",\"metric\":1000}"
+    let host="{\"destination\":\"1.1.1.1/32\",\"gateway\":\"0.0.0.0\",\"interface\":\"Wireguard2\",\"flags\":\"UH\",\"metric\":10}"
+    let body="[$wan,$host]"
+    assert rd_reply(.AuditDefault,body) is .AuditDefault {vpn:false}
+    let routes=rci_decode("show ip route",body) ?? ""
+    let proof=Proof {}
+    runtime_proof(mut proof,.AuditDefault,routes,"Wireguard2")
+    assert proof.hasGateway && !proof.blocked && proof.via!=0u64
+    let snapshot=SwapRead {policies:["Policy0"],before:["1.1.1.1 auto"]}
+    assert active_routes_ok(routes,snapshot,"Wireguard2")
+    let via="{\"destination\":\"0.0.0.0/0\",\"interface\":\"Wireguard2\",\"flags\":\"U\"}"
+    let policy=rci_decode("show ip policy","{\"Policy0\":{\"route4\":{\"route\":[$via,$host]}}}") ?? ""
+    assert swap_policy_ok(policy,snapshot,"Wireguard2")
+    assert !swap_policy_ok(policy,snapshot,"Wireguard1")
+    assert rd_reply(.AuditDefault,"[$wan,$wan]") is .Failure {..}
+    assert rd_reply(.AuditDefault,"[$wan,{\"status\":\"error\"}]") is .Failure {..}
+    assert rd_reply(.AuditDefault,std.text.replace(body,"\"UH\"","\"UH\",\"rejecting\":true")) is .Failure {..}
+}
+test "RCI read adapter binds handshake and counters to the requested interface and same peer" {
+    let line="show interface Wireguard2"
+    let peer="{\"online\":true,\"last-handshake\":22,\"rxbytes\":20,\"txbytes\":\"40\",\"public-key\":\"ignored\"}"
+    let raw="{\"id\":\"Wireguard2\",\"type\":\"Wireguard\",\"connected\":\"yes\",\"wireguard\":{\"peer\":[$peer]}}"
+    let data=rci_decode(line,raw) ?? ""
+    assert data=="id: Wireguard2\ntype: Wireguard\nconnected: yes\nonline: yes\nlast-handshake: 22\nrxbytes: 20\ntxbytes: 40\n"
+    assert rci_decode("show interface Wireguard1",raw) is .None
+    assert rci_decode(line,std.text.replace(raw,"[$peer]","[$peer,$peer]")) is .None
+    assert !std.text.contains(rci_decode(line,std.text.replace(raw,"true","false")) ?? "","online: yes")
+    assert rci_decode("show interface Wireguard2\nup",raw) is .None
+}
+test "RCI read adapter preserves 581 route identities and rejects partial responses" {
+    let rows=std.bytes.Bytes.new()
+    let snap=SwapRead {}
+    rows.push_str("[")
+    for i in 0u64..581u64 {
+        if i!=0u64 {rows.push_str(",")}
+        let a=i/256u64
+        let b=i%256u64
+        let ip="10.$a.$b.0"
+        let prefix=if i<508u64 {"24"} else {"32"}
+        let mask=if i<508u64 {" 255.255.255.0"} else {""}
+        let mode=if i==579u64 {""} else {" auto"}
+        snap.before.push("$ip$mask$mode")
+        rows.push_str("{\"destination\":\"$ip/$prefix\",\"gateway\":\"0.0.0.0\",\"interface\":\"Wireguard2\",\"flags\":\"U\",\"metric\":10}")
+    }
+    assert rci_decode("show ip route",rows.to_str() ?? "") is .None
+    rows.push_str("]")
+    let projected=rci_decode("show ip route",rows.to_str() ?? "") ?? ""
+    assert active_routes_ok(projected,snap,"Wireguard2")
+    assert !active_routes_ok(std.text.replace(projected,"10.2.67.0/32","10.2.66.0/32"),snap,"Wireguard2")
+}

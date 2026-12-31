@@ -1,0 +1,217 @@
+namespace cascade
+
+// One connection, 3 unloaded HTTP round trips, then 2 MiB in each direction.
+// No bytes from a profile, file or interface are used as the POST body.
+const SPEED_COUNT:u64=16u64
+struct SpeedRun {
+    sample:ExitSample=ExitSample {phase:.Checking},port:str="",pings:Vec<u64>=[],
+    downSeconds:f64=0.0,upSeconds:f64=0.0
+}
+fn speed_line(mut run:SpeedRun,line:str,ip:str)->bool {
+    let v=std.text.split_whitespace(line)
+    if v.len()==0u64 {return true}
+    let kind=v[0].clone()
+    if std.text.starts_with(kind,"loc=") {
+        if run.port!="" || run.sample.country!="" || kind.len()!=6u64 {return false}
+        let code=std.text.strip_prefix(kind,"loc=") ?? return false
+        for b in std.bytes.of_str(code) {if b<65u8 || b>90u8 {return false}}
+        if code=="XX" {return false}
+        run.sample.country=code.clone()
+        return true
+    }
+    if run.port=="" && kind!="TRACE" {return true}
+    if v.len()!=8u64 || v[1]!=ip || v[3]!="200" {return false}
+    if kind=="TRACE" {
+        if run.port!="" || run.sample.country=="" || v[4]!="1" || (std.num.parse_u64(v[2]) ?? 0u64)==0u64 {return false}
+        run.port=v[2].clone()
+        return true
+    }
+    if v[2]!=run.port || v[4]!="0" {return false}
+    let dt=std.num.parse_f64(v[7]) ?? return false
+    if !(dt>0.000001 && dt<=6.0) {return false}
+    if run.pings.len()<3u64 {
+        if kind!="PING" || v[5]!="0" || v[6]!="0" {return false}
+        run.pings.push((dt*1000.0+0.5).to_u64())
+        if run.pings.len()==3u64 {
+            let a=run.pings[0];let b=run.pings[1];let d=run.pings[2]
+            run.sample.latency=std.num.max<u64>(std.num.min<u64>(a,b),std.num.min<u64>(std.num.max<u64>(a,b),d))
+        }
+        return true
+    }
+    // Application throughput, including request/response overhead.
+    let rate=(10.48576/dt+0.5).to_u64()
+    if run.sample.down.len()<SPEED_COUNT {
+        if kind!="DOWN" || v[5]!="131072" || v[6]!="0" {return false}
+        run.sample.down.push(rate);run.downSeconds+=dt
+        run.sample.mbps=(10.48576*run.sample.down.len().to_f64()/run.downSeconds+0.5).to_u64()
+    } else {
+        if kind!="UP" || v[6]!="131072" || run.sample.up.len()>=SPEED_COUNT {return false}
+        run.sample.up.push(rate);run.upSeconds+=dt
+        run.sample.upload=(10.48576*run.sample.up.len().to_f64()/run.upSeconds+0.5).to_u64()
+    }
+    true
+}
+fn speed_stream(ip:str,source:str,c:AuthControl,inbox:std.sync.Channel<AuthControl>,replies:std.sync.Channel<AuthResult>)->Option<ExitSample> needs {std.sys.Process,std.sys.Clock} {
+    let command=std.sys.argv_command(["/usr/bin/curl","-q","--fail-early"])
+    // curl buffers write-out separately from the response body. Flush each
+    // record through a full stdio block, even with stdout connected to a pipe.
+    let pad=" "
+    for i in 0u64..14u64 {pad="$pad$pad"}
+    for kind in ["TRACE","PING","DOWN","UP"] {
+        if kind!="TRACE" {command.args.push("--next")}
+        for arg in ["-fsS","--no-buffer","--http1.1","--noproxy","*","--resolve","speed.cloudflare.com:443:$ip","--max-time","6","--max-filesize",if kind=="DOWN" {"131072"} else {"4096"},"-w","\n$kind %{remote_ip} %{local_port} %{response_code} %{num_connects} %{size_download} %{size_upload} %{time_total}\n$pad\n"] {command.args.push(arg.clone())}
+        if source!="" {command.args.push("--interface");command.args.push(source.clone())}
+        if kind=="UP" {command.args.push("--data-binary");command.args.push("@-")}
+        let endpoint=match kind {"TRACE"=>"cdn-cgi/trace","PING"=>"__down?bytes=0","DOWN"=>"__down?bytes=131072",_=>"__up"}
+        let count=if kind=="TRACE" {1u64} else if kind=="PING" {3u64} else {SPEED_COUNT}
+        for j in 0u64..count {
+            if kind!="TRACE" {command.args.push("-o");command.args.push("/dev/null")}
+            command.args.push("https://speed.cloudflare.com/$endpoint")
+        }
+    }
+    let opts=std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let body=std.bytes.Bytes.new();body.resize(131072u64,0u8)
+    let child=std.sys.spawn_io(command,opts) ?? return .None
+    child.write_all(body.view_of()) ?? {child.abort();return .None}
+    child.close_stdin()
+    let buf=std.bytes.Bytes.new();let line=std.bytes.Bytes.new()
+    defer buf.truncate_zeroize(0u64)
+    defer line.truncate_zeroize(0u64)
+    let run=SpeedRun {}
+    let start=std.sys.Clock.now()
+    loop {
+        if inbox.is_closed() || std.sys.Clock.now()-start>30000000000u64 {child.abort();return .None}
+        buf.truncate_zeroize(0u64)
+        let n=child.read_stdout_within(mut buf,7000000000u64) ?? {child.abort();return .None}
+        if n==0u64 {break}
+        for b in buf.view_of() {
+            if b==10u8 {
+                if line.len()==0u64 {continue}
+                let text=line.to_str() ?? {child.abort();return .None}
+                let ok=speed_line(mut run,text,ip)
+                std.text.zeroize(mut text);line.truncate_zeroize(0u64)
+                if !ok {child.abort();return .None}
+                if run.port!="" {
+                    if replies.try_send(AuthResult {id:c.id,phase:.Verified,meter:c.meter,sample:run.sample.clone()}) is .Err(_) {child.abort();return .None}
+                }
+            } else if b!=32u8 || line.len()>0u64 {
+                if line.len()>=4096u64 {child.abort();return .None}
+                line.push_byte(b)
+            }
+        }
+    }
+    let status=child.close_exit() ?? return .None
+    if !(status is .Code {code:0u8}) || run.sample.up.len()!=SPEED_COUNT || line.len()!=0u64 {return .None}
+    .Some(run.sample.clone())
+}
+
+test "meter streams verified samples in order with median idle latency and weighted throughput" {
+    let r=SpeedRun {}
+    let ip="192.0.2.7"
+    assert speed_line(mut r,"loc=FI",ip)
+    assert speed_line(mut r,"TRACE $ip 55122 200 1 152 0 0.21",ip)
+    for t in ["0.049","0.180","0.040"] {assert speed_line(mut r,"PING $ip 55122 200 0 0 0 $t",ip)}
+    assert r.sample.latency==49u64
+    assert !speed_line(mut r,"DOWN $ip 12345 200 0 131072 0 0.1",ip)
+    assert !speed_line(mut r,"DOWN $ip 55122 200 1 131072 0 0.1",ip)
+    assert !speed_line(mut r,"DOWN 192.0.2.8 55122 200 0 131072 0 0.1",ip)
+    assert !speed_line(mut r,"DOWN $ip 55122 200 0 131071 0 0.1",ip)
+    assert !speed_line(mut r,"UP $ip 55122 200 0 0 131072 0.1",ip)
+    for i in 0u64..SPEED_COUNT {
+        let t=if i%2u64==0u64 {"0.05"} else {"0.15"}
+        assert speed_line(mut r,"DOWN $ip 55122 200 0 131072 0 $t",ip)
+        assert r.sample.down.len()==i+1u64 && r.sample.up.len()==0u64
+    }
+    assert r.sample.mbps==105u64 && r.sample.down[0]==210u64 && r.sample.down[1]==70u64
+    assert !speed_line(mut r,"UP $ip 55122 200 0 0 12 0.2",ip)
+    assert !speed_line(mut r,"UP $ip 55122 503 0 0 131072 0.2",ip)
+    for i in 0u64..SPEED_COUNT {
+        assert speed_line(mut r,"UP $ip 55122 200 0 0 131072 0.2",ip)
+        assert r.sample.up.len()==i+1u64
+    }
+    assert r.sample.upload==52u64 && r.sample.phase==.Checking && r.sample.country=="FI"
+    assert exit_place(r.sample.country).name=="Финляндия"
+    let before=ExitCounters {rx:100u64,tx:120u64}
+    assert speed_counts(before,ExitCounters {rx:2210000u64,tx:2200000u64})
+    assert !speed_counts(before,ExitCounters {rx:2210000u64,tx:2000000u64})
+    assert !speed_counts(before,ExitCounters {rx:2200000u64,tx:2600000u64})
+    assert !speed_counts(before,ExitCounters {rx:20u64,tx:2200000u64})
+}
+
+test "meter does not attribute another flow to VPN or keep a partial result" {
+    let a=ExitCounters {rx:11u64,tx:22u64}
+    assert speed_verdict(a,ExitCounters {rx:2200000u64,tx:2200000u64})==.Measured
+    assert speed_verdict(a,ExitCounters {rx:2606904u64,tx:3627572u64})==.Busy
+    assert speed_verdict(a,ExitCounters {rx:2200000u64,tx:20u64})==.Unknown
+    assert speed_verdict(a,ExitCounters {rx:2200000u64,tx:2100u64})==.Unknown
+    let s=State {stage:.Choice,earth:WelcomeMotion {ready:true},device:Device {authRequest:4u64,authPhase:.Verified,identity:.Remembered}}
+    s.device.snapshot.inventory=Inventory {targets:["Wireguard1"],records:1u64,typed:1u64}
+    assert meter_offer(s)
+    let q=std.sync.Channel.new<AuthControl>(1u64)
+    defer std.sync.Channel.release(move q)
+    s.first=FirstUI {standalone:true,returning:true}
+    request_exit_meter(mut s,q,false)
+    assert q.try_recv() is .Ok(AuthControl {target:"Wireguard1",existingMeter:true,apply:false,meter:1u64,..})
+    assert !meter_ready(s) && s.first.sample.phase==.Checking
+    s.first.sample.phase=.Busy
+    assert meter_ready(s)
+    request_exit_meter(mut s,q,true)
+    assert q.try_recv() is .Ok(AuthControl {existingMeter:true,apply:false,meter:2u64,..})
+    assert s.first.sample.down.len()==0u64 && s.first.sample.up.len()==0u64
+}
+
+// Explicit local connection test, separate from the router proof channel.
+// Its results never enter the setup state or claim a verified tunnel.
+fn direct_meter(jobs:std.sync.Channel<AuthControl>,results:std.sync.Channel<AuthResult>) needs {std.sys.Process,std.sys.Clock} {
+    loop {
+        let c=jobs.recv() ?? break
+        if jobs.is_closed() {break}
+        let hosts=exit_hosts()
+        let sample=ExitSample {phase:.Unknown}
+        if hosts.len()>0u64 && !jobs.is_closed() {
+            if speed_stream(hosts[0],"",c,jobs,results) is .Some(data) {
+                sample=move data;sample.phase=.Busy
+            }
+        }
+        let _=results.try_send(AuthResult {id:c.id,phase:.Pending,meter:c.meter,sample:move sample})
+    }
+}
+fn local_meter_frame(mut s:State,jobs:std.sync.Channel<AuthControl>,results:std.sync.Channel<AuthResult>) {
+    if !s.first.networkOnly || !s.first.standalone || !s.first.returning {return}
+    if s.first.sample.phase==.Idle {
+        s.meterSerial+=1u64
+        s.first.sample.phase=.Checking
+        if jobs.try_send(AuthControl {id:0u64,accept:false,meter:s.meterSerial}) is .Err(_) {s.first.sample.phase=.Unknown}
+    }
+    while results.try_recv() is .Ok(r) {
+        if r.meter==s.meterSerial && s.first.sample.phase==.Checking {accept_meter_point(mut s,r.sample)}
+    }
+}
+fn accept_meter_point(mut s:State,data:ExitSample) {
+    if s.first.sample.country!=data.country {s.first.located=s.earth.idle}
+    if s.first.sample.down.len()!=data.down.len() || s.first.sample.up.len()!=data.up.len() {s.first.lastPoint=s.earth.idle}
+    s.first.sample=data.clone()
+}
+
+test "direct connection results cannot enter a verified setup or replace a newer measurement" {
+    let jobs=std.sync.Channel.new<AuthControl>(1u64)
+    let results=std.sync.Channel.new<AuthResult>(0u64)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move results)
+    let s=State {first:FirstUI {returning:true,standalone:true,networkOnly:true}}
+    local_meter_frame(mut s,jobs,results)
+    assert jobs.try_recv() is .Ok(AuthControl {meter:1u64,apply:false,..})
+    let _=results.try_send(AuthResult {id:0u64,phase:.Pending,meter:1u64,sample:ExitSample {phase:.Checking,country:"FI",down:[23u64]}})
+    local_meter_frame(mut s,jobs,results)
+    assert s.first.sample.down.len()==1u64 && !meter_ready(s)
+    let _=results.try_send(AuthResult {id:0u64,phase:.Pending,meter:1u64,sample:ExitSample {phase:.Busy,country:"FI",down:[23u64],up:[12u64]}})
+    local_meter_frame(mut s,jobs,results)
+    assert meter_ready(s) && s.first.sample.phase==.Busy
+    s.first.sample=ExitSample {}
+    let _=results.try_send(AuthResult {id:0u64,phase:.Pending,meter:1u64,sample:ExitSample {phase:.Busy,country:"FI"}})
+    local_meter_frame(mut s,jobs,results)
+    assert s.meterSerial==2u64 && s.first.sample.country=="" && s.first.sample.phase==.Checking
+    s.first=FirstUI {returning:true}
+    local_meter_frame(mut s,jobs,results)
+    assert s.first.sample.phase==.Idle
+}

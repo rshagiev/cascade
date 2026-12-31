@@ -1,0 +1,38 @@
+namespace cascade
+
+test "RCI config preserves section boundaries endpoints and exact deltas" {
+    let source="{\"message\":[\"! $$$$$$ Model: Alpha\",\"! $$$$$$ Version: 5.2\",\"interface Wireguard1\",\"    endpoint 93.184.216.90:443\",\"ip route 93.184.216.32 255.255.255.254 Wireguard1 auto\",\"!\"]}"
+    let raw=rci_running(source) ?? ""
+    let f=Frame {routesOnly:true}
+    assert rci_lines(mut f,std.bytes.of_str(raw).view_of())==.None
+    assert f.scan.model && f.scan.version && f.scan.ended && f.scan.count==1u64 && f.scan.endpoints.len()==1u64
+    let d=SetupDraft {base:f.scan.swap.stamp,commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",packs:[
+        ServicePack {id:"x",name:"Test",scope:"",popular:false,ranges:["93.184.216.32/30","93.184.216.35/32"]}]}
+    let added=route_delta(d,"Wireguard1",f.scan) ?? []
+    assert added.len()==1u64 && added[0]=="93.184.216.34 255.255.255.254 auto reject"
+    assert route_delta(d,"Wireguard2",f.scan) is .None
+    let after=f.scan.clone()
+    route_line(mut after,"ip route 93.184.216.34 255.255.255.254 Wireguard1 auto reject")
+    assert route_owned(f.scan,after,added,"Wireguard1")
+    route_line(mut after,"ip name-server 1.1.1.1")
+    assert !route_owned(f.scan,after,added,"Wireguard1")
+    d.packs[0].ranges.push("93.184.216.90/32")
+    assert route_delta(d,"Wireguard1",f.scan) is .None
+    for bad in ["{}","{\"message\":[],\"message\":[\"!\"]}","{\"message\":[12]}","{\"message\":[\"!\"],\"status\":[{\"status\":\"error\"}]}"] {
+        assert rci_running(bad) is .None
+    }
+}
+test "RCI HTTP 200 must carry a complete command acknowledgement" {
+    let f=Frame {}
+    assert rci_ack("{\"status\":[{\"status\":\"message\"}]}",mut f,false)==.Ready
+    assert rci_ack("{\"status\":[{\"status\":\"message\"},{\"status\":\"error\"}]}",mut f,false)==.Failed
+    assert rci_ack("{}",mut f,false)==.Invalid
+    assert rci_ack("{}",mut f,true)==.Invalid
+    assert rci_ack("{\"message\":[\"echo\"],\"continued\":null}",mut f,true)==.Waiting
+    assert rci_ack("{\"message\":[\"stats\"],\"continued\":true}",mut f,true)==.Waiting
+    assert rci_ack("{}",mut f,true)==.Ready
+    assert f.data.to_str()?=="echo\nstats\n"
+    assert !rci_path("/rci/../other") && !rci_path("https://example.org") && !rci_path("/rci/show/version\n")
+    assert rci_show_path("show interface Wireguard1")=="/rci/show/interface/Wireguard1"
+    assert rci_show_path("show interface Wireguard1\nup")==""
+}

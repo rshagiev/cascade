@@ -1,0 +1,58 @@
+namespace cascade
+
+@derive(Copy, Eq) enum ProfileKind { Unselected, WireGuard, Amnezia }
+@derive(Copy, Eq) enum Compatibility { Unknown, Recommended, CheckVersion, NativeWG, CheckProfile }
+@derive(Copy, Eq) enum Preparation { None, CheckComponent, InstallComponent, WaitUpdate, CheckUpdate }
+
+fn profile_kind(text: str) -> ProfileKind {
+    for raw in std.text.lines(text) {
+        let kv = std.text.split_once(raw,"=") ?? continue
+        let key = std.text.ascii_lower_str(std.text.trim(kv.before))
+        if std.text.trim(kv.after).len() > 0u64 && (key == "jc" || key == "jmin" || key == "jmax" ||
+            key == "s1" || key == "s2" || key == "s3" || key == "s4" || key == "h1" || key == "h2" || key == "h3" || key == "h4" || key == "i1") { return .Amnezia }
+    }
+    .WireGuard
+}
+
+fn compatibility(version: str, kind: ProfileKind) -> Compatibility {
+    if kind == .WireGuard { return .NativeWG }
+    let parts = std.text.split(version,".")
+    if parts.len() < 2u64 { return .Unknown }
+    let major = std.num.parse_u16(parts[0]) ?? return .Unknown
+    let minor = std.num.parse_u16(parts[1]) ?? return .Unknown
+    if major > 5u16 || (major == 5u16 && minor >= 2u16) { return .Recommended }
+    if kind == .Amnezia { .CheckProfile } else { .CheckVersion }
+}
+
+fn preparation(s: Snapshot) -> Preparation {
+    if s.update == .Running { return .WaitUpdate }
+    if s.update != .Idle { return .CheckUpdate }
+    match s.wireguard { .Listed => .None, .Absent => .InstallComponent, .Unknown => .CheckComponent }
+}
+
+fn evidence_step(d: Device) -> u8 {
+    if d.authPhase != .Verified || d.identity == .Unverified { return 3u8 }
+    if !matches_model(d.routerName,d.snapshot.model) || d.snapshot.version.len() == 0u64 { return 3u8 }
+    if d.snapshot.interfaces == 0u64 { return 5u8 }
+    if d.snapshot.routeState == .Pending { return 6u8 }
+    7u8
+}
+
+fn vpn_interface(id: str) -> bool {
+    for prefix in ["Wireguard","OpenVpn","L2TP","PPTP","SSTP","IPsec","IKEv2"] {
+        let suffix = std.text.strip_prefix(std.text.ascii_lower_str(id),std.text.ascii_lower_str(prefix)) ?? continue
+        let _ = std.num.parse_u16(suffix) ?? continue
+        return true
+    }
+    false
+}
+
+fn preparation_help(p: Preparation) -> str {
+    match p {
+        .WaitUpdate => "Идёт обновление. Дождитесь окончания и войдите снова."
+        .CheckUpdate => "Проверьте состояние обновления в панели роутера."
+        .CheckComponent => "Сверьте WireGuard VPN в списке компонентов роутера."
+        .InstallComponent => "Нужна отдельная установка WireGuard VPN в панели роутера."
+        .None => "Компонент WireGuard уже установлен."
+    }
+}

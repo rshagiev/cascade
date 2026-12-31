@@ -1,0 +1,235 @@
+namespace cascade
+
+// Only session receipts from confirmed additions can authorize a deletion.
+// A matching catalogue, an auto flag, or a remembered service is not a receipt.
+struct FoldPlan { add:Vec<str>=[], drop:Vec<str>=[], gateway:str="", metric:str="" }
+struct FoldProof {
+    owned:Vec<str>=[], active:Vec<str>=[], plan:FoldPlan=FoldPlan {},
+    outside:[u8;32]=std.crypto.sha256("other"), blocked:bool=false
+}
+fn fold_item(r:AddressRange)->str {
+    let count=r.last-r.first+1u64
+    let ip=setup_ip(r.first)
+    if count==1u64 {"$ip auto reject"} else {"$ip ${setup_ip(4294967296u64-count)} auto reject"}
+}
+fn fold_range(item:str)->Option<AddressRange> {
+    let r=route_record(std.text.split_whitespace(route_move(item,"Wireguard0",false))) ?? return .None
+    if !r.exclusive || r.mode!=.Auto || fold_item(r.range)!=item {return .None}
+    .Some(r.range)
+}
+fn fold_base(s:Snapshot)->bool {
+    let a=s.auditConfig
+    complete_read(s) && safe_scan(s) && s.proof.via==31u64 && resolver_bits(a)==31u64 &&
+    !s.unknownEndpoint && !s.proof.fold.blocked && a.policyCount==0u64 && a.assignedPolicies.len()==0u64 &&
+    a.bindingIds.len()==0u64 && a.vpnDnsRules==0u64 && a.otherDnsRules==0u64 && a.manualOther==0u64 &&
+    !s.auditRuntime.defaultVpn && s.proof.fold.active.len()>0u64
+}
+fn fold_cidr(r:AddressRange)->str {
+    let bits=32u64
+    let n=r.last-r.first+1u64
+    while n>1u64 {bits-=1u64;n/=2u64}
+    "${setup_ip(r.first)}/$bits"
+}
+// Compare the complete forwarding multiset, including connected and dynamic
+// routes. No policy projection is inferred from a default or a summary.
+fn fold_plan(s:Snapshot)->FoldPlan {
+    let p=FoldPlan {}
+    let f=s.proof.fold
+    if f.owned.len()<2u64 || !fold_base(s) {return p}
+    let target=repair_target(s)
+    let owner=std.text.ascii_lower_str(target)
+    let eligible=Vec.new<AddressRange>()
+    let guards=s.routeGuards.clone()
+    for ip in guide_dns() {guards.push(address_range(ip) ?? return FoldPlan {})}
+    for r in s.routeRecords {
+        if r.target!=owner || r.mode==.Unknown {return FoldPlan {}}
+        if r.exclusive && r.mode==.Auto && r.range.first!=r.range.last && swap_contains(f.owned,fold_item(r.range)) {
+            eligible.push(r.range)
+        } else {guards.push(r.range)}
+    }
+    eligible.sort_by {a,b=>a.first.cmp(b.first)}
+    let i=0u64
+    while i+1u64<eligible.len() {
+        let a=eligible[i];let b=eligible[i+1u64]
+        i+=1u64
+        let size=a.last-a.first+1u64
+        if a.first%(2u64*size)!=0u64 || b.first!=a.last+1u64 || b.last-b.first+1u64!=size || size>32768u64 {continue}
+        let parent=AddressRange {first:a.first,last:b.last}
+        if !catalog_public_range(parent) {continue}
+        let skip=false
+        for g in guards {if overlap(g,parent) {skip=true;break}}
+        if skip {continue}
+        let hits=0u64
+        for q in eligible {if overlap(q,parent) {hits+=1u64}}
+        if hits!=2u64 {continue}
+        let left=false;let right=false
+        let gw=p.gateway.clone();let metric=p.metric.clone()
+        for line in f.active {
+            let v=std.text.split_whitespace(line)
+            if v.len()!=5u64 {return FoldPlan {}}
+            if v[0]=="0.0.0.0/0" || v[0]=="default" {continue}
+            let net=address_range(v[0]) ?? return FoldPlan {}
+            if !overlap(net,parent) {continue}
+            if gw=="" {gw=v[1].clone();metric=v[4].clone()}
+            if v[1]!=gw || !route_is_ip(gw) || v[2]!=target || v[3]!="U" || v[4]!=metric || (std.num.parse_u64(metric) ?? 0u64)==0u64 {skip=true;break}
+            if v[0]==fold_cidr(a) && !left {left=true}
+            else if v[0]==fold_cidr(b) && !right {right=true}
+            else {skip=true;break}
+        }
+        if skip || !left || !right {continue}
+        p.gateway=move gw;p.metric=move metric
+        p.add.push(fold_item(parent));p.drop.push(fold_item(a));p.drop.push(fold_item(b))
+        i+=1u64
+        if p.drop.len()==32u64 {break}
+    }
+    move p
+}
+fn fold_cache(mut s:Snapshot) {
+    s.proof.fold.plan=fold_plan(s)
+}
+fn fold_keys(s:Snapshot)->Vec<str> {
+    let keys=Vec.new<str>()
+    for r in s.routeRecords {keys.push(route_key(r))}
+    move keys
+}
+fn fold_key(item:str,target:str)->str {
+    let r=route_record(std.text.split_whitespace(route_move(item,target,false))) ?? return ""
+    route_key(r)
+}
+fn fold_live(item:str,target:str,p:FoldPlan)->str {
+    let r=fold_range(item) ?? return ""
+    "${fold_cidr(r)} ${p.gateway} $target U ${p.metric}"
+}
+fn fold_minus(mut rows:Vec<str>,key:str)->bool {
+    for i in 0u64..rows.len() {
+        if rows[i]==key {let _=rows.remove(i) ?? return false;return true}
+    }
+    false
+}
+fn fold_verify(base:Snapshot,now:Snapshot,p:FoldPlan,added:Vec<str>,removed:Vec<str>)->bool {
+    let target=repair_target(base)
+    if !fold_base(now) || target!=repair_target(now) || base.model!=now.model || base.version!=now.version ||
+        base.interfaces!=now.interfaces || !same_stamp(base.proof.fold.outside,now.proof.fold.outside) ||
+        !same_stamp(base.proof.otherDns,now.proof.otherDns) || base.proof.active!=now.proof.active ||
+        base.auditRuntime.ipv6Default!=now.auditRuntime.ipv6Default {return false}
+    let keys=fold_keys(base)
+    let active=base.proof.fold.active.clone()
+    for item in added {keys.push(fold_key(item,target));active.push(fold_live(item,target,p))}
+    for item in removed {
+        if !fold_minus(mut keys,fold_key(item,target)) || !fold_minus(mut active,fold_live(item,target,p)) {return false}
+    }
+    swap_same(keys,fold_keys(now)) && swap_same(active,now.proof.fold.active)
+}
+
+fn fold_backup(home:str,base:Snapshot,p:FoldPlan,target:str)->bool needs {std.sys.Fs,std.sys.Clock} {
+    if home=="" {return false}
+    let path="$home/.cascade-rollback-${std.os.current_pid()}-${std.sys.Clock.now()}.txt"
+    let hash=std.enc.base64_str(base.stamp,.Standard)
+    let body="Cascade · $target · $hash\nVerify each entry against current state before recovery. Restore children first.\n"
+    for item in p.drop {body="$body${route_move(item,target,false)}\n"}
+    body="${body}Remove only confirmed additions after restoring all original routes.\n"
+    for item in p.add {body="$body${route_move(item,target,true)}\n"}
+    let file=std.sys.AtomicFile.create(path,0o600u32) ?? return false
+    file.write_all(body) ?? {file.abort();return false}
+    file.commit_durable(.Stable) ?? return false
+    (std.sys.Fs.read_text(path) ?? return false)==body
+}
+struct FoldDelta { added:Vec<str>=[], removed:Vec<str>=[] }
+@derive(Copy,Eq) enum FoldStatus { Complete, Partial, Uncertain }
+// One bounded batch. Reconcile only the issued keys, never adopt an unrelated
+// delta. A failed transport, a missing active route or foreign edits stop writes.
+fn fold_batch(mut term:RciSession,base:Snapshot,mut s:Snapshot,p:FoldPlan,mut d:FoldDelta,items:Vec<str>,remove:bool,undo:bool,c:AuthControl,controls:std.sync.Channel<AuthControl>)->FoldStatus needs {std.sys.Process,std.sys.Clock} {
+    if items.len()==0u64 {return .Complete}
+    let target=repair_target(base)
+    let lines=Vec.new<str>()
+    for item in items {lines.push(route_move(item,target,remove))}
+    let ack=rci_routes_batch(mut term,lines,c,controls)
+    if ack!=.None && ack!=.Rejected {return .Uncertain}
+    if refresh_audit(mut term,mut s,c.id,controls)!=.None {return .Uncertain}
+    let current=fold_keys(s)
+    let count=0u64
+    for item in items {
+        if swap_contains(current,fold_key(item,target))==remove {continue}
+        count+=1u64
+        if !undo {
+            if remove {d.removed.push(item.clone())} else {d.added.push(item.clone())}
+        } else if remove {
+            if !fold_minus(mut d.added,item) {return .Uncertain}
+        } else if !fold_minus(mut d.removed,item) {return .Uncertain}
+    }
+    if !fold_verify(base,s,p,d.added,d.removed) {return .Uncertain}
+    if ack==.None && count==items.len() {.Complete} else {.Partial}
+}
+fn execute_fold(mut term:RciSession,mut s:Snapshot,c:AuthControl,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>,home:str)->AuthResult needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let base=s.clone()
+    let target=repair_target(base)
+    let p=fold_plan(base)
+    let total=p.add.len()+p.drop.len()
+    if !c.accept || !c.apply || c.undo || !c.backup || c.prepare || c.inspect!=0u64 || c.meter!=0u64 || c.auditSerial==0u64 || c.serial!=0u64 || c.dns || c.routes ||
+        identity==.Unverified || target=="" || c.target!=target || !same_stamp(c.digest,base.stamp) ||
+        total==0u64 || !swap_same(p.add,base.proof.fold.plan.add) || !swap_same(p.drop,base.proof.fold.plan.drop) {
+        return finish_repairs(c,identity,.Changed,s,0u64,total)
+    }
+    // Route transport requires a nonzero operation serial. The outer worker
+    // and all replies remain scoped to the reviewed audit serial.
+    let op=c.clone();op.serial=c.auditSerial
+    let startup=SwapRead {}
+    if swap_read(mut term,mut startup,true,op,controls)!=.None || !same_stamp(startup.stamp,base.stamp) {return finish_repairs(c,identity,.Changed,s,0u64,total)}
+    if probe_tunnel(mut term,target,op,controls)!=.None {return finish_repairs(c,identity,.ProbeFailed,s,0u64,total)}
+    if !fold_backup(home,base,p,target) {return finish_repairs(c,identity,.BackupFailed,s,0u64,total)}
+    if refresh_audit(mut term,mut s,c.id,controls)!=.None || !same_stamp(s.stamp,base.stamp) || !fold_verify(base,s,p,[],[]) {return finish_repairs(c,identity,.Changed,s,0u64,total)}
+    let d=FoldDelta {}
+    let ok=true
+    for remove in [false,true] {
+        let n=d.added.len()+d.removed.len()
+        if replies.try_send(progress_event(c,identity,.Writing,n,total)) is .Err(_) {return repair_loss(c.id,.Cancelled)}
+        let items=if remove {p.drop.clone()} else {p.add.clone()}
+        let result=fold_batch(mut term,base,mut s,p,mut d,items,remove,false,op,controls)
+        if result==.Uncertain {return repair_loss(c.id,.Unexpected)}
+        if result==.Partial {ok=false;break}
+    }
+    if ok && probe_tunnel(mut term,target,op,controls)==.None {
+        let want=SwapRead {stamp:s.stamp}
+        if swap_save(mut term,want,op,controls)!=.None || refresh_audit(mut term,mut s,c.id,controls)!=.None ||
+            !same_stamp(s.stamp,want.stamp) || !fold_verify(base,s,p,d.added,d.removed) {return repair_loss(c.id,.Unexpected)}
+        fold_preferences(home,term.pin,term.target.realm,c.id,identity,base,p,target)
+        s.proof.fold.owned=base.proof.fold.owned.clone()
+        for row in d.removed {let _=fold_minus(mut s.proof.fold.owned,row)}
+        for row in d.added {s.proof.fold.owned.push(row.clone())}
+        fold_cache(mut s)
+        return finish_repairs(c,identity,.Applied,s,total,total)
+    }
+    let _=replies.try_send(progress_event(c,identity,.Undoing,0u64,total))
+    if refresh_audit(mut term,mut s,c.id,controls)!=.None || !fold_verify(base,s,p,d.added,d.removed) {return repair_loss(c.id,.Unexpected)}
+    let restore=d.removed.clone()
+    if fold_batch(mut term,base,mut s,p,mut d,restore,false,true,op,controls)!=.Complete {return repair_loss(c.id,.Unexpected)}
+    let clear=d.added.clone()
+    if fold_batch(mut term,base,mut s,p,mut d,clear,true,true,op,controls)!=.Complete ||
+        !fold_verify(base,s,p,[],[]) || probe_tunnel(mut term,target,op,controls)!=.None {return repair_loss(c.id,.Unexpected)}
+    finish_repairs(c,identity,.Restored,s,0u64,total)
+}
+
+// A preference may be anchored to either child. Rebind only after both the
+// saved and the running parent have been verified. This is never an input to
+// planning and can never authorize a router command.
+fn fold_preferences(home:str,pin:str,realm:str,id:u64,identity:Identity,base:Snapshot,p:FoldPlan,target:str) needs {std.sys.Fs} {
+    if !private_dir("$home/.cascade-services",false) {return}
+    let prior=State {device:Device {routerName:realm.clone(),access:.Active,authPhase:.Verified,identity,authRequest:id,snapshot:base.clone()},work:Work {target:target.clone()},recovery:Recovery {pin:pin.clone()}}
+    let path=preference_path(prior,home)
+    if path=="" {return}
+    let data=read_preferences(prior,path) ?? return
+    for item in p.drop {
+        let rec=route_record(std.text.split_whitespace(route_move(item,target,false))) ?? return
+        if data.anchor!=route_anchor(rec) {continue}
+        for parent in p.add {
+            let r=route_record(std.text.split_whitespace(route_move(parent,target,false))) ?? return
+            if !overlap(rec.range,r.range) {continue}
+            let current=read_preferences(prior,path) ?? return
+            if std.json.encode(data)!=std.json.encode(current) {return}
+            data.anchor=route_anchor(r)
+            let raw=std.json.encode(data)
+            if raw.len()<=4096u64 {let _=private_write(path,raw)}
+            return
+        }
+    }
+}

@@ -1,0 +1,128 @@
+namespace cascade
+
+@derive(Copy,Eq) enum WebState { Unavailable, Changed, Invalid, Certificate, Redirect, Denied, Limited, Busy, Unsupported, Version }
+struct WebTarget {generation:u64,address:str,realm:str,port:u16,host:str=""}
+struct WebResult {target:WebTarget,state:WebState,version:str="",components:Vec<str>=[],
+    update:UpdateState=.Unknown}
+// Only the narrow version response can reach the UI.
+@derive(std.Json) struct WebNdm {components:str}
+@derive(std.Json) struct WebVersion {title:str,model:str,ndw:WebNdm}
+fn web_response(t:WebTarget,status:u16,body:[u8]) -> WebResult {
+    let r=WebResult {target:t.clone(),state:.Unsupported}
+    if status!=200u16 {
+        r.state=if status>=300u16 && status<400u16 {.Redirect} else if status==401u16 || status==403u16 {.Denied}
+            else if status==429u16 {.Limited} else if status==503u16 {.Busy} else {.Unsupported}
+        return move r
+    }
+    if body.len()==0u64 || body.len()>65536u64 {return move r}
+    let doc=std.json.Doc.parse_bytes(body) ?? return move r
+    let root=doc.root()
+    if !web_unique(root,"title") || !web_unique(root,"model") || !web_unique(root,"ndw") {return move r}
+    let ndw=root.get("ndw") ?? return move r
+    if !web_unique(ndw,"components") {return move r}
+    let v=doc.decode<WebVersion>() ?? return move r
+    if status_version(v.title)=="" || v.model=="" {return move r}
+    if !matches_model(t.realm,v.model) {
+        let short=std.text.split_once(v.model," (") ?? return WebResult {target:t.clone(),state:.Changed}
+        if !matches_model(t.realm,short.before) {return WebResult {target:t.clone(),state:.Changed}}
+    }
+    let parts=Vec.new<str>()
+    for part in std.text.split(v.ndw.components,",") {
+        let id=std.text.trim(part)
+        if !component_id_valid(id) || parts.len()>=1024u64 || swap_contains(parts,id) {return move r}
+        parts.push(id.clone())
+    }
+    // The reported list alone cannot establish absence or authorize installation.
+    r.components=move parts
+    r.version=v.title.clone()
+    r.state=.Version
+    move r
+}
+
+fn web_host(t:WebTarget) -> str {
+    let ip=std.sys.Ipv4Addr.parse(t.address) ?? return ""
+    if !local_router(ip) || t.realm=="" || t.generation==0u64 || t.port==0u16 {return ""}
+    let b=ip.octets()
+    if t.address!="${b[0]}.${b[1]}.${b[2]}.${b[3]}" {return ""}
+    if t.host=="" {return t.address.clone()}
+    let host=std.text.ascii_lower_str(t.host)
+    if !setup_domain(host) || !std.text.contains(host,".") || std.text.ends_with(host,".localhost") {return ""}
+    let labels=std.text.split(host,".")
+    let last=labels[labels.len()-1u64]
+    if last.len()<2u64 {return ""}
+    for ch in std.bytes.of_str(last) {if ch<97u8 || ch>122u8 {return ""}}
+    move host
+}
+fn web_command(t:WebTarget,host:str,flow:WebFlow) -> std.sys.Command {
+    let path=match flow.phase {
+        .Inspect=>"/rci/show/version"
+        .Update=>"/rci/show/components/status"
+        _=>flow.endpoint.clone()
+    }
+    web_path_command(t,host,path,65536u64,6u64)
+}
+fn web_path_command(t:WebTarget,host:str,path:str,limit:u64,seconds:u64) -> std.sys.Command {
+    let curl=if std.os.windows() {"C:\\Windows\\System32\\curl.exe"} else {"/usr/bin/curl"}
+    // The local discovery challenge was read on port 80. Keep the entire
+    // interactive session on that origin. A named origin always requires TLS.
+    let local=t.host=="" && host==t.address
+    let scheme=if local {"http"} else {"https"}
+    let port=if local {"80"} else {"443"}
+    let cmd=std.sys.argv_command([curl,"-q","--silent","--noproxy","*","--proto","=$scheme",
+        "--connect-timeout","3","--max-time","$seconds","--max-filesize","$limit","--max-redirs","0",
+        "--connect-to","::${t.address}:$port","--header","Accept: application/json","--http1.1",
+        "--include","--config","-"])
+    if !local {cmd.args.push("--tlsv1.2")}
+    cmd.args.push("--url")
+    cmd.args.push("$scheme://$host$path")
+    cmd.env=.Some([])
+    std.sys.timeout(mut cmd,(seconds+2u64)*1000000000u64)
+    move cmd
+}
+fn web_config(flow:WebFlow) -> std.bytes.Bytes {
+    let buf=std.bytes.Bytes.new()
+    if flow.cookie!="" {
+        buf.push_str("header = \"Cookie: ")
+        buf.push_str(flow.cookie)
+        buf.push_str("\"\n")
+    }
+    if flow.body!="" {
+        buf.push_str("header = \"Content-Type: application/json\"\ndata = \"")
+        for b in std.bytes.of_str(flow.body) {
+            if b==34u8 || b==92u8 {buf.push_byte(92u8)}
+            buf.push_byte(b)
+        }
+        buf.push_str("\"\n")
+    }
+    move buf
+}
+fn web_exchange(mut flow:WebFlow,t:WebTarget,user:str,password:[u8],cmd:std.sys.Command) -> Option<WebResult> needs {std.sys.Process} {
+    let err=WebResult {target:t.clone(),state:.Unavailable}
+    let opts=std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child=std.sys.spawn_io(cmd,opts) ?? return .Some(move err)
+    let config=web_config(flow)
+    defer config.truncate_zeroize(0u64)
+    if config.len()>0u64 {child.write_all(config.view_of()) ?? {child.abort();return .Some(move err)}}
+    child.close_stdin()
+    let data=std.bytes.Bytes.new()
+    defer data.truncate_zeroize(0u64)
+    loop {
+        let n=child.read_stdout_within(mut data,7500000000u64) ?? {child.abort();return .Some(move err)}
+        if n==0u64 {break}
+        if data.len()>81924u64 {child.abort();return .Some(move err)}
+    }
+    let status=child.close_exit() ?? return .Some(move err)
+    if status is .Code {code} {
+        if code==60u8 || code==51u8 || code==77u8 {err.state=.Certificate}
+        if code!=0u8 {return .Some(move err)}
+    } else {return .Some(move err)}
+    err.state=.Unsupported
+    let response=data.to_str() ?? return .Some(move err)
+    defer std.text.zeroize(mut response)
+    let pair=std.text.split_once(response,"\r\n\r\n") ?? return .Some(move err)
+    defer std.text.zeroize(mut pair.before)
+    defer std.text.zeroize(mut pair.after)
+    let h=web_headers(pair.before) ?? return .Some(move err)
+    defer std.text.zeroize(mut h.cookie)
+    web_advance(mut flow,t,user,password,h,pair.after)
+}

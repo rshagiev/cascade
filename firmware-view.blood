@@ -1,0 +1,230 @@
+namespace cascade
+
+fn flash_title(s:State) -> str {
+    if s.preparation.open && s.flash.phase==.Ready {
+        if s.preparation.stopped {return "Обновление прервано"}
+        if !s.preparation.allowed {return "Обновление недоступно"}
+        return "Обновить роутер"
+    }
+    if s.first.component {return if s.flash.phase==.Complete {"WireGuard установлен"} else {"Устанавливаем WireGuard"}}
+    if s.flash.phase==.Complete {"Роутер обновлён"} else if flash_busy(s.flash) {"Обновление KeeneticOS"} else if s.updateDraft.review {"План обновления"} else if s.device.snapshot.availability==.Current {"Компоненты KeeneticOS"} else {"Обновить KeeneticOS"}
+}
+fn flash_description(s:State) -> str {
+    if s.preparation.open && s.flash.phase==.Ready {return if s.preparation.maintenance {"Проверьте состояние роутера."} else {"AmneziaWG 3.1 · рекомендуем ОС 5.2 или новее."}}
+    if s.preparation.open && s.flash.phase==.Complete {return "Версия и компоненты проверены."}
+    if s.preparation.open && s.flash.phase==.Verify {return "Проверяем версию и компоненты."}
+    if s.first.component {return match s.flash.phase {
+        .Backup | .Check=>"Проверяем настройки для отката.",.Write=>"Добавляем поддержку WireGuard и AmneziaWG.",.Contact=>"Завершаем установку.",.Reboot=>"Ждём перезапуска роутера.",.Verify=>"Проверяем компоненты.",_=>"Компоненты готовы."
+    }}
+    let ver=display_release(if s.preparation.open {s.preparation.version.clone()} else if s.device.snapshot.offer=="" {s.device.snapshot.version.clone()} else {s.device.snapshot.offer.clone()})
+    match s.flash.phase {
+        .Ready => if s.updateDraft.review {"Проверьте изменения перед установкой."} else if s.visualPreview {"Настройки и подключения сохранятся."} else {"Проверьте состав обновления."}
+        .Backup => "Создаём резервную копию."
+        .Check => "Проверяем резервную копию."
+        .Write => "Записываем KeeneticOS $ver."
+        .Contact => "Завершаем запись прошивки."
+        .Reboot => "Ждём подключения к роутеру."
+        .Verify => "Сверяем установленную версию."
+        .Complete => "KeeneticOS $ver установлена."
+    }
+}
+fn flash_action(s:State) -> str {
+    if s.preparation.open {
+        if s.flash.phase==.Complete {return "Продолжаем…"}
+        if flash_busy(s.flash) {return "Обновление…"}
+        if prep_retry(s) {return "Проверить снова"}
+        if !s.preparation.allowed {return "Недоступно"}
+        return "Обновить и продолжить"
+    }
+    if flash_busy(s.flash) {"Обновление…"} else if s.flash.phase==.Complete {"Повторить показ  ↻"} else if s.visualPreview {"Обновить  →"} else if s.updateDraft.review {"Установить  →"} else {"Проверить план  →"}
+}
+fn flash_close(mut s:State) {
+    if !s.updateOpen || s.flash.leaving || flash_busy(s.flash) {return}
+    flash_rewind(mut s.flash)
+    if !s.flash.approach {s.flash.age=0.0}
+    flash_arrive(mut s)
+}
+fn flash_back(mut s:State) {
+    if s.updateDraft.review {s.updateDraft.review=false;s.flash.details=true}
+    else {flash_close(mut s)}
+}
+fn flash_status(phase:UpdatePhase) -> u64 {
+    match phase {.Backup=>0u64,.Check=>1u64,.Write|.Contact=>2u64,.Reboot=>3u64,.Verify=>4u64,.Complete=>5u64,.Ready=>6u64}
+}
+fn can_add_component(s:State,id:str) -> bool {
+    if s.visualPreview || !s.updateOpen || s.preparation.open || s.updateDraft.review || s.flash.phase!=.Ready || s.flash.leaving {return false}
+    let part=component_for(s.device.snapshot.updateCatalog,id) ?? return false
+    part.installed=="" && !part.locked && update_lock(s.device.snapshot,id)==""
+}
+fn flash_component(s:State,id:str) -> str {
+    let part=component_for(s.device.snapshot.updateCatalog,id) ?? return "Нет данных"
+    if draft_changed(s.updateDraft,id) && part.installed=="" {"Добавить"}
+    else if part.installed!="" {"Сохранить"} else {"Не устанавливать"}
+}
+fn flash_summary(s:State,i:u64) -> str {
+    if i==0u64 {return "Автоматически"}
+    if i==1u64 {return if !inventory_known(s.device.snapshot.inventory) {"Нет данных"} else if s.device.snapshot.vpn>0u64 {"Сохранить"} else {"Нет профилей"}}
+    if i==2u64 {
+        let cfg=s.device.snapshot.auditConfig
+        return if !cfg.known {"Нет данных"} else if cfg.doh+cfg.dot>0u64 {"Сохранить"} else {"Не настроен"}
+    }
+    ""
+}
+fn flash_note(s:State) -> str {
+    if s.preparation.open && s.flash.phase==.Ready {
+        if !s.preparation.allowed {return if !s.preparation.stopped && !s.visualPreview {"${s.preparation.reason} После ручного обновления войдите снова."} else {s.preparation.reason.clone()}}
+        return "Интернет ненадолго пропадёт. Cascade подключится снова автоматически."
+    }
+    match s.flash.phase {
+        .Ready => if s.visualPreview {"Cascade сохранит и проверит копию настроек. При перезагрузке связь ненадолго прервётся."}
+        else if !update_catalog_complete(s.device.snapshot.updateCatalog) {"Каталог неполный или очередь изменилась. Планирование недоступно."}
+        else if s.updateDraft.review {"После проверки копии роутер перезапустится. Связь ненадолго прервётся."}
+        else if !s.device.snapshot.routeMappingKnown || !s.device.snapshot.auditConfig.known || !inventory_known(s.device.snapshot.inventory) {"Список настроек неполный. Повторите вход."}
+        else if !update_available(s) && s.device.snapshot.availability==.Current {"Выберите недостающие компоненты в составе обновления."}
+        else if !update_available(s) {"Не удалось подтвердить доступную версию. Повторите вход."}
+        else {"Установленные компоненты сохранятся. Перед записью проверьте план."}
+        .Backup | .Check => "Запись начнётся после проверки копии."
+        .Write | .Contact => "Не отключайте питание роутера. При перезагрузке связь прервётся."
+        .Reboot => "Cascade подключится снова автоматически."
+        .Verify => "Проверяем версию KeeneticOS."
+        .Complete => "Связь восстановлена. Настройки сохранены."
+    }
+}
+fn draw_updater(s:State,mut v:ui.View<Msg>) {
+    let phase=s.flash.phase
+    let current=flash_status(phase)
+    let ready=phase==.Ready
+    let more=s.flash.details || s.updateDraft.review
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let dim=ui.Color.srgb(152u8,147u8,140u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let normal=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let faint=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let accent=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let divider=v.style(ui.Style {bg:.Some(ui.Color.srgb(72u8,67u8,62u8,1.0))})
+    let mark=v.style(ui.Style {bg:.Some(red)})
+    let hint=v.style(ui.Style {hover_bg:.Some(ui.Color.srgb(23u8,21u8,19u8,1.0))})
+    let idle=v.style(ui.Style {})
+    let w=v.width()-509.0
+    let exitFade=v.style(ui.Style {opacity:if s.flash.leaving {smooth_unit(s.flash.age/760.0)} else {1.0}})
+    v.row("update-layout",ui.Box {h:.Fill}) {mut v=>
+        v.stack("firmware",ui.Box {w:.Fixed(427.0),h:.Fill}) {mut v=>
+            v.col("titles",ui.Box {style:exitFade,w:.Fixed(427.0),gap:7.0}) {mut v=>
+                let title=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(30.0,ui.FACE_SEMIBOLD)})
+                let sub=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(14.0,ui.FACE_MONO)})
+                v.text("title",flash_title(s),title)
+                v.text("subtitle",flash_description(s),sub)
+            }
+            flash_art(s,mut v)
+        }
+        v.stack("rail",ui.Box {style:exitFade,w:.Fixed(2.0),h:.Fixed(406.0)}) {mut v=>
+            v.rect("line",ui.Box {w:.Fixed(1.0),h:.Fill,style:divider})
+            v.col("cursor",ui.Box {pad:ui.Insets {top:12.0,specified:true}}) {mut v=>v.rect("mark",ui.Box {w:.Fixed(2.0),h:.Fixed(16.0),style:mark})}
+        }
+        v.rect("gap",ui.Box {w:.Fixed(16.0)})
+        v.col("components",ui.Box {style:exitFade,w:.Fixed(w),h:.Fill}) {mut v=>
+            v.row("header",ui.Box {h:.Fixed(40.0),align:.Center}) {mut v=>
+                v.text("caption",if !ready {"УСТАНОВКА"} else if s.preparation.maintenance {"ОБНОВЛЕНИЕ"} else if s.preparation.open {"ОБНОВЛЕНИЕ ДЛЯ VPN"} else if s.updateDraft.review {"ПЛАН ИЗМЕНЕНИЙ"} else if more {"СОСТАВ ОБНОВЛЕНИЯ"} else {"ПОДГОТОВКА К ОБНОВЛЕНИЮ"},normal)
+                if !ready {v.space();v.text("version",if s.preparation.open {display_release(s.preparation.version)} else if s.first.component {"WIREGUARD"} else {"KEENETICOS ${display_release(s.device.snapshot.offer)}"},faint)}
+            }
+            v.rect("line",ui.Box {h:.Fixed(1.0),style:divider})
+            let labels=if s.first.component {["Резервная копия","Проверка копии","Установка компонентов","Перезагрузка","Проверка компонентов"]} else if !ready {["Резервная копия","Проверка копии","Запись прошивки","Перезагрузка","Проверка версии"]} else if s.preparation.open {["Версия ОС","Резервная копия","Компоненты","Для VPN",""]} else if more {["WireGuard","DNS-over-HTTPS","DNS-over-TLS","",""]} else {["Резервная копия","Подключение VPN","Защищённый DNS","",""]}
+            let ids=["wireguard","dns-https","dns-tls"]
+            let count=if !ready {5u64} else if s.preparation.open {4u64} else {3u64}
+            for i in 0u64..count {
+                let key=if ready && more && !s.preparation.open {ids[i].clone()} else {""}
+                let editable=ready && more && can_add_component(s,key)
+                let value=if !ready {
+                    if i<current {"Готово"} else if i>current {""} else {match phase {.Backup=>"Сохранение",.Check|.Verify=>"Проверка",.Write=>"Запись",.Contact=>"Завершение",.Reboot=>"Ожидание",_=>""}}
+                } else if s.preparation.open {prep_value(s,i)} else if more {flash_component(s,key)} else {flash_summary(s,i)}
+                let dots=std.num.max<f32>(0.0,w-62.0-7.3*(std.text.grapheme_count(labels[i])+std.text.grapheme_count(value)).to_f32())
+                let ok=!(ready && s.preparation.open) && i<current && value!="Нет данных" && value!="Требуется"
+                v.row("step-$i",ui.Box {h:.Fixed(52.0),align:.Center,gap:7.0,style:if editable {hint}else{idle}}) {mut v=>
+                    if editable {v.on_click(.ToggleUpdateComponent {id:key.clone()})}
+                    v.text("check",if ok {"✓"} else if i==current {"›"} else {"·"},if ok || i==current {accent} else {faint})
+                    v.text("index","0${i+1u64}",if i==current {accent} else {faint})
+                    v.text_box("label",labels[i],.Fixed(7.3*std.text.grapheme_count(labels[i]).to_f32()+2.0),.Fixed(17.0),if i>current {faint}else{normal})
+                    v.canvas("dots",ui.Size {w:dots,h:2.0}) {mut c,_=>
+                        for j in 0u64..(dots/5.0).to_u64() {audit_dot(mut c,2.5+j.to_f32()*5.0,1.0,0.7,ui.Color.srgb(101u8,95u8,88u8,1.0))}
+                    }
+                    v.space()
+                    v.text("value",value,if i==current || draft_changed(s.updateDraft,key) {accent} else {faint})
+                }
+            }
+            if ready && s.preparation.open {
+                v.rect("prep-gap",ui.Box {h:.Fixed(34.0)})
+            } else if ready {
+                v.row("more",ui.Box {h:.Fixed(52.0),align:.Center,pad:ui.Insets {left:38.0,specified:true},style:hint}) {mut v=>
+                    if s.updateDraft.review {v.on_click(.Back)} else {v.on_click(.FlashDetails)}
+                    v.text("link",if s.updateDraft.review {"←  К составу"} else if more {"←  К подготовке"} else {"Состав обновления  →"},normal)
+                }
+            }
+            v.rect("rule",ui.Box {h:.Fixed(1.0),style:divider})
+            v.rect("air",ui.Box {h:.Fixed(16.0)})
+            v.text("state",if ready && s.preparation.open {if s.preparation.allowed {"Роутер перезапустится"} else {"Причина остановки"}} else if s.first.component {match phase {.Backup|.Check=>"Проверяем настройки для отката",.Write|.Contact=>"Настройки для отката проверены",.Reboot=>"Роутер перезагружается",.Verify=>"Проверка WireGuard",_=>"Компоненты готовы"}} else {match phase {.Ready=>"Перед обновлением",.Backup=>"Создаём резервную копию",.Check=>"Проверяем копию",.Write|.Contact=>"Копия сохранена и проверена",.Reboot=>"Роутер перезагружается",.Verify=>"Связь восстановлена",.Complete=>"Обновление завершено"}},normal)
+            v.rect("spacing",ui.Box {h:.Fixed(5.0)})
+            v.text_box("notice",if s.first.component {"После перезапуска может потребоваться повторный вход."} else {flash_note(s)},.Fill,.Hug,faint)
+        }
+    }
+}
+
+test "firmware preview keeps the inspected version and does not advance live plans" {
+    let s=State {stage:.Router,device:preview_device(),diagnosticStep:7u8}
+    s.device.snapshot.availability=.Available
+    s.device.snapshot.offer="5.3"
+    s.device.snapshot.updateCatalog=Catalog {local:"5.2",offered:"5.3",channel:"stable",localChannel:"stable",
+        parts:[UpdateComponent {id:"base",version:"1",installed:"1",queuedKnown:true,queued:true}]}
+    updater_open(mut s)
+    assert s.updateOpen && !can_continue(s)
+    s.device.authRequest=7u64
+    s.device.snapshot.routeMappingKnown=true
+    s.device.snapshot.auditConfig.known=true
+    assert can_continue(s)
+    flash_start(mut s)
+    assert s.flash.phase==.Ready
+    s.visualPreview=true
+    let _=preview_reduce(mut s,.FlashDetails,ui.Cmds.new<Msg>())
+    assert s.flash.details
+    let _=preview_reduce(mut s,.ReviewUpdate,ui.Cmds.new<Msg>())
+    assert s.flash.phase==.Backup && !s.flash.details && !can_continue(s)
+    assert flash_phase(2599.0)==.Check && flash_phase(2600.0)==.Write
+    assert flash_progress(8600.0)==0.5 && flash_progress(14600.0)==1.0
+    assert flash_phase(14600.0)==.Contact && flash_phase(15700.0)==.Reboot
+    assert flash_phase(18200.0)==.Verify
+    s.flash.phase=flash_phase(19800.0)
+    assert s.flash.phase==.Complete && can_continue(s) && s.device.snapshot.version=="5.2"
+    flash_start(mut s)
+    assert s.flash.phase==.Backup && s.flash.elapsed==0.0
+}
+
+test "reverse orbit keeps the offered release on Back and accepts only preview success" {
+    let s=State {visualPreview:true,stage:.Router,device:preview_device(),diagnosticStep:7u8}
+    s.device.snapshot.availability=.Available;s.device.snapshot.offer="5.3"
+    updater_open(mut s)
+    s.flash.approach=true;s.flash.age=700.0
+    flash_back(mut s)
+    assert s.flash.leaving && s.updateOpen && s.flash.returnFrom==700.0
+    flash_return_clock(mut s.flash,1000000000u64)
+    flash_return_clock(mut s.flash,1200000000u64)
+    assert s.flash.age==450.0
+    flash_back(mut s)
+    flash_return_clock(mut s.flash,1600000000u64)
+    flash_arrive(mut s)
+    assert !s.updateOpen && can_offer(s) && s.device.snapshot.version=="5.2"
+    updater_open(mut s)
+    s.flash.approach=true;s.flash.age=9000.0;s.flash.phase=.Write
+    flash_back(mut s)
+    assert !s.flash.leaving && s.updateOpen
+    s.flash.phase=.Complete
+    flash_rewind(mut s.flash)
+    flash_return_clock(mut s.flash,3000000000u64)
+    assert s.flash.age==1800.0 && s.device.snapshot.version=="5.2"
+    flash_return_clock(mut s.flash,4500000000u64)
+    flash_arrive(mut s)
+    assert !s.updateOpen && !can_offer(s) && s.device.snapshot.version=="5.3"
+    assert s.device.snapshot.availability==.Current && s.device.snapshot.offer==""
+    s.visualPreview=false;s.updateOpen=true;s.flash.phase=.Complete;s.flash.leaving=true
+    s.device.snapshot.offer="5.4"
+    flash_arrive(mut s)
+    assert s.device.snapshot.version=="5.3"
+}

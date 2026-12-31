@@ -1,0 +1,197 @@
+namespace cascade
+
+// Freeze exactly what is being confirmed. Catalog refresh and a subsequent
+// session cannot replace the selection while the confirmation is on screen.
+struct RouteReview { resolution:bool=false,lines:Vec<str>=[],skipped:u64=0u64,example:str="",
+    id:u64=0u64,target:str="",draft:SetupDraft=SetupDraft {},added:u64=0u64,
+    confirmed:u64=0u64,total:u64=0u64,note:str=""
+}
+fn route_review(s:State) -> bool {s.stage==.Review && s.work.intent==.AddRoutes}
+fn review_routes(mut s:State) {
+    if s.stage!=.Routes || s.work.intent!=.AddRoutes || !can_continue(s) || s.flight.active {return}
+    let d=SetupDraft {commit:s.routeCatalog.commit.clone(),base:s.device.snapshot.stamp}
+    for i in s.work.selectedPacks {
+        if i>=s.routeCatalog.packs.len() {return}
+        d.packs.push(s.routeCatalog.packs[i].clone())
+    }
+    let review=RouteReview {id:s.device.authRequest,target:s.work.target.clone(),draft:move d,added:s.work.catalogRangeCount}
+    if !s.visualPreview {
+        if !s.work.coverageKnown || !s.device.snapshot.routeMappingKnown || !s.device.snapshot.auditConfig.known {
+            review.note="Не удалось проверить маршруты. Повторите вход."
+        } else if !public_sha(s.routeCatalog.commit) {
+            review.note="Обновите каталог сервисов."
+        } else {
+            let check=Work {target:s.work.target.clone(),selectedPacks:s.work.selectedPacks.clone()}
+            seed_existing_packs(mut check,s.routeCatalog,s.device.snapshot)
+            if s.device.snapshot.unknownEndpoint {review.note="Не удалось проверить адрес VPN-сервера."}
+            else if selected_conflict(check) is .Some(i) {review.note="${s.routeCatalog.packs[i].name} · адрес уже занят."}
+        }
+    }
+    s.routeReview=move review
+    s.work.swap=.Idle
+    s.stage=.Review
+}
+fn route_can_apply(s:State) -> bool {
+    if !route_review(s) || (!s.routeReview.resolution && selected_conflict(s.work) is .Some(_)) || s.visualPreview || s.catalogRefreshBusy || s.work.swap!=.Idle ||
+        !inspected(s.device) || s.device.snapshot.update!=.Idle || !s.device.snapshot.routeMappingKnown ||
+        !s.device.snapshot.auditConfig.known || !s.work.coverageKnown {return false}
+    let r=s.routeReview
+    r.id!=0u64 && r.id==s.device.authRequest && (r.target==s.work.target || (r.resolution && r.skipped==0u64)) && wg_id(r.target) &&
+        swap_contains(s.device.snapshot.inventory.targets,r.target) && r.note=="" && r.added>0u64 &&
+        r.draft.packs.len()>0u64 && public_sha(r.draft.commit) && r.draft.commit==s.routeCatalog.commit &&
+        same_stamp(r.draft.base,s.device.snapshot.stamp)
+}
+fn submit_routes(mut s:State,controls:std.sync.Channel<AuthControl>) {
+    if !route_can_apply(s) {return}
+    s.swapSerial+=1u64
+    let cmd=AuthControl {id:s.device.authRequest,accept:true,apply:true,serial:s.swapSerial,
+        target:s.routeReview.target.clone(),routeDraft:.Some(s.routeReview.draft.clone()),digest:s.routeReview.draft.base}
+    if controls.try_send(move cmd) is .Err(_) {
+        s.work.swap=.Stopped;s.routeReview.note="Не удалось начать запись."
+        return
+    }
+    s.work.target=s.routeReview.target.clone()
+    s.work.swap=.Preparing
+}
+fn route_recheck(mut s:State) {
+    s.work.swap=.Attention
+    s.routeReview.note="Результат не подтверждён. Сверим таблицу маршрутов."
+}
+fn accept_routes(mut s:State,r:AuthResult) {
+    if !route_review(s) || r.id!=s.device.authRequest || r.serial!=s.swapSerial ||
+        !swap_busy(s.work.swap) || r.swap==.Idle {return}
+    if r.phase==.Failed {
+        accept_result(mut s.device,r)
+        route_recheck(mut s)
+        return
+    }
+    s.work.swap=r.swap
+    s.routeReview.confirmed=r.confirmed
+    s.routeReview.total=r.total
+    if swap_busy(r.swap) {return}
+    s.routeReview.note=r.note.clone()
+    if r.swap==.Applied {
+        if r.phase!=.Verified || r.identity==.Unverified || !r.snapshot.routeMappingKnown || r.snapshot.routeState!=.Counted ||
+            !inventory_known(r.snapshot.inventory) || !swap_contains(r.snapshot.inventory.targets,s.routeReview.target) ||
+            r.snapshot.model!=s.device.snapshot.model || r.snapshot.version!=s.device.snapshot.version || s.routeReview.draft.commit!=s.routeCatalog.commit {
+            route_recheck(mut s);return
+        }
+        let before=s.work.coveredRanges.clone()
+        s.device.snapshot=r.snapshot.clone()
+        seed_existing_packs(mut s.work,s.routeCatalog,s.device.snapshot)
+        if s.routeReview.resolution {
+            if !resolution_covered(s.routeReview,r.snapshot) {route_recheck(mut s)}
+            else if s.routeReview.skipped==0u64 {remember_services(mut s,before)}
+            return
+        }
+        for i in s.work.selectedPacks {
+            if !contains_pack(s.work.installedPacks,i) {route_recheck(mut s);return}
+        }
+        if !s.work.coverageKnown || s.work.catalogRangeCount!=0u64 {route_recheck(mut s);return}
+        remember_services(mut s,before)
+    }
+}
+fn route_retry(s:State) -> bool {
+    route_review(s) && !s.visualPreview && (s.work.swap==.Attention || s.work.swap==.Drift ||
+        !s.work.coverageKnown || !s.device.snapshot.auditConfig.known || !s.device.snapshot.routeMappingKnown)
+}
+fn route_message(s:State) -> str {
+    if s.recovery.waiting {return "Читаем таблицу маршрутов и сохранённую конфигурацию. Выбранные сервисы останутся отмеченными."}
+    if s.recovery.blocked && s.routeReview.note=="" {return "Не удалось подтвердить результат. Повторная проверка не меняет роутер."}
+    if s.routeReview.note!="" {return s.routeReview.note.clone()}
+    if s.routeReview.skipped>0u64 && s.work.swap==.Applied {return "Занятые адреса остались на прежнем пути."}
+    match s.work.swap {
+        .Idle=>if s.visualPreview {"Предпросмотр без записи на роутер."} else {"Добавим только недостающие маршруты. Остальные настройки сохранятся."}
+        .Preparing=>"Сверяем маршруты…"
+        .Routing=>if s.routeReview.total>0u64 {"Подтверждено ${s.routeReview.confirmed} из ${s.routeReview.total}."} else {"Записываем маршруты."}
+        .Saving=>"Сохраняем изменения на роутере."
+        .Verifying=>"Проверяем добавленные маршруты."
+        .Undoing=>"Отменяем изменения."
+        .Applied=>"Маршруты проверены на роутере."
+        .Restored=>"Прежние маршруты восстановлены."
+        .Drift|.Attention=>"Сверим таблицу маршрутов."
+        _=>"Не удалось подтвердить изменения. Проверьте подключение и выбор сервисов."
+    }
+}
+fn route_action(s:State) -> str {
+    if s.work.swap==.Applied {return "Готово"}
+    if swap_busy(s.work.swap) {return "Применяем…"}
+    if route_retry(s) {return "Проверить ещё раз"}
+    if s.work.swap!=.Idle || s.routeReview.note!="" {return "К сервисам"}
+    "Применить  →"
+}
+fn route_leave(mut s:State) {
+    if swap_busy(s.work.swap) {return}
+    if s.work.swap==.Applied {s.stage=.Choice;s.work=Work {}}
+    else {s.stage=.Routes;s.work.swap=.Idle}
+    s.routeReview=RouteReview {};suggest_routes(mut s)
+}
+
+test "One Add click freezes selected packs and waits for verified route coverage" {
+    let requests=std.sync.Channel.new<DiscoveryRequest>(2u64)
+    let results=std.sync.Channel.new<DiscoveryResult>(2u64)
+    let jobs=std.sync.Channel.new<ProfileJob>(1u64)
+    let returns=std.sync.Channel.new<ProfileJob>(1u64)
+    let authjobs=std.sync.Channel.new<AuthJob>(1u64)
+    let authresults=std.sync.Channel.new<AuthResult>(4u64)
+    let controls=std.sync.Channel.new<AuthControl>(4u64)
+    let s=State {device:preview_device(),stage:.Choice}
+    s.device.authRequest=7u64
+    s.device.snapshot.routeMappingKnown=true;s.device.snapshot.auditConfig.known=true
+    s.device.snapshot.stamp=std.crypto.sha256("before")
+    s.routeCatalog=RouteCatalog {commit:"0123456789012345678901234567890123456789",packs:[
+        ServicePack {id:"test",name:"Test",scope:"all",popular:true,ranges:["8.8.8.0/24"]}]}
+    let half=address_range("8.8.8.0/25")
+    if half is .Some(range) {s.device.snapshot.routeRecords=[RouteRecord {range,target:"wireguard1",mode:.Auto}]}
+    s.device.snapshot.routes=1u64
+    let _=on(mut s,.PickTask {intent:.AddRoutes},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert s.stage==.Routes && !can_continue(s)
+    let _=on(mut s,.TogglePack {index:0u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert can_continue(s) && s.work.catalogRangeCount==1u64
+    let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert s.stage==.Routes && controls.try_recv() is .Err(.Empty)
+    let stale=s.clone()
+    review_routes(mut stale)
+    assert route_can_apply(stale)
+    stale.device.authRequest+=1u64
+    assert !route_can_apply(stale)
+    stale.device.authRequest=7u64
+    stale.device.snapshot.stamp=std.crypto.sha256("after")
+    assert !route_can_apply(stale)
+    for i in 0u64..2u64 {let _=on(mut s,.ApplyRoutes,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)}
+    if controls.try_recv() is .Ok(c) {
+        assert c.id==7u64 && c.accept && c.apply && c.target=="Wireguard1" && c.serial==1u64 && same_stamp(c.digest,s.device.snapshot.stamp)
+        if c.routeDraft is .Some(d) {assert d.packs.len()==1u64 && d.packs[0].id=="test" && d.commit==s.routeCatalog.commit}
+        else {assert false}
+    } else {assert false}
+    assert controls.try_recv() is .Err(_) && s.work.swap==.Preparing
+    let _=on(mut s,.Back,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert route_review(s)
+    let failedState=s.clone()
+    accept_routes(mut failedState,AuthResult {id:7u64,serial:1u64,phase:.Verified,identity:.Remembered,swap:.Applied,snapshot:s.device.snapshot.clone()})
+    assert route_retry(failedState)
+    let _=on(mut failedState,.RepeatInspection,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert route_review(failedState) && failedState.device.authPhase==.Verified && failedState.device.authRequest==7u64
+    assert failedState.recovery.waiting && failedState.work.selectedPacks.len()==1u64 && failedState.routeReview.target=="Wireguard1"
+    if controls.try_recv() is .Ok(read) {assert read.inspect>0u64 && read.checkSaved && !read.apply && read.accept}
+    else {assert false}
+    let _=authresults.try_send(AuthResult {id:7u64,serial:99u64,phase:.Verified,swap:.Applied})
+    let _=authresults.try_send(AuthResult {id:7u64,serial:1u64,phase:.Verified,swap:.Routing,confirmed:1u64,total:1u64})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert s.work.swap==.Routing && !can_continue(s)
+    let finalSnap=s.device.snapshot.clone()
+    if address_range("8.8.8.128/25") is .Some(range) {finalSnap.routeRecords.push(RouteRecord {range,target:"wireguard1",mode:.Auto})}
+    finalSnap.routes=2u64
+    let _=authresults.try_send(AuthResult {id:7u64,serial:1u64,phase:.Verified,identity:.Remembered,swap:.Applied,snapshot:move finalSnap})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert s.work.swap==.Applied && s.work.catalogRangeCount==0u64 && can_continue(s)
+    let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert s.stage==.Choice && s.device.snapshot.routes==2u64
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move controls)
+}

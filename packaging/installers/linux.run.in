@@ -1,0 +1,43 @@
+#!/bin/sh
+# Cascade Router · Linux · per-user installer
+set -eu
+umask 077
+export PATH=/usr/bin:/bin:/sbin
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+case "${1:-}" in
+  --install-only) start=no ;;
+  '') start=yes ;;
+  *) fail 'Usage: sh Cascade-Linux-@CPU@.run [--install-only]' ;;
+esac
+case "$(uname -s):$(uname -m)" in
+  Linux:@ARCH@) ;;
+  Linux:*) fail 'Скачайте Cascade для архитектуры вашего компьютера.' ;;
+  *) [ "$start" = no ] || fail 'Для этого пакета нужен Linux.' ;;
+esac
+[ "$(id -u)" != 0 ] || fail 'Запустите установку от своего имени без sudo.'
+case "$HOME" in /*) ;; *) fail 'Нет домашней папки.' ;; esac
+case "$HOME" in *[![:alnum:]._/\ -]*) fail 'Unsupported home directory name.' ;; esac
+base="$HOME/.local/opt"
+app="$base/Cascade"
+menu="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+entry="$menu/cascade.desktop"
+mkdir -p "$base" "$menu"
+if [ -e "$app" ] || [ -L "$app" ] || [ -e "$entry" ] || [ -L "$entry" ]; then
+  fail 'Cascade уже установлен. Откройте приложение для обновления.'
+fi
+work=$(mktemp -d "$base/.cascade-install.XXXXXXXX")
+trap 'rm -r "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+tail -n +@START@ "$0" > "$work/package"
+printf '%s  %s\n' '@HASH@' "$work/package" | sha256sum -c - >/dev/null || fail 'Архив повреждён. Скачайте Cascade заново.'
+tar -xzf "$work/package" -C "$work"
+[ -x "$work/Cascade/Cascade" ] && [ -x "$work/Cascade/CascadeUpdate" ] && [ -s "$work/Cascade/lib/libwgpu_native.so" ] || fail 'Неполная установка.'
+sed -e "s|^Exec=.*|Exec=\"$app/Cascade\" %f|" -e "s|^Icon=.*|Icon=$app/share/icons/hicolor/1024x1024/apps/cascade.png|" "$work/Cascade/share/applications/cascade.desktop" > "$work/launcher"
+mv -n "$work/Cascade" "$base/"
+[ ! -d "$work/Cascade" ] || fail 'Установка уже выполняется.'
+(set -C; cat "$work/launcher" > "$entry")
+printf '%s\n' 'Cascade установлен. Открыть его снова можно из меню приложений.'
+if [ "$start" = yes ]; then
+  nohup "$app/Cascade" </dev/null >/dev/null 2>&1 &
+fi
+exit 0

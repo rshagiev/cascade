@@ -1,0 +1,80 @@
+namespace cascade
+
+struct AuditRevealClock {
+    previous:u64=0u64, elapsed:u64=0u64, stalled:bool=false, started:bool=false,
+    finished:bool=false, failed:bool=false, repeat:bool=false, blink:u64=0u64
+}
+fn audit_begin(i:u64) -> u64 {
+    let ms:[u64;9]=[0u64,333u64,768u64,1300u64,1667u64,2117u64,2550u64,2900u64,3333u64]
+    ms[i]*1000000u64
+}
+fn audit_end(i:u64) -> u64 {
+    let ms:[u64;9]=[277u64,700u64,1233u64,1617u64,2050u64,2500u64,2817u64,3270u64,4100u64]
+    ms[i]*1000000u64
+}
+fn audit_reveal(mut s:State,now:u64) {
+    if s.stage!=.Optimize || s.flight.back || s.auditUi.reveal.failed || s.auditUi.reveal.finished {return}
+    let r=s.auditUi.reveal.clone()
+    if s.auditStep==9u8 && !r.started {return}
+    let dt=if !r.started || now<=r.previous {0u64} else {std.num.min<u64>(50000000u64,now-r.previous)}
+    r.previous=now;r.started=true
+    if !r.stalled {r.elapsed+=dt}
+    let i=s.auditStep.to_u64()
+    if i<9u64 {
+        if r.elapsed>=audit_end(i) {
+            if s.auditPending {
+                if r.stalled {r.blink+=dt} else {r.blink=r.elapsed-audit_begin(i)}
+                r.stalled=true;r.elapsed=audit_end(i)
+            } else {
+                r.stalled=false;r.blink=0u64;s.auditStep+=1u8
+            }
+        } else if r.elapsed>=audit_begin(i) {r.blink=r.elapsed-audit_begin(i)}
+    }
+    if r.elapsed>=4280000000u64 && s.auditStep==9u8 {r.finished=true;audit_seed(mut s)}
+    s.auditUi.reveal=move r
+}
+fn begin_live_audit(mut s:State,controls:std.sync.Channel<AuthControl>) {
+    audit_reset_ui(mut s)
+    // Only one RCI reader. Discard its pending reply before issuing a repeat.
+    if s.auditPending {s.auditUi.reveal.repeat=true;return}
+    s.auditSerial+=1u64;s.auditPending=true
+    if controls.try_send(AuthControl {id:s.device.authRequest,accept:true,auditSerial:s.auditSerial}) is .Err(_) {
+        s.auditPending=false;s.auditUi.reveal.failed=true
+    }
+}
+test "audit reveal boundaries hold for delayed data reset exit and final fade" {
+    let s=State {stage:.Optimize,visualPreview:true}
+    for t in 0u64..4281u64 {
+        audit_reveal(mut s,1000000000u64+t*1000000u64)
+        let count=0u8
+        for i in 0u64..9u64 {if t*1000000u64>=audit_end(i) {count+=1u8}}
+        assert s.auditStep==count && audit_ready(s)==(t==4280u64)
+    }
+    audit_reset_ui(mut s);s.auditPending=true
+    for t in 0u64..61u64 {audit_reveal(mut s,t*50000000u64)}
+    assert s.auditStep==0u8 && s.auditUi.reveal.stalled && s.auditUi.reveal.blink>2000000000u64
+    s.auditPending=false;audit_reveal(mut s,9000000000u64)
+    assert s.auditStep==1u8 && s.auditUi.reveal.elapsed==277000000u64
+    audit_reveal(mut s,9050000000u64)
+    assert s.auditUi.reveal.elapsed==327000000u64
+    s.stage=.Choice;audit_reveal(mut s,9500000000u64)
+    assert s.auditUi.reveal.elapsed==327000000u64
+    audit_reset_ui(mut s);assert s.auditStep==0u8 && !s.auditUi.reveal.started
+}
+
+test "audit repeat waits out old read then uses a new serial and reports failure immediately" {
+    let queue=std.sync.Channel.new<AuthControl>(1u64)
+    let s=State {stage:.Optimize}
+    begin_live_audit(mut s,queue)
+    assert s.auditPending && queue.try_recv() is .Ok(AuthControl {auditSerial:1u64,apply:false,..})
+    audit_reveal(mut s,1000000000u64)
+    begin_live_audit(mut s,queue)
+    assert s.auditUi.reveal.repeat && s.auditStep==0u8 && queue.try_recv() is .Err(.Empty)
+    s.auditPending=false
+    begin_live_audit(mut s,queue)
+    assert s.auditSerial==2u64 && !s.auditUi.reveal.repeat && s.auditPending
+    s.auditPending=false
+    begin_live_audit(mut s,queue)
+    assert s.auditUi.reveal.failed && !audit_ready(s)
+    std.sync.Channel.release(move queue)
+}

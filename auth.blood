@@ -1,0 +1,118 @@
+namespace cascade
+
+@derive(Copy, Eq) enum AuthPhase { Pending, Connecting, Authenticated, Verified, Failed }
+struct AuthJob { diagnose:bool=false, submitted:bool=false, saved:bool=false,lookup:bool=false,pin:str="",resume:Option<AuthControl>=.None,prior:Snapshot=Snapshot {},home:str="", port: u16, realm: str, id: u64, address: str, user: str, secret: std.bytes.Bytes }
+struct AuthControl { existingMeter:bool=false,meter:u64=0u64, inspect:u64=0u64,operation:u64=0u64,inspectAudit:u64=0u64,checkSaved:bool=false, updateDraft:Option<UpdateDraft>=.None,routeDraft:Option<SetupDraft>=.None, prepare:bool=false, setup:Option<SetupDraft>=.None, serial:u64=0u64,undo:bool=false,backup:bool=true,target:str="",path:str="",digest:[u8;32]=std.crypto.sha256("none"), apply:bool=false,dns:bool=false,routes:bool=false, id: u64, accept: bool, auditSerial:u64=0u64 }
+struct AuthResult { meter:u64=0u64,sample:ExitSample=ExitSample {}, sessionPin:str="",inspect:u64=0u64,readback:Readback=.None, login:str="",prep:PrepProgress=PrepProgress {}, componentPending:bool=false, swap:SwapState=.Idle,serial:u64=0u64,swapTarget:str="",backupPath:str="", step:ApplyStage=.None,confirmed:u64=0u64,total:u64=0u64, auditSerial:u64=0u64,failedCommand: Option<ReadCommand> = .None, id: u64, phase: AuthPhase, note: str = "", identity: Identity = .Unverified, snapshot: Snapshot = Snapshot {}, fault: Fault = .None }
+
+// Keep the focus identity aligned with the declared diagnostic scene hierarchy.
+fn auth_field_id(name: str) -> ui.Id {
+    ui.Id.root().child("window-frame").child("root").child("body").child("network").child("diagnostic-scene").child("scene-row").child("inspector-reveal").child("inspector").child("auth-form").child("credentials").child(name).child("entry")
+}
+
+// Blood 0.0.25 reports the current keyboard layout's scalar for shortcut chords.
+// Translate the Russian equivalents only for primary-modifier edits; ordinary typing is unchanged.
+fn normalize_edit_chord(move ev: ui.engine.HostEvent) -> ui.engine.HostEvent {
+    if ev.kind != ui.engine.EV_KEY { return move ev }
+    let mods = ui.engine.mac_mods(ev.mods)
+    if !mods.cmd || mods.ctrl || mods.opt { return move ev }
+    ev.a = match ev.a {
+        0x043c | 0x041c => 118 // м / М = V
+        0x0444 | 0x0424 => 97  // ф / Ф = A
+        0x0441 | 0x0421 => 99  // с / С = C
+        0x0447 | 0x0427 => 120 // ч / Ч = X
+        0x044f | 0x042f => 122 // я / Я = Z
+        0x043d | 0x041d => 121 // н / Н = Y
+        _ => ev.a
+    }
+    move ev
+}
+
+fn paste_host_event(ev: ui.engine.HostEvent) -> bool {
+    let raw = if ev.kind == ui.engine.EV_KEY { ev.a } else if ev.kind == ui.engine.EV_TEXT { ev.b } else { return false }
+    if raw <= 0 { return false }
+    ui.edit_key(ui.engine.mac_key(raw), ui.engine.mac_mods(ev.mods)) is .Paste
+}
+
+fn password_byte_at(secret: std.bytes.Bytes, index: u64) -> u64 {
+    let pos = 0u64
+    for _i in 0u64..index {
+        if pos >= secret.len() { break }
+        pos = std.text.next_grapheme_bytes(secret.view_of(), pos)
+    }
+    pos
+}
+
+// The TextField owns mask characters only. Keep the actual credential as bounded memory, not
+// text-field undo history, clipboard output, command arguments, configuration or environment.
+fn edit_password(mut field: ui.TextField, mut secret: std.bytes.Bytes, move change: ui.FieldChange) {
+    if change.basis is .Some(rev) && rev != field.rev { return }
+    // Field selections are UTF-8 byte offsets. Each mask glyph represents
+    // exactly one grapheme of the secret, regardless of its byte length.
+    let maskLen = field.value.len()
+    let lo = std.num.min<u64>(std.num.min<u64>(change.selection.anchor, change.selection.caret), maskLen) / "•".len()
+    let hi = std.num.min<u64>(std.num.max<u64>(change.selection.anchor, change.selection.caret), maskLen) / "•".len()
+    let value = ""
+    match change.operation {
+        .Select => { let _ = field.apply_change(change); return }
+        .Undo | .Redo => return
+        .Type | .Commit => {
+            if std.text.contains(change.text, "\n") || std.text.contains(change.text, "\r") { return }
+            value = change.text.clone()
+        }
+        .Paste => {
+            value = std.text.strip_suffix(change.text, "\r\n") ?? (std.text.strip_suffix(change.text, "\n") ?? (std.text.strip_suffix(change.text, "\r") ?? change.text.clone()))
+            if std.text.contains(value, "\n") || std.text.contains(value, "\r") { return }
+        }
+        .Backspace => if lo == hi && lo > 0u64 { lo = lo - 1u64 }
+        .ForwardDelete => if lo == hi && hi < maskLen / "•".len() { hi = hi + 1u64 }
+        .Cut => {}
+    }
+    let start = password_byte_at(secret, lo)
+    let end = password_byte_at(secret, hi)
+    if secret.len() - (end-start) + value.len() > 1024u64 { return }
+    let replacement = std.bytes.Bytes.new()
+    replacement.push_bytes(secret.view_range(0u64, start))
+    replacement.push_str(value)
+    replacement.push_bytes(secret.view_range(end, secret.len()))
+    secret.truncate_zeroize(0u64)
+    secret = move replacement
+    change.text = std.text.repeat("•", std.text.grapheme_count(value))
+    let _ = field.apply_change(change)
+}
+
+test "password paste preserves secret and mask" {
+    let field = ui.TextField {}
+    let secret = std.bytes.Bytes.new()
+    edit_password(mut field, mut secret, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "example-123!", basis: .Some(field.rev) })
+    assert secret.to_str()? == "example-123!"
+    assert field.value == "••••••••••••"
+    edit_password(mut field, mut secret, ui.FieldChange { operation: .Paste, selection: ui.FieldSelection { anchor: 0u64, caret: field.value.len() }, text: "abc\n", basis: .Some(field.rev) })
+    assert secret.to_str()? == "abc"
+    assert field.value == "•••"
+    secret.truncate_zeroize(0u64)
+}
+
+
+test "paste chord is independent of Russian or English layout" {
+    let english = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 118, b: 9, t_ns: 0u64 }
+    let russian = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 0x043c, b: 9, t_ns: 0u64 }
+    let unmodified = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 0x043c, t_ns: 0u64 }
+    assert paste_host_event(normalize_edit_chord(english))
+    assert paste_host_event(normalize_edit_chord(russian))
+    assert !paste_host_event(normalize_edit_chord(unmodified))
+}
+
+test "mask selections replace and delete whole password graphemes" {
+    let field=ui.TextField {}
+    let secret=std.bytes.Bytes.new()
+    edit_password(mut field,mut secret,ui.FieldChange {operation:.Type,selection:ui.FieldSelection {},text:"aб😊d"})
+    assert field.value=="••••"
+    edit_password(mut field,mut secret,ui.FieldChange {operation:.Paste,selection:ui.FieldSelection {anchor:9u64,caret:3u64},text:"я"})
+    assert field.value=="•••" && secret.to_str()?=="aяd"
+    edit_password(mut field,mut secret,ui.FieldChange {operation:.Backspace,selection:ui.FieldSelection {anchor:6u64,caret:6u64},text:""})
+    assert field.value=="••" && secret.to_str()?=="ad"
+    edit_password(mut field,mut secret,ui.FieldChange {operation:.ForwardDelete,selection:ui.FieldSelection {anchor:0u64,caret:0u64},text:""})
+    assert field.value=="•" && secret.to_str()?=="d"
+    secret.truncate_zeroize(0u64)
+}

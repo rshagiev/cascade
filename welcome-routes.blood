@@ -1,0 +1,164 @@
+namespace cascade
+
+fn earth_starfield(mut c:ui.canvas.Ctx,l:EarthLens,finish:bool) {
+    let cx=if finish {244.0} else {419.0}
+    let cy=if finish {275.0} else {269.235}
+    for star in earth_stars() {
+        let x=cx+star.x*135.0*(1.0+0.64*l.fly)
+        let y=cy+star.y*135.0*(1.0+0.64*l.fly)-l.fly*51.15
+        if (finish && x>474.0) || y>(if finish {451.0} else {437.1}) || y<32.55 || (x-cx)*(x-cx)+(y-cy)*(y-cy)<18225.0 {continue}
+        audit_dot(mut c,x,y,0.17+0.63*star.z,ui.Color.srgb(222u8,219u8,212u8,0.06+0.36*star.z))
+    }
+}
+fn earth_stroke(w:f32,a:f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle {width:w,ink:ui.Color.srgb(233u8,227u8,218u8,unit(a)),caps:ui.CAP_ROUND}
+}
+fn earth_red(a:f32) -> ui.Color {ui.Color.srgb(255u8,48u8,79u8,unit(a))}
+fn earth_segment(mut c:ui.canvas.Ctx,a:ui.canvas.Pt,b:ui.canvas.Pt,edge:ui.canvas.StrokeStyle) {
+    if (a.x< -3.0 && b.x< -3.0) || (a.x>841.0 && b.x>841.0) || (a.y< -3.0 && b.y< -3.0) || (a.y>578.0 && b.y>578.0) {return}
+    c.line(a,b,edge)
+}
+fn earth_horizon(mut c:ui.canvas.Ctx,l:EarthLens,detail:f32) {
+    if detail<1.0 {
+        c.arc(ui.canvas.Pt.new(l.ox,l.oy),l.zoom,0.0,6.2831853,earth_stroke(0.72,1.0-detail))
+    }
+    if detail<=0.0 {return}
+    let pole=e_norm(l.eye)
+    let r=1.0/std.f32.sqrt(e_dot(l.eye,l.eye))
+    let e=e_norm(e_cross(pole,l.side));let b=e_cross(e,pole)
+    let h=std.f32.sqrt(std.num.max<f32>(0.0,1.0-r*r))
+    let last=ui.canvas.Pt.new(0.0,0.0)
+    for i in 0u64..241u64 {
+        let a=i.to_f32()*0.026179939
+        let q=e_screen(l,e_sum(e_mul(pole,r),e_sum(e_mul(e,h*std.f32.cos(a)),e_mul(b,h*std.f32.sin(a)))))
+        if i>0u64 {earth_segment(mut c,last,q,earth_stroke(0.85,detail))}
+        last=q
+    }
+}
+// The lead signal stays red. With ~4.9 other pulses visible, 3/19 and
+// 12/19 on those paths give ~30% and ~70% red overall. Rotate only in
+// the gap between trips, keeping each head and its tail the same colour.
+fn earth_pulse_red(i:u64,lap:u64,success:bool)->bool {
+    let rank=(i*3u64+lap*13u64+10u64)%19u64
+    rank < (if success {12u64} else {3u64})
+}
+fn earth_pulse_ink(red:bool,a:f32)->ui.Color {
+    if red {earth_red(a)} else {earth_stroke(1.85,a).ink}
+}
+fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:bool) {
+    let quiet=1.0-ramp_key(t,0.085,0.35)
+    if quiet<=0.0 {return}
+    let nodes=earth_nodes();let routes=earth_arcs()
+    let last=ui.canvas.Pt.new(0.0,0.0)
+    // Blood 0.0.25 caps one canvas at 256 strokes. Six paths × 40
+    // segments leave room even when every city is in front of the lens.
+    if layer<10u64 {
+    for i in (layer*6u64+1u64)..std.num.min<u64>(EARTH_LINKS+1u64,layer*6u64+7u64) {
+        let seen=false
+        let r=routes[i]
+        for j in 0u64..41u64 {
+            let pt=e_route(nodes,r,j.to_f32()/40.0)
+            if !e_visible(l,pt) {seen=false;continue}
+            let q=e_screen(l,pt)
+            if seen {earth_segment(mut c,last,q,earth_stroke(0.74,0.31*quiet*quiet))}
+            last=q;seen=true
+        }
+    }
+    return
+    }
+    for p in nodes {
+        if e_visible(l,p) {
+            let q=e_screen(l,p)
+            audit_dot(mut c,q.x,q.y,2.4,ui.Color.srgb(0u8,0u8,0u8,quiet))
+            audit_dot(mut c,q.x,q.y,1.42,ui.Color.srgb(234u8,229u8,218u8,quiet))
+        }
+    }
+    for i in 0u64..7u64 {
+        let n=ms/(1800.0+i.to_f32()*91.0)+i.to_f32()*0.437
+        let lap=std.f32.floor(n/4.3)
+        let k=n-lap*4.3
+        if k>=3.0 {continue}
+        let red=earth_pulse_red(i,lap.to_u64(),success)
+        let r=routes[EARTH_LINKS+1u64+i*3u64+k.to_u64()]
+        let a=k-std.f32.floor(k)
+        for j in 0u64..14u64 {
+            let h=a-0.014*j.to_f32()
+            if h<=0.0 {break}
+            let p=e_route(nodes,r,h)
+            if e_visible(l,p) {
+                let q=e_screen(l,p)
+                let b=e_screen(l,e_route(nodes,r,std.num.max<f32>(0.0,h-0.015)))
+                earth_segment(mut c,q,b,ui.canvas.StrokeStyle {width:1.85,ink:earth_pulse_ink(red,quiet*(1.0-j.to_f32()/14.0)),caps:ui.CAP_ROUND})
+                if j==0u64 {audit_dot(mut c,q.x,q.y,1.6,earth_pulse_ink(red,quiet))}
+            }
+        }
+    }
+}
+fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64) {
+    let nodes=earth_nodes();let lead=earth_arcs()[0]
+    let center=e_screen(l,nodes[0])
+    let r=flight_mix(2.25,std.num.max<f32>(3.0,l.zoom*0.0028),ramp_key(t,0.36,0.6))
+    if layer==0u64 {
+    audit_dot(mut c,center.x,center.y,r,ui.Color.srgb(0u8,0u8,0u8,1.0))
+    c.arc(center,r,0.0,6.2831853,earth_stroke(0.85+ramp_key(t,0.58,0.65)*0.4,if reverse {0.72} else {0.53}))
+    }
+    if t>=0.645 {return}
+    let packet=e_route(nodes,lead,l.packet)
+    let d=e_depth(l,packet);let head=e_screen(l,packet)
+    let ink=ramp_key(t,0.18,0.42)
+    let feather=ramp_key(t,0.49,0.556)
+    let fade=1.0-ramp_key(t,0.565,0.645)
+    let length=std.num.max<f32>(1.0,(if d>0.018 {std.num.min<f32>(575.0,head.y)} else {575.0})-center.y)
+    let last=head
+    if layer<2u64 {
+        let front=layer==0u64
+        if !front && t>=0.62 {return}
+        let start=if front {l.packet} else {0.0}
+        let end=if front {1.0} else {l.packet}
+        let seen=false
+        let steps=if front && feather>0.0 {80u64} else {200u64}
+        for i in 0u64..(steps+1u64) {
+            let pt=e_route(nodes,lead,flight_mix(start,end,i.to_f32()/steps.to_f32()))
+            if e_depth(l,pt)<=0.012 {seen=false;continue}
+            let q=e_screen(l,pt)
+            if seen {
+                if front {
+                    let v=unit(((last.y+q.y)*0.5-center.y)/length)
+                    // Canvas blends in linear light. Convert the tapered coverage
+                    // so the thin end reads like the sRGB reference on black.
+                    let wash=fade*flight_mix(1.0,0.095+0.905*std.f32.pow(v,0.9),feather)
+                    let a=wash*wash*0.88
+                    earth_segment(mut c,last,q,earth_stroke(0.88-0.2*feather,a*(1.0-0.42*feather)))
+                    if feather>0.0 {
+                        earth_segment(mut c,last,q,earth_stroke(1.55,0.045*a*feather))
+                        earth_segment(mut c,last,q,earth_stroke(3.0,0.016*a*feather))
+                    }
+                } else {
+                    let line=earth_stroke(0.88+ink*0.61,1.0)
+                    line.ink=ui.Color.mix_srgb(line.ink,earth_red(1.0),ink)
+                    earth_segment(mut c,last,q,line)
+                }
+            }
+            seen=true;last=q
+        }
+    }
+    if layer<2u64 || d<=0.018 || t>=0.62 {return}
+    let radius=std.num.min<f32>(25.0,1.8+1.6*l.fly+std.num.max<f32>(0.0,l.zoom/d-1800.0)*0.00083)
+    let tail=flight_mix(18.0,86.0,l.fly)+radius*4.0
+    let dist=0.0
+    last=head
+    for i in 1u64..241u64 {
+        let u=i.to_f32()/240.0
+        if dist>=tail || u*u>=l.packet {break}
+        let p=e_route(nodes,lead,l.packet-u*u)
+        if e_depth(l,p)<0.016 {break}
+        let z=e_screen(l,p)
+        let w=1.85+1.25*l.fly+std.num.max<f32>(0.0,radius-4.0)*0.37
+        earth_segment(mut c,last,z,ui.canvas.StrokeStyle {width:w,ink:earth_red((1.0-dist/tail)*0.96),caps:ui.CAP_ROUND})
+        let dx=z.x-last.x;let dy=z.y-last.y
+        dist+=std.f32.sqrt(dx*dx+dy*dy);last=z
+    }
+    let a=flight_mix(unit(std.num.min<f32>(l.phase,1.0-l.phase)*9.0),1.0,ramp_key(t,0.0,0.1))
+    for j in 1u64..6u64 {audit_dot(mut c,head.x,head.y,radius+j.to_f32()*l.fly,earth_red(a*l.fly*0.085))}
+    audit_dot(mut c,head.x,head.y,radius,earth_red(a))
+}

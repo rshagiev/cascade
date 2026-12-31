@@ -1,0 +1,163 @@
+namespace cascade
+
+fn audit_candidate(s:Snapshot) -> bool {
+    if !s.auditConfig.known || !s.routeMappingKnown || !s.inventory.wgUp || !s.wgComponent ||
+        s.update!=.Idle || repair_target(s)=="" || s.proof.blocked || s.auditConfig.ambiguous {return false}
+    let hosts=host_bits(s) ?? return false
+    hosts!=31u64 || resolver_bits(s.auditConfig)!=31u64
+}
+fn audit_menu(s:State) -> str {
+    let snap=s.device.snapshot
+    if !s.visualPreview && s.device.authPhase==.Verified && s.device.identity!=.Unverified && snap.proof.eligible {
+        let dns=resolver_bits(snap.auditConfig)!=31u64
+        let routes=snap.proof.via!=31u64
+        if dns && routes {return "2 исправления · DNS и маршруты"}
+        if dns {return "Дополнить список DNS"}
+        if routes {return "Добавить маршруты DNS"}
+    }
+    "Исправить конфигурацию"
+}
+fn together(s:State) -> bool {
+    let snap=s.device.snapshot
+    !s.visualPreview && snap.proof.eligible && snap.proof.via!=31u64 && resolver_bits(snap.auditConfig)!=31u64
+}
+fn selected_conflict(w:Work) -> Option<u64> {
+    for i in w.selectedPacks {if contains_pack(w.conflicts,i) {return .Some(i)}}
+    .None
+}
+fn partial_available(w:Work) -> u64 {
+    let n=0u64
+    for i in w.partialPacks {if !contains_pack(w.conflicts,i) {n+=1u64}}
+    n
+}
+
+// Re-evaluate the selected file on every return to the service list.
+// Only structural evidence from the picker is available here.
+fn seed_first_services(mut s:State) {
+    let protected=Vec.new<AddressRange>()
+    if s.profile.evidence.server is .Some(host) {protected.push(host)}
+    for ip in guide_dns() {if address_range(ip) is .Some(r) {protected.push(r)}}
+    s.work.conflicts=[]
+    for i in 0u64..s.routeCatalog.packs.len() {
+        let blocked=false
+        for cidr in s.routeCatalog.packs[i].ranges {
+            let item=address_range(cidr) ?? continue
+            for guard in protected {if overlap(item,guard) {blocked=true;break}}
+            if blocked {break}
+        }
+        if blocked {s.work.conflicts.push(i)}
+    }
+    s.work.coverageKnown=true
+    refresh_pack_counts(mut s.work,s.routeCatalog)
+}
+
+test "findings preserve hidden selection and isolate conflicting and partial services" {
+    let s=State {device:preview_device(),stage:.Routes,work:Work {intent:.AddRoutes,target:"Wireguard1"}}
+    s.routeCatalog=RouteCatalog {commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",packs:[
+        ServicePack {name:"Shared",scope:"",popular:true,id:"a",ranges:["93.184.216.0/24"]},
+        ServicePack {name:"Other",scope:"",popular:false,id:"b",ranges:["93.184.217.0/24","93.184.219.0/24"]},
+        ServicePack {name:"Guard",scope:"",popular:false,id:"c",ranges:["93.184.218.0/24"]}
+    ]}
+    let a=address_range("93.184.216.0/25") ?? fail std.NotFound {}
+    let b=address_range("93.184.217.128/25") ?? fail std.NotFound {}
+    let c=address_range("93.184.218.1") ?? fail std.NotFound {}
+    s.device.authRequest=7u64
+    s.device.snapshot=Snapshot {model:"Giga",version:"5.2",wireguard:.Listed,interfaces:1u64,update:.Idle,availability:.Unknown,inventory:Inventory {records:1u64,typed:1u64,targets:["Wireguard1"]},auditConfig:AuditConfig {known:true},routeState:.Counted,routeMappingKnown:true,routes:2u64,routeGuards:[c],routeRecords:[
+        RouteRecord {target:"wireguard1",range:a,mode:.Auto},RouteRecord {target:"wireguard2",range:b,mode:.Manual}
+    ]}
+    seed_existing_packs(mut s.work,s.routeCatalog,s.device.snapshot)
+    assert partial_available(s.work)==1u64 && s.work.conflicts.len()==2u64
+    toggle_pack(mut s.work,s.routeCatalog,0u64)
+    toggle_pack(mut s.work,s.routeCatalog,1u64)
+    suggest_routes(mut s)
+    s.work.catalogQuery.value="Shared"
+    assert visible_pack_indices(s.routeCatalog,s.work).len()==1u64 && selected_conflict(s.work) is .Some(1u64) && can_continue(s)
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let summary=ui.Id.root().child("window-frame").child("root").child("body").child("network").child("route-station").child("catalog").child("summary")
+    let rect=scene.rect_of(summary.child("conflict")) ?? ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    assert rect.w>0.0 && rect.x+rect.w<=840.0 && rect.y+rect.h<560.0
+    let tape=ui.Tape {steps:[.Activate {id:ui.Id.root().child("window-frame").child("root").child("body").child("footer").child("action")}]}
+    let requests=std.sync.Channel.new<DiscoveryRequest>(2u64)
+    let results=std.sync.Channel.new<DiscoveryResult>(2u64)
+    let jobs=std.sync.Channel.new<ProfileJob>(1u64)
+    let returns=std.sync.Channel.new<ProfileJob>(1u64)
+    let authjobs=std.sync.Channel.new<AuthJob>(1u64)
+    let authresults=std.sync.Channel.new<AuthResult>(4u64)
+    let controls=std.sync.Channel.new<AuthControl>(4u64)
+    assert s.stage==.Routes && s.routeReview.skipped==1u64 && s.work.selectedPacks.len()==2u64
+    assert suggestion_ready(s) && s.routeReview.draft.packs[1].ranges.len()==1u64
+    assert s.routeReview.draft.packs[1].ranges[0]=="93.184.219.0/24" && controls.try_recv() is .Err(.Empty)
+    let clicked=s.clone()
+    let _=tape.run_with(mut scene,mut clicked,mut shell,ui.OutlineText {},draw,{mut state,move msg,move cmds=>
+        on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,controls)
+    })
+    assert clicked.work.swap==.Preparing && controls.try_recv() is .Ok(AuthControl {apply:true,target:"Wireguard1",..})
+    let _=on(mut s,.TogglePack {index:1u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert can_continue(s) && s.work.selectedPacks.len()==1u64 && s.work.selectedPacks[0]==0u64
+    let _=on(mut s,.ShowPartial,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert s.work.partialOnly && visible_pack_indices(s.routeCatalog,s.work).len()==1u64
+    let _=on(mut s,.CatalogFilter {filter:.All},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,controls)
+    assert !s.work.partialOnly && visible_pack_indices(s.routeCatalog,s.work).len()==3u64
+    assert controls.try_recv() is .Err(.Empty)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move controls)
+    assert can_continue(s) && s.work.selectedPacks.len()==1u64 && s.work.selectedPacks[0]==0u64
+    assert s.work.catalogRangeCount==1u64
+    s.work=Work {}
+    s.profile.evidence.server=.Some(c)
+    seed_first_services(mut s)
+    assert s.work.conflicts.len()==1u64 && s.work.conflicts[0]==2u64
+    s.profile.evidence.server=.None
+    seed_first_services(mut s)
+    assert s.work.conflicts.len()==0u64
+}
+
+test "menu suggestions require proof and DNS selection respects its prerequisite" {
+    let s=State {device:preview_device(),stage:.Optimize,auditStep:9u8,auditSerial:1u64}
+    s.device.identity=.Remembered;s.device.authPhase=.Verified
+    s.device.snapshot=Snapshot {model:"Test",version:"5.2",update:.Idle,wgComponent:true,wireguard:.Listed,
+        inventory:Inventory {records:1u64,typed:1u64,targets:["Wireguard1"],wgUp:true},
+        routeMappingKnown:true,auditConfig:AuditConfig {known:true}}
+    assert audit_candidate(s.device.snapshot) && audit_menu(s)=="Исправить конфигурацию"
+    s.device.snapshot.proof.eligible=true
+    assert audit_menu(s)=="2 исправления · DNS и маршруты"
+    audit_seed(mut s)
+    assert s.auditUi.selected.len()==2u64 && can_continue(s)
+    audit_toggle(mut s,2u64)
+    assert s.auditUi.selected.len()==0u64 && !can_continue(s)
+    audit_toggle(mut s,1u64)
+    assert s.auditUi.selected.len()==2u64 && can_continue(s)
+    audit_toggle(mut s,1u64)
+    assert s.auditUi.selected.len()==1u64 && contains_pack(s.auditUi.selected,2u64)
+    s.device.snapshot.inventory.targets.push("Wireguard2")
+    assert !audit_candidate(s.device.snapshot)
+}
+
+@target(os:"macos")
+test "automatic findings request only runtime facts and suppress incomplete responses" {
+    provide {std.sys.Host} {
+        for last in ["route6:","% rejected"] {
+            let term=fixture_session("read a; test \"$$a\" = 'show ip name-server' || exit 1; printf 'server:\\n address: 8.8.8.8\\n(config)> '; read b; test \"$$b\" = 'show ip route' || exit 2; printf '0.0.0.0/0 192.0.2.1 ISP U 10\\n(config)> '; read c; test \"$$c\" = 'show ipv6 route' || exit 3; echo '$last'; printf '(config)> '")?
+            let controls=std.sync.Channel.new<AuthControl>(1u64)
+            let s=State {device:preview_device()}
+            s.device.snapshot.inventory.wgUp=true
+            s.device.snapshot.wgComponent=true
+            s.device.snapshot.auditConfig=AuditConfig {known:true,manualGuide:[0u64]}
+            s.device.snapshot.routeMappingKnown=true
+            assert audit_candidate(s.device.snapshot)
+            let fault=audit_runtime(mut term,mut s.device.snapshot,1u64,controls)
+            rci_close(move term)
+            std.sync.Channel.release(move controls)
+            assert fault==.None
+            assert s.device.snapshot.proof.eligible==(last=="route6:")
+            assert (audit_menu(s)=="2 исправления · DNS и маршруты")==(last=="route6:")
+        }
+    }
+}

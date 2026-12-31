@@ -1,0 +1,89 @@
+namespace cascade
+
+// Distances along the route, not wall-clock fractions. Interpolate time
+// monotonically, then invert it for both directions of the same camera.
+fn earth_time(p:f32) -> f32 {
+    let x=[0.0f32,0.18,0.302,0.38,0.49,0.55,0.596,0.65,0.673,0.82,0.94,1.0]
+    let y=[0.0f32,1330.0,2480.0,3690.0,5010.0,5980.0,6470.0,6850.0,7020.0,7800.0,8470.0,8890.0]
+    for j in 1u64..12u64 {
+        if p<=x[j] {
+            let i=j-1u64;let span=x[j]-x[i]
+            let m=(y[j]-y[i])/span
+            let a=m;let b=m
+            if i>0u64 {let l=(y[i]-y[i-1u64])/(x[i]-x[i-1u64]);a=2.0*l*m/(l+m)}
+            if j<11u64 {let r=(y[j+1u64]-y[j])/(x[j+1u64]-x[j]);b=2.0*r*m/(r+m)}
+            let u=unit((p-x[i])/span)
+            return flight_mix(y[i],y[j],smooth_unit(u))+span*u*(1.0-u)*((1.0-u)*a-u*b)
+        }
+    }
+    8890.0
+}
+fn earth_position(ms:f32) -> f32 {
+    if ms<=0.0 {return 0.0}
+    if ms>=8890.0 {return 1.0}
+    let lo=0.0;let hi=1.0
+    for _i in 0u64..22u64 {
+        let p=(lo+hi)*0.5
+        if earth_time(p)<ms {lo=p} else {hi=p}
+    }
+    (lo+hi)*0.5
+}
+@derive(Copy) struct EarthVec {x:f32,y:f32,z:f32}
+@derive(Copy) struct EarthArc {a:u64,b:u64,theta:f32,factor:f32,height:f32}
+fn e_mul(a:EarthVec,k:f32) -> EarthVec {EarthVec {x:a.x*k,y:a.y*k,z:a.z*k}}
+fn e_sum(a:EarthVec,b:EarthVec) -> EarthVec {EarthVec {x:a.x+b.x,y:a.y+b.y,z:a.z+b.z}}
+fn e_dot(a:EarthVec,b:EarthVec) -> f32 {a.x*b.x+a.y*b.y+a.z*b.z}
+fn e_norm(a:EarthVec) -> EarthVec {e_mul(a,1.0/std.f32.sqrt(std.num.max<f32>(1e-16,e_dot(a,a))))}
+fn e_cross(a:EarthVec,b:EarthVec) -> EarthVec {EarthVec {x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x}}
+fn e_mix(a:EarthVec,b:EarthVec,t:f32) -> EarthVec {e_sum(e_mul(a,1.0-t),e_mul(b,t))}
+fn e_route(nodes:[EarthVec;31],r:EarthArc,u:f32) -> EarthVec {
+    let point=e_sum(e_mul(nodes[r.a],std.f32.sin((1.0-u)*r.theta)),e_mul(nodes[r.b],std.f32.sin(u*r.theta)))
+    e_mul(point,(1.0+r.height*4.0*u*(1.0-u))*r.factor)
+}
+@derive(Copy) struct EarthLens {
+    side:EarthVec,up:EarthVec,back:EarthVec,eye:EarthVec,
+    ox:f32,oy:f32,bx:f32,by:f32,bz:f32,zoom:f32,persp:f32,packet:f32,fly:f32,phase:f32
+}
+fn earth_longitude(ms:f32) -> f32 {46.0+16.0*std.f32.sin(ms*0.000126)}
+fn earth_lens(ms:f32,t:f32,finish:bool=false,offset:f32=0.0) -> EarthLens {
+    let nodes=earth_nodes();let lead=earth_arcs()[0]
+    let settle=ramp_key(t,0.302,0.381)
+    let fly=flight_mix(ramp_key(t,0.01,0.425),1.0,settle)
+    let orient=flight_mix(ramp_key(t,0.145,0.415),1.0,settle)
+    let phase=ms/4700.0+0.1-std.f32.floor(ms/4700.0+0.1)
+    let start=0.015+0.34*phase
+    let u=unit(t/0.65)
+    let f=start+(1.0-start)*u*u*(2.08-1.08*u+0.92*u*(1.0-u))
+    let packet=f-0.097*ramp_key(t,0.472,0.614)
+    let center=e_route(nodes,lead,f)
+    let normal=e_norm(center)
+    let dir=e_norm(e_sum(e_route(nodes,lead,f+0.001),e_mul(e_route(nodes,lead,f-0.001),-1.0)))
+    let lateral=e_norm(e_cross(dir,normal))
+    let lon=(earth_longitude(ms)+offset)*0.017453293
+    let z=EarthVec {x:std.f32.sin(lon)*0.95630476,y:0.2923717,z:std.f32.cos(lon)*0.95630476}
+    let x=EarthVec {x:std.f32.cos(lon),y:0.0,z:-std.f32.sin(lon)}
+    let descent=ramp_key(t,0.385,0.61)
+    let height=flight_mix(0.82,flight_mix(0.48,0.285,descent),settle)
+    let chase=e_norm(e_sum(e_mul(dir,-1.0),e_sum(e_mul(e_norm(e_cross(lateral,dir)),height),e_mul(lateral,flight_mix(0.19,0.116,settle)*(1.0-descent)))))
+    let back=e_norm(e_mix(z,chase,orient))
+    let right=e_norm(e_mix(x,e_norm(e_cross(normal,chase)),orient))
+    let up=e_norm(e_cross(back,right));let side=e_cross(up,back)
+    let entry=unit((t-0.596)/0.054)
+    let zoom=flight_mix(135.0*std.f32.pow(10.2,fly),1980.0,settle)/(1.0-0.86*unit((t-0.377)/0.273))/(1.0-0.981*entry*entry)
+    let focus=e_mul(e_mix(center,nodes[0],ramp_key(t,0.514,0.624)),fly)
+    let persp=zoom/415.0*orient
+    let eye=e_sum(focus,e_mul(back,1.0/std.num.max<f32>(0.00001,persp)))
+    let ox=flight_mix(if finish {244.0} else {419.0},838.0*(0.48+0.02*settle),fly)
+    let oy=flight_mix(if finish {275.0} else {465.0*0.579},465.0*(0.65-0.036*settle-0.078*ramp_key(t,0.49,0.61)),fly)
+    EarthLens {side,up,back,eye,ox,oy,bx:e_dot(side,focus),by:e_dot(up,focus),bz:e_dot(back,focus),zoom,persp,packet,fly,phase}
+}
+fn e_depth(c:EarthLens,p:EarthVec) -> f32 {1.0+c.persp*(c.bz-e_dot(c.back,p))}
+fn e_screen(c:EarthLens,p:EarthVec) -> ui.canvas.Pt {
+    let k=c.zoom/std.num.max<f32>(0.01,e_depth(c,p))
+    ui.canvas.Pt.new(c.ox+k*(e_dot(c.side,p)-c.bx),c.oy-k*(e_dot(c.up,p)-c.by))
+}
+fn e_visible(c:EarthLens,p:EarthVec) -> bool {
+    if e_depth(c,p)<0.035 {return false}
+    let d=e_sum(c.eye,e_mul(p,-1.0));let m=e_dot(d,p)
+    m>=-0.000001 || e_dot(p,p)-m*m/e_dot(d,d)>0.999999
+}

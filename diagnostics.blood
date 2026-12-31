@@ -1,0 +1,304 @@
+namespace cascade
+
+priv fn diagnostic_row(mut v:ui.View<Msg>,key:str,index:str,label:str,value:str,reveal:f32,complete:bool) {
+    status_row(mut v,key,index,label,value,reveal,complete,266.0)
+}
+
+fn status_row(mut v:ui.View<Msg>,key:str,index:str,label:str,value:str,reveal:f32,complete:bool,panelWidth:f32) {
+    let dim=ui.Color.srgb(152u8,147u8,140u8,1.0)
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let small=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let regular=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let active=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let clip=v.style(ui.Style {clip_children:true})
+    let chars=std.text.grapheme_count(value).to_f32()
+    let width=std.num.min<f32>(if key=="firmware" {160.0} else {135.0},chars*7.23+4.0)
+    let dots=std.num.max<f32>(0.0,panelWidth-46.0-width-std.text.grapheme_count(label).to_f32()*7.23)
+    v.stack(key,ui.Box {w:.Fixed(panelWidth),h:.Fixed(35.0)}) {mut v=>
+        v.stack("clip",ui.Box {w:.Fixed(panelWidth*reveal),h:.Fixed(35.0),style:clip}) {mut v=>
+            v.row("line",ui.Box {w:.Fixed(panelWidth),h:.Fixed(35.0),align:.Center}) {mut v=>
+                v.row("tick",ui.Box {w:.Fixed(15.0)}) {mut v=>v.text("check",if complete {"✓"} else {"·"},if complete {active} else {small})}
+                v.row("number",ui.Box {w:.Fixed(20.0)}) {mut v=>v.text("index",index,small)}
+                v.text("label",label,regular)
+                v.rect("gap",ui.Box {w:.Fixed(7.0)})
+                v.canvas("dots",ui.Size {w:dots,h:2.0}) {mut c,_=>
+                    for i in 0u64..(dots/5.0).to_u64() {audit_dot(mut c,2.5+i.to_f32()*5.0,1.0,0.78,ui.Color.srgb(112u8,107u8,99u8,1.0))}
+                }
+                v.space()
+                v.row("result",ui.Box {w:.Fixed(width),justify:.End,style:clip}) {mut v=>
+                    v.text("value",value,if key=="firmware" {regular} else if complete {active} else {small})
+                }
+            }
+        }
+    }
+}
+
+// Inspector heading (20 + 9 + 1 + 6) followed by ROUTER and AUTH.
+fn diagnostic_form_top() -> f32 {36.0 + 2.0 * 35.0}
+fn diagnostic_cursor(ms:f32,step:u8) -> f32 {
+    let y=2.0
+    if step>=4u8 {y+=(diagnostic_form_top()+7.0)*timing((ms-340.0)/360.0,0.2,0.7,0.3)}
+    if step>=5u8 {y+=60.0*timing((ms-990.0)/360.0,0.2,0.7,0.3)}
+    if step>=6u8 {y+=35.0*timing((ms-1330.0)/360.0,0.2,0.7,0.3)}
+    if step>=7u8 {y+=35.0*timing((ms-1670.0)/360.0,0.2,0.7,0.3)}
+    y+(2.0-y)*timing((ms-2300.0)/360.0,0.2,0.7,0.3)
+}
+
+fn credentials(s:State,mut v:ui.View<Msg>) {
+    let dim=ui.Color.srgb(152u8,147u8,140u8,1.0)
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let small=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let fieldStyle=v.style(ui.Style {bg:.Some(ui.Color.srgb(0u8,0u8,0u8,1.0)),color:.Some(ink),caret_ink:.Some(red),pad:ui.Insets.all(0.0),font:ui.Font.sized(13.0,ui.FACE_MONO)})
+    let field=ui.FieldSpec {h:.Fixed(17.0),style:fieldStyle}
+    let ready=can_login(s) || (s.visualPreview && s.authMask.value!="")
+    let busy=s.device.authPhase==.Verified || s.device.authPhase==.Connecting || s.device.authPhase==.Authenticated
+    let opacity=if s.device.authPhase==.Verified {1.0-css_ease(s.routerMotion.facts/300.0)} else if s.device.authPhase==.Pending && s.authMask.value=="" && s.authUser.value=="" && s.focusedControl!=auth_field_id("password") && s.focusedControl!=auth_field_id("login") {css_ease((s.routerMotion.age-900.0)/300.0)} else {1.0}
+    let fade=v.style(ui.Style {opacity})
+    v.stack("auth-form",ui.Box {w:.Fixed(266.0),h:.Fixed(224.0),style:fade}) {mut v=>
+        v.col("credentials",ui.Box {w:.Fixed(266.0)}) {mut v=>
+            v.rect("margin",ui.Box {h:.Fixed(12.0)})
+            for name in ["login","password"] {
+                let password=name=="password"
+                let focused=s.focusedControl==auth_field_id(name)
+                let rule=v.style(ui.Style {bg:.Some(if focused {ui.Color.srgb(135u8,128u8,120u8,1.0)} else {ui.Color.srgb(57u8,53u8,48u8,1.0)})})
+                v.row(name,ui.Box {w:.Fixed(266.0),h:.Fixed(41.0),align:.Center}) {mut v=>
+                    v.row("label",ui.Box {w:.Fixed(76.0)}) {mut v=>v.text("name",name,small)}
+                    if busy {
+                        v.text_box("locked",if password {s.authMask.value.clone()} else {effective_router_login(s)},.Fill,.Fixed(17.0),fieldStyle)
+                    } else {
+                        if password {
+                            v.text_field("entry","",s.authMask,field,{move change=>.AuthPasswordPreview {change:move change}})
+                        } else {
+                            v.text_field("entry",if focused {""} else {"admin"},s.authUser,field,{move change=>.AuthUser {change:move change}})
+                        }
+                        if ready && !s.visualPreview {v.on_key(.Enter,ui.Mods {},.LoginRouter)}
+                    }
+                    if password && std.os.macos() {
+                        let keyInk=if v.hover_within(v.scope_id().child("open-passwords")) || s.focusedControl==v.scope_id().child("open-passwords") {ink} else {dim}
+                        v.row("open-passwords",ui.Box {w:.Fixed(28.0),h:.Fixed(32.0),justify:.Center,align:.Center}) {mut v=>
+                            if !busy && !s.visualPreview {v.on_click(.OpenPasswords)}
+                            v.canvas("key",ui.Size {w:18.0,h:18.0}) {mut c,_=>
+                                let st=ui.canvas.StrokeStyle {width:1.26,ink:keyInk,caps:ui.CAP_ROUND}
+                                c.arc(ui.canvas.Pt.new(5.4,5.4),3.825,0.0,6.283185,st)
+                                glyph_line(mut c,8.1,8.1,15.3,15.3,st)
+                                glyph_line(mut c,13.5,13.5,15.75,11.25,st)
+                                glyph_line(mut c,11.25,11.25,13.05,9.45,st)
+                            }
+                        }
+                    }
+                }
+                v.rect("rule-$name",ui.Box {h:.Fixed(1.0),style:rule})
+            }
+            v.rect("gap",ui.Box {h:.Fixed(13.0)})
+            let hovered=v.hover_within(v.scope_id().child("login-action")) || s.focusedControl==v.scope_id().child("login-action")
+            let color=if ready {if hovered {red} else {ink}} else {dim}
+            let command=v.style(ui.Style {color:.Some(color),font:ui.Font.sized(13.0,ui.FACE_MONO)})
+            let prompt=v.style(ui.Style {color:.Some(if ready {red} else {dim}),font:ui.Font.sized(18.0,ui.FACE_MONO)})
+            v.row("login-action",ui.Box {h:.Fixed(32.0),align:.Center,gap:8.0}) {mut v=>
+                if ready && !s.visualPreview {v.on_click(.LoginRouter)}
+                v.text("prompt","›",prompt)
+                v.text("label",if busy {"Подключение…"} else {"Войти"},command)
+                v.space()
+                v.canvas("enter",ui.Size {w:17.0,h:16.0}) {mut c,_=>
+                    let st=ui.canvas.StrokeStyle {width:1.3,ink:color}
+                    glyph_line(mut c,15.0,2.0,15.0,10.0,st);glyph_line(mut c,15.0,10.0,2.0,10.0,st)
+                    glyph_line(mut c,7.0,5.0,2.0,10.0,st);glyph_line(mut c,2.0,10.0,7.0,15.0,st)
+                }
+            }
+            if s.device.authNote!="" {v.text_box("notice",s.device.authNote,.Fill,.Hug,small)}
+        }
+        if !busy && s.authMask.value=="" && s.focusedControl!=auth_field_id("password") {
+            let caret=v.style(ui.Style {bg:.Some(red),opacity:0.65+0.35*std.f32.cos(s.routerMotion.age*0.00418879)})
+            v.col("cursor",ui.Box {pad:ui.Insets {left:76.0,top:67.0,specified:true}}) {mut v=>v.rect("bar",ui.Box {w:.Fixed(2.0),h:.Fixed(15.0),style:caret})}
+        }
+    }
+}
+
+fn draw_diagnostic_scene(s:State,description:str,transit:f32,mut v:ui.View<Msg>) {
+    if s.stage==.Choice {draw_choice_scene(s,description,transit,mut v);return}
+    let verified = s.device.authPhase == .Verified
+    let step = evidence_step(s.device)
+    let snap = s.device.snapshot
+    let prep = preparation(snap)
+    let found = s.device.routerName.len() > 0u64
+    let red = ui.Color.srgb(255u8, 48u8, 79u8, 1.0)
+    let dim = ui.Color.srgb(152u8, 147u8, 140u8, 1.0)
+    let border = ui.Color.srgb(57u8, 53u8, 48u8, 1.0)
+    let small = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let active = v.style(ui.Style { color: .Some(red), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let address = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(15.0, ui.FACE_MONO) })
+    let accent = v.style(ui.Style { bg: .Some(red), radius: 0.0 })
+    let rule = v.style(ui.Style { bg: .Some(border) })
+    let clip = v.style(ui.Style { clip_children: true })
+    let ms=s.routerMotion.facts
+    let updateText=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(11.0,ui.FACE_MONO)})
+    let age=if s.stage==.NotFound {scene_age(s)} else if !found {-1.0} else {s.routerMotion.age}
+    let opacity=css_ease((age-160.0)/400.0)
+    let cut=298.0*(1.0-router_slide(age))
+    let panel=v.style(ui.Style {opacity})
+    let height=v.height()-295.0
+    let rail=v.style(ui.Style {bg:.Some(ui.Color.srgb(72u8,67u8,62u8,1.0)),opacity})
+    let title=v.style(ui.Style {color:.Some(ui.Color.srgb(237u8,234u8,228u8,1.0)),font:ui.Font.sized(12.5,ui.FACE_MONO)})
+    v.stack("diagnostic-scene",ui.Box {h:.Fill}) {mut v=>
+        v.row("scene-row",ui.Box {h:.Fill}) {mut v=>
+            v.col("workspace",ui.Box {h:.Fill}) {mut v=>
+                v.row("address",ui.Box {h:.Fixed(20.0),align:.Center}) {mut v=>v.text("ip",description,address)}
+                v.space()
+                if verified && step>=6u8 && (s.preparationHelp || prep==.WaitUpdate) {
+                    v.text_box("support",preparation_help(prep),.Fill,.Hug,small)
+                }
+            }
+            v.stack("inspector-reveal",ui.Box {w:.Fixed(298.0),h:.Fill,style:clip}) {mut v=>
+                let shift=18.0*(1.0-opacity)
+                v.col("rail-slot",ui.Box {pad:ui.Insets {left:12.0+shift,specified:true}}) {mut v=>
+                    v.rect("rail",ui.Box {w:.Fixed(1.0),h:.Fixed(height),style:rail})
+                }
+                v.col("mark-slot",ui.Box {style:panel,pad:ui.Insets {left:11.5+shift,top:diagnostic_cursor(ms,step),specified:true}}) {mut v=>
+                    v.rect("mark",ui.Box {w:.Fixed(2.0),h:.Fixed(16.0),style:accent})
+                }
+                v.col("inspector",ui.Box {w:.Fixed(298.0+shift),h:.Fill,pad:ui.Insets {left:32.0+shift,specified:true},style:panel}) {mut v=>
+                    v.row("title",ui.Box {h:.Fixed(20.0),align:.Center}) {mut v=>v.text("label","DIAGNOSTICS",title)}
+                    v.rect("before-rule",ui.Box {h:.Fixed(9.0)})
+                    v.rect("rule",ui.Box {h:.Fixed(1.0),style:rule})
+                    v.rect("after-rule",ui.Box {h:.Fixed(6.0)})
+                    diagnostic_row(mut v,"router","01",if s.device.access==.Unavailable {"PANEL"} else {"ROUTER"},if found {"FOUND"} else if s.device.access==.Paused {"PAUSED"} else if s.device.access==.InUse {"IN USE"} else if s.device.access==.Unavailable {"NO REPLY"} else if s.device.access==.Unknown {"UNKNOWN"} else {"NOT FOUND"},css_ease((age-250.0)/330.0),found)
+                    if found {
+                        let authLabel=match s.device.authPhase {
+                            .Connecting=>"CHECKING",.Authenticated=>"READING",
+                            .Verified=>"VERIFIED",.Failed=>"FAILED",_=>"PENDING"
+                        }
+                        diagnostic_row(mut v,"auth","02","AUTH",authLabel,css_ease((age-590.0)/330.0),verified)
+                    }
+                if verified {
+                    v.col("facts", ui.Box { w: .Fixed(266.0), gap: 0.0 }) { mut v =>
+                        diagnostic_row(mut v,"firmware","03","FIRMWARE",display_release(snap.version),if step >= 4u8 {css_ease((ms-380.0)/360.0)} else {0.0},true)
+                        if step >= 4u8 {
+                            v.row("updates",ui.Box { w: .Fixed(266.0*css_ease((ms-720.0)/360.0)), h: .Fixed(25.0), align: .Center, style:clip }) { mut v =>
+                                if can_offer(s) || (!s.visualPreview && can_manage_components(s)) {v.on_click(.ShowUpdate)}
+                                v.rect("indent",ui.Box { w: .Fixed(17.0), h: .Fixed(1.0) })
+                                if can_offer(s) {
+                                    v.text("branch","└─ ",active)
+                                    let offer = display_release(snap.offer)
+                                    v.col("update-link",ui.Box { w:.Fixed(std.num.min<f32>(190.0,(7u64+std.text.grapheme_count(offer)).to_f32()*6.65+4.0)),h:.Fixed(16.0),gap:0.0 }) { mut v =>
+                                        v.text("label","UPDATE $offer",updateText)
+                                        v.rect("underline",ui.Box {h:.Fixed(1.0),style:rule})
+                                    }
+                                    v.text("arrow"," →",active)
+                                } else {
+                                    let label = if snap.update == .Running { "UPDATING" } else if snap.availability == .Unknown { "UPDATE UNKNOWN" } else { availability_label(snap.availability) }
+                                    if !s.visualPreview && can_manage_components(s) {
+                                        v.text("status","COMPONENTS →",small)
+                                    } else { v.text("status",label,small) }
+                                }
+                            }
+                        }
+                        diagnostic_row(mut v,"wg","04","WIREGUARD",if setup_component(snap) {"MISSING"} else {match snap.wireguard { .Listed => "INSTALLED", .Absent => "MISSING", .Unknown => "UNKNOWN" }},if step >= 5u8 {css_ease((ms-1040.0)/360.0)} else {0.0},snap.wireguard == .Listed)
+                        diagnostic_row(mut v,"vpn","05","VPN PROFILES",if inventory_known(snap.inventory) {"${snap.vpn} FOUND"} else {"UNKNOWN"},if step >= 6u8 {css_ease((ms-1380.0)/360.0)} else {0.0},inventory_known(snap.inventory))
+                        diagnostic_row(mut v,"routes","06","CUSTOM ROUTES",route_label(snap),if step >= 7u8 {css_ease((ms-1720.0)/360.0)} else {0.0},snap.routeState == .Counted)
+                        if step >= 7u8 && !inventory_known(snap.inventory) && !s.updateOpen {
+                            v.text_box("uncertain","Список профилей неполный.",.Fill,.Hug,small)
+                            v.row("retry",ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+                                v.on_click(.RepeatInspection)
+                                v.text("label","Войти заново  →",active)
+                            }
+                        } else if step >= 6u8 && inspected(s.device) && prep != .None && !setup_component(snap) {
+                            v.row("prepare",ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                                v.on_click(if prep == .WaitUpdate { .RepeatInspection } else { .PreparationHelp })
+                                v.text("guide",if prep == .WaitUpdate { "Войти заново  →" } else if s.preparationHelp { "Скрыть подсказку" } else { "Что проверить  →" },active)
+                            }
+                        }
+                    }
+
+                } else if s.device.access==.Active { credentials(s,mut v) }
+                }
+                if verified && ms>=0.0 && ms<300.0 {
+                    v.col("leaving",ui.Box {w:.Fixed(298.0),pad:ui.Insets {left:32.0+shift,top:diagnostic_form_top(),specified:true}}) {mut v=>credentials(s,mut v)}
+                }
+                if cut>0.0 {
+                    let black=v.style(ui.Style {bg:.Some(ui.Color.srgb(0u8,0u8,0u8,1.0))})
+                    v.rect("shutter",ui.Box {w:.Fixed(cut),h:.Fill,style:black})
+                }
+            }
+        }
+    }
+}
+
+fn draw_choice_scene(s: State, description: str, transit: f32, mut v: ui.View<Msg>) {
+    let verified = s.device.authPhase == .Verified
+    let step = std.num.min<u8>(s.diagnosticStep,evidence_step(s.device))
+    let snap = s.device.snapshot.clone()
+    let prep = preparation(snap)
+    let found = s.device.routerName.len() > 0u64
+    let scanning = s.stage == .Searching
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let dim = ui.Color.srgb(151u8, 148u8, 143u8, 1.0)
+    let border = ui.Color.srgb(55u8, 51u8, 48u8, 1.0)
+    let small = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let active = v.style(ui.Style { color: .Some(red), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let address = v.style(ui.Style { color: .Some(dim), font: ui.Font.sized(15.0, ui.FACE_MONO) })
+    let clip = v.style(ui.Style { clip_children: true })
+    let slide = std.num.clamp<f32>(v.spring("inspector-open", if found || s.stage == .NotFound { 1.0 } else { 0.0 }, motion.Token { enter: motion.Spring { duration: 0.48, bounce: 0.0 }, exit: motion.Spring { duration: 0.34, bounce: 0.0 } }), 0.0, 1.0)
+    let scale = 1.0 - 0.2 * slide
+    let width = 660.0 * scale
+    let height = 220.0 * scale
+    let inspectorWidth = metro_panel(transit,slide)
+    let vp = ui.Size { w: v.width(), h: v.height() }
+    let hovered = branch_hover(s,mut v)
+    let g = branch_geometry(vp,transit,slide)
+    let lighting = branch_light(hovered,g,mut v)
+    let branchFade = v.style(ui.Style { opacity:std.num.clamp<f32>((transit-0.55)/0.45,0.0,1.0) })
+    let incomingFade = v.style(ui.Style { opacity:1.0-std.num.clamp<f32>(transit*1.1,0.0,1.0) })
+    let dividerFade = v.style(ui.Style { bg:.Some(border),opacity:1.0-transit })
+    // The full scene stays centered. As the inspector expands, the left scene gives up space
+    // continuously rather than jumping to a new layout. No panel is visible before a result.
+    v.stack("diagnostic-scene",ui.Box { h:.Fill }) { mut v =>
+    v.row("scene-row", ui.Box { h: .Fill, align: .Start, justify: .Start, gap: 12.0 * slide }) { mut v =>
+        v.col("device-workspace", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            v.row("address", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v => v.text("ip", description, address) }
+            v.row("device-center", ui.Box { h: .Fill, justify: if transit > 0.0 { .End } else { .Center }, style: clip }) { mut v =>
+        v.col("devices", ui.Box { w: .Fixed(width), h: .Fill, justify: .Center, align: .Center, gap: 10.0 }) { mut v =>
+            v.stack("art", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+                let revealed = v.spring("device-material", if found { 1.0 } else { 0.0 }, motion.Token { enter: motion.Spring { duration: 0.46, bounce: 0.0 }, exit: motion.Spring { duration: 0.36, bounce: 0.0 } })
+                if revealed >= 0.999 {
+                    v.image("engraved", ui.Size { w: width, h: height }, if s.stage==.Choice && !s.discoveryChoice.is_none() { s.discoveryChoice } else { s.discovery })
+                } else {
+                    v.image("outline", ui.Size { w: width, h: height }, s.discoveryOutline)
+                    material_reveal(mut v, s.discovery, revealed, width, height)
+                }
+                v.canvas_styled("connection", ui.Size { w: width, h: height },incomingFade) { mut c, _ => discovery_scene(scanning, found, scale, mut c) }
+            }
+            v.row("labels", ui.Box { w: .Fixed(width), align: .Center }) { mut v =>
+                v.rect("left-space", ui.Box { w: .Fixed(65.0 * scale), h: .Fixed(1.0) })
+                v.row("computer", ui.Box { w: .Fixed(172.0 * scale), justify: .Center }) { mut v => v.text("label", "компьютер", small) }
+                v.rect("mid-space", ui.Box { w: .Fixed(71.0 * scale), h: .Fixed(1.0) })
+                v.row("router", ui.Box { w: .Fixed(285.0 * scale), justify: .Center }) { mut v =>
+                    v.text("label", if found { s.device.routerName.clone() } else if scanning { "поиск роутера…" } else { "не найден" }, if found { active } else { small })
+                }
+            }
+            // Reserve a little breathing room below the illustrated device labels so the artwork
+            // itself (not just its bounding box) sits in the visual center of the area.
+            v.row("optical-bottom", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                if verified && step >= 6u8 && (s.preparationHelp || prep == .WaitUpdate) {
+                    v.text("support", preparation_help(prep), small)
+                }
+            }
+        }
+            }
+        }
+        v.col("inspector-divider-slot", ui.Box { w: .Fixed(slide), h: .Fill }) { mut v =>
+            v.rect("top-clearance", ui.Box { h: .Fixed(metro_top(transit)) })
+            v.rect("inspector-divider", ui.Box { w: .Fixed(slide), h: .Fill, style: dividerFade })
+            v.rect("bottom-clearance", ui.Box { h: .Fixed(metro_bottom(transit)) })
+        }
+        v.stack("inspector-reveal", ui.Box { w: .Fixed(inspectorWidth), h: .Fill, style: clip }) { mut v =>
+            if transit > 0.0 { metro_cards(transit,s.stage == .Choice,hovered,lighting,g,s.choiceGrain,s.choiceGrainMiddle,s.choiceGrainBottom,mut v) }
+        }
+    }
+    if transit > 0.55 {
+        v.canvas_styled("choice-cable",ui.Size { w:vp.w-64.0,h:vp.h-248.0 },branchFade) { mut c, _ => draw_branch(g,lighting,mut c) }
+    }
+
+    }
+}

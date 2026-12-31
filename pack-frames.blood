@@ -1,0 +1,110 @@
+namespace cascade.pack
+// Build-only. Coalesce short unchanged gaps when storing two records would
+// cost at least as much. No quantization or changes to the alpha channel.
+fn encode_cylinder(raw:[u8]) -> Vec<u8> {
+    let out:Vec<u8>=[]
+    if raw.len()!=15u64*cascade.KEY_BYTES {return []}
+    out.push_u32_le(0x31445943u32)
+    for i in 0u64..15u64 {
+        let base=i*cascade.KEY_BYTES
+        encode_spans(raw,base,cascade.KEY_BYTES,i>0u64,mut out)
+    }
+    move out
+}
+fn encode_spans(raw:[u8],base:u64,n:u64,delta:bool,mut out:Vec<u8>) {
+    let first=n
+    let end=0u64
+    for x in 0u64..n {
+        let prev=if !delta {0u8} else {raw[base-n+x]}
+        if raw[base+x]==prev {continue}
+        if first<end && x>end+8u64 {
+            out.push_u32_le(first.to_u32());out.push_u32_le((end-first).to_u32())
+            out.push_bytes(raw[base+first..base+end])
+            first=n
+        }
+        if first==n {first=x}
+        end=x+1u64
+    }
+    if first<end {
+        out.push_u32_le(first.to_u32());out.push_u32_le((end-first).to_u32())
+        out.push_bytes(raw[base+first..base+end])
+    }
+    out.push_u32_le(0u32);out.push_u32_le(0u32)
+}
+fn pack_strip(root:str,name:str,n:u64,count:u64) -> bool needs {std.sys.Fs,std.sys.Stdio} {
+    let raw=std.sys.Fs.read("assets/$name.rgba") ?? return false
+    if raw.len()<n*count {return false}
+    let out:Vec<u8>=[]
+    let index:Vec<u8>=[]
+    let header=(count+1u64)*4u64
+    for i in 0u64..count {
+        index.push_u32_le((header+out.len()).to_u32())
+        encode_spans(raw.view_of(),i*n,n,false,mut out)
+    }
+    index.push_u32_le((header+out.len()).to_u32())
+    index.push_bytes(out.view_of())
+    let path="$root/$name.spans"
+    std.sys.Fs.write_atomic(path,index.view_of()) ?? return false
+    let buf=std.bytes.Bytes.new()
+    for i in 0u64..count {
+        let check=cascade.sparse_frame(path,i,n,mut buf)
+        if !(std.bytes.cmp(check.view_of(),raw.view_range(i*n,(i+1u64)*n)) is .Equal) {return mismatch(name,i)}
+    }
+    true
+}
+pub fn main() -> u8 {
+    provide {std.sys.Host,std.os.Libc} {
+        let args=std.os.args()
+        if args.len()!=1u64 {return 1u8}
+        if !check_plates() {return 11u8}
+        for name in ["welcome.ink","discovery-giga.ink","route-catalog.json","rockblack-license.txt",
+            "network-hardware-black.rgba","discovery-hardware.rgba","discovery-choice-vector.rgba","discovery-outline.rgba",
+            "choice-grain.rgba","choice-grain-middle.rgba","choice-grain-bottom.rgba","routes-globe-clean.rgba",
+            "etch-long.rgba","etch-short.rgba","etch-vertical.rgba","etch-red.rgba","etch-search.rgba",
+            "firmware-base.rgba","firmware-plate.rgba","firmware-digit.rgba","firmware-memory.rgba",
+            "menu-symbols.rgba","profile-bow.rgba","profile-body.rgba"] {
+            let bytes=std.sys.Fs.read("assets/$name") ?? return 12u8
+            std.sys.Fs.write_atomic("${args[0]}/$name",bytes.view_of()) ?? return 13u8
+        }
+        if !pack_strip(args[0],"menu-turn",556640u64,91u64) {return 8u8}
+        if !pack_strip(args[0],"firmware-orbit",577304u64,84u64) {return 9u8}
+        if !pack_strip(args[0],"firmware-merge",847440u64,44u64) {return 10u8}
+        let size=0u64
+        for bank in 0u64..15u64 {
+            let raw=std.sys.Fs.read("assets/profile-cylinder-$bank.rgba") ?? return 2u8
+            let c=cascade.CylinderFrames {encoded:encode_cylinder(raw.view_of())}
+            if c.encoded.len()>16777216u64 {return 3u8}
+            for step in 0u64..30u64 {
+                let i=if step<15u64 {step} else {29u64-step}
+                if !cascade.cylinder_decode(mut c,i) {let _=mismatch("profile-cylinder",bank*15u64+i);return 4u8}
+                if !(std.bytes.cmp(c.rgba.view_of(),raw.view_range(i*cascade.KEY_BYTES,(i+1u64)*cascade.KEY_BYTES)) is .Equal) {let _=mismatch("profile-cylinder",bank*15u64+i);return 5u8}
+            }
+            size+=c.encoded.len()
+            std.sys.Fs.write_atomic("${args[0]}/profile-cylinder-$bank.delta",c.encoded.view_of()) ?? return 6u8
+        }
+        std.sys.Stdio.write_out("748 frames verified byte-for-byte, key banks $size bytes\n") ?? return 7u8
+        0u8
+    }
+}
+
+fn check_plates() -> bool needs {std.sys.Fs,std.sys.Stdio} {
+    let path="assets/discovery-giga.ink"
+    let raw=std.sys.Fs.read(path) ?? return false
+    if raw.len()<1220u64 {return false}
+    let index=std.bytes.Bytes.new()
+    let buf=std.bytes.Bytes.new()
+    for i in 0u64..304u64 {
+        let start=cascade.plate_word(raw.view_of(),i*4u64)
+        let end=cascade.plate_word(raw.view_of(),i*4u64+4u64)
+        if start<1220u64 || end<=start || end>raw.len() {return false}
+        let streamed=cascade.read_plate(path,i,mut index,mut buf)
+        let original=cascade.decode_plate(raw.view_range(start,end))
+        if streamed.len()!=1921536u64 || !(std.bytes.cmp(streamed.view_of(),original.view_of()) is .Equal) {return mismatch("discovery-giga",i)}
+    }
+    true
+}
+
+fn mismatch(name:str,i:u64) -> bool needs {std.sys.Stdio} {
+    let _=std.sys.Stdio.write_out("Mismatch: $name frame $i\n") ?? ()
+    false
+}

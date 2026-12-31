@@ -1,0 +1,241 @@
+namespace cascade
+
+// Only the capability-free preview advances this timeline. The live inspector
+// never infers installation, a backup or a version change from elapsed time.
+@derive(Copy,Eq) enum UpdatePhase { Ready, Backup, Check, Write, Contact, Reboot, Verify, Complete }
+@derive(Copy) struct FlashUI { component:bool=false,
+    leaving:bool=false,returnAt:u64=0u64,returnFrom:f32=0.0,
+    focus:ui.ImageId=ui.ImageId.none(),focusFrame:u64=84u64,
+    approach:bool=false, footprint:ui.ImageId=ui.ImageId.none(), details:bool=false, phase:UpdatePhase=.Ready, epoch:u64=0u64, opened:u64=0u64,
+    seconds:f32=0.0, age:f32=2400.0, elapsed:f32=0.0,
+    base:ui.ImageId=ui.ImageId.none(), plate:ui.ImageId=ui.ImageId.none(),
+    contact:ui.ImageId=ui.ImageId.none(), frame:u64=44u64,
+    oldStamp:ui.ImageId=ui.ImageId.none(), newStamp:ui.ImageId=ui.ImageId.none()
+}
+fn flash_phase(ms:f32) -> UpdatePhase {
+    if ms<1550.0 {.Backup} else if ms<2600.0 {.Check} else if ms<14600.0 {.Write}
+    else if ms<15700.0 {.Contact} else if ms<18200.0 {.Reboot} else if ms<19800.0 {.Verify} else {.Complete}
+}
+fn flash_progress(ms:f32) -> f32 { unit((ms-2600.0)/12000.0) }
+fn flash_busy(f:FlashUI) -> bool { f.phase!=.Ready && f.phase!=.Complete }
+// Both exits rewind the same camera. Reverse a partial entry from its
+// displayed frame. A completed write has no suspended plate to lower.
+fn flash_rewind(mut f:FlashUI) {
+    if f.leaving || flash_busy(f) {return}
+    f.leaving=true
+    f.returnAt=0u64
+    f.returnFrom=std.num.min<f32>(f.age,if f.phase==.Complete {1800.0} else {2330.0})
+}
+fn flash_return_clock(mut f:FlashUI,now:u64) {
+    if !f.leaving {return}
+    if f.returnAt==0u64 {f.returnAt=now}
+    let dt=(now-f.returnAt).to_f32()/1000000.0
+    f.age=std.num.max<f32>(0.0,f.returnFrom-dt*1.25)
+}
+fn flash_arrive(mut s:State) {
+    if !s.updateOpen || !s.flash.leaving || s.flash.age>0.0 {return}
+    if s.preparation.open {prep_finish(mut s)} else if s.visualPreview && s.flash.phase==.Complete && s.device.snapshot.offer!="" {
+        s.device.snapshot.version=s.device.snapshot.offer.clone()
+        s.device.snapshot.offer=""
+        s.device.snapshot.availability=.Current
+    }
+    s.updateOpen=false
+    s.flash.leaving=false;s.flash.phase=.Ready;s.flash.epoch=0u64;s.flash.elapsed=0.0
+    s.updateDraft=UpdateDraft {}
+}
+fn flash_start(mut s:State) {
+    if s.flash.leaving || !s.visualPreview || !s.updateOpen || flash_busy(s.flash) || !make_update_plan(s.device.snapshot,s.updateDraft).valid {return}
+    s.flash.details=false;s.flash.epoch=0u64;s.flash.elapsed=0.0;s.flash.phase=.Backup
+}
+fn flash_tick(mut f:FlashUI,preview:bool,now:u64,root:str,strips:str,mut frames:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+    if f.opened==0u64 || now<f.opened {f.opened=now}
+    f.age=(if f.approach {0.0} else {2400.0})+(now-f.opened).to_f32()/1000000.0
+    f.seconds=(now-f.opened).to_f32()*0.00000000046
+    if f.leaving {flash_return_clock(mut f,now);return}
+    if !preview || f.phase==.Ready {return}
+    if f.epoch==0u64 {f.epoch=now}
+    f.elapsed=(now-f.epoch).to_f32()/1000000.0
+    f.phase=flash_phase(f.elapsed)
+    if f.phase==.Complete && f.elapsed>=21800.0 {flash_rewind(mut f);flash_return_clock(mut f,now)}
+    if f.phase==.Contact {
+        let i=std.num.min<u64>(43u64,((f.elapsed-14600.0)/25.0).to_u64())
+        if f.frame!=i {
+            f.contact=upload_frame("$root-merge$strips",i,642u64,330u64,mut frames,f.contact,mut sh)
+            f.frame=i
+        }
+    }
+}
+
+// Engrave major.minor only. Keep the unabridged release on the leader.
+fn flash_stamp(raw:str,atlas:Vec<u8>,id:ui.ImageId,mut sh:ui.Window) -> ui.ImageId needs {ui.WindowHost} {
+    if atlas.len()!=137984u64 {return ui.ImageId.none()}
+    let parts=std.text.split(display_release(raw),".")
+    if parts.len()<2u64 {return ui.ImageId.none()}
+    let major=std.num.parse_u16(parts[0]) ?? return ui.ImageId.none()
+    let minor=std.num.parse_u16(std.text.split(parts[1]," ")[0]) ?? return ui.ImageId.none()
+    if major>99u16 || minor>99u16 {return ui.ImageId.none()}
+    let code="$major.$minor"
+    let pixels:Vec<u8>=[]
+    pixels.resize_u8(128u64*80u64*4u64,0u8)
+    for i in 0u64..code.len() {
+        let ch=std.bytes.of_str(code)[i]
+        let n=if ch==46u8 {10u64} else {ch.to_u64()-48u64}
+        let shift=i.to_f32()-(code.len().to_f32()-1.0)*0.5
+        let dx=(36.5+17.33*shift).to_u64();let dy=(12.5+6.0*shift).to_u64()
+        for k in 0u64..3136u64 {
+            let from=(n*3136u64+k)*4u64
+            let to=((dy+k/56u64)*128u64+dx+k%56u64)*4u64
+            if atlas[from+3u64]>pixels[to+3u64] {
+                for j in 0u64..4u64 {pixels[to+j]=atlas[from+j]}
+            }
+        }
+    }
+    sh.replace_image(id,pixels.view_of(),128u64,80u64)
+}
+fn flash_xy(x:f32,y:f32,z:f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(204.23+0.93*(0.91*x-0.73*y),194.23+0.93*(0.365*x+0.465*y-z))
+}
+fn flash_bytes(mut c:ui.canvas.Ctx,i:u64,z:f32,t:f32) {
+    for j in 0u64..27u64 {
+        let v=j.to_f32()
+        for k in 0u64..8u64 {
+            let n=(j*971u64+k*349u64+i*47u64+j*k*79u64)%109u64
+            let a=i*9u64+k;let u=a.to_f32()
+            let seed=((a*1013u64+j*73u64+a*j*517u64+j*j*31u64)%997u64).to_f32()/997.0
+            let broad=std.f32.sin(0.37*u+0.18*v+2.35*t+std.f32.cos(0.22*v-1.6*t))
+            let fold=std.f32.cos(0.16*u-0.4*v-3.1*t+std.f32.sin(0.21*u+t))
+            let twinkle=std.f32.sin(6.283*seed+t*(3.3+4.7*seed))
+            let power=unit(0.43+0.22*broad+0.13*fold+0.34*twinkle+0.12*(n.to_f32()/109.0-0.5))
+            let spark=power*power*power*power
+            let color=ui.Color.srgb((80.0+175.0*unit(power*1.7)).to_u64().to_u8(),(8.0+50.0*power+166.0*spark).to_u64().to_u8(),(21.0+56.0*power+137.0*spark).to_u64().to_u8(),1.0)
+            let dot=n<=32u64 || i==3u64 && n<78u64
+            let x= -82.9+i.to_f32()*44.0+k.to_f32()*4.4
+            let y= -44.0+v*3.0+(if dot {0.47} else {0.875})
+            c.line(flash_xy(x,y,z),flash_xy(x+(if dot {1.05} else {3.18}),y,z),ui.canvas.StrokeStyle {width:if dot {0.62} else {1.1},ink:color})
+        }
+    }
+}
+fn flash_leader(mut c:ui.canvas.Ctx,point:ui.canvas.Pt,x:f32,y:f32,end:f32,color:ui.Color) {
+    let edge=ui.canvas.StrokeStyle {width:1.15,ink:color}
+    c.line(point,ui.canvas.Pt.new(x,y),edge)
+    glyph_line(mut c,x,y,end,y,edge)
+    audit_dot(mut c,point.x,point.y,5.4,color)
+    audit_dot(mut c,point.x,point.y,4.35,ui.Color.srgb(0u8,0u8,0u8,1.0))
+    audit_dot(mut c,point.x,point.y,2.2,color)
+}
+fn flash_image(mut v:ui.View<Msg>,key:str,id:ui.ImageId,x:f32,y:f32,w:f32,h:f32,alpha:f32) {
+    if id.is_none() || alpha<=0.0 {return}
+    let fade=v.style(ui.Style {opacity:alpha})
+    v.col(key,ui.Box {w:.Fixed(x+w),h:.Fixed(y+h),pad:ui.Insets {left:x,top:y,specified:true},style:fade}) {mut v=>v.image("ink",ui.Size {w,h},id)}
+}
+fn flash_art(s:State,mut v:ui.View<Msg>) {
+    let f=s.flash
+    let snap=s.device.snapshot
+    let p=flash_progress(f.elapsed)
+    let z=21.0+96.0*smooth_unit((f.age-1320.0)/880.0)*(1.0-p)
+    let size=ui.Size {w:427.0,h:414.0}
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let dim=v.style(ui.Style {color:.Some(ui.Color.srgb(170u8,164u8,155u8,1.0)),font:ui.Font.sized(11.0,ui.FACE_MONO)})
+    let active=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(14.0,ui.FACE_MONO)})
+    let plain=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(14.0,ui.FACE_MONO)})
+    let verified=smooth_unit((f.elapsed-19800.0)/700.0)
+    let merging=f.phase==.Contact && !f.contact.is_none()
+    // One projected package moves with the board. No second silhouette
+    // under the moving pins. The final pose matches the static engraving.
+    let camera=f.approach && f.age<1400.0 && !f.focus.is_none()
+    let incoming=smooth_unit((f.age-1060.0)/310.0)
+    if camera {
+        flash_image(mut v,"board",f.focus,0.0,66.0,427.0,338.0,smooth_unit(f.age/92.0))
+    } else if merging {
+        flash_image(mut v,"merge",f.contact,0.0,128.0,428.0,220.0,1.0)
+    } else {
+        flash_image(mut v,"package",f.base,0.0,63.0,428.0,344.0,1.0)
+    }
+    flash_image(mut v,"before",f.oldStamp,156.5,227.65,64.0,40.0,incoming*incoming*(1.0-verified)*(if merging {smooth_unit((f.elapsed-15000.0)/350.0)} else {1.0}))
+    flash_image(mut v,"after",f.newStamp,156.5,227.65,64.0,40.0,incoming*incoming*verified)
+    let showPlate=!s.preparation.open || (s.preparation.version!="" && !s.preparation.stopped)
+    if showPlate && f.elapsed<14600.0 && f.age>1320.0 {
+        let fade=smooth_unit((f.age-1320.0)/880.0)
+        let layer=v.style(ui.Style {opacity:fade})
+        v.canvas_styled("guides",size,layer) {mut c,_=>
+            for x in [-94.0f32,94.0f32] {
+                for y in [-56.0f32,56.0f32] {
+                    let pt=flash_xy(x,y,z-63.0/0.93)
+                    for i in 0u64..((z-21.0)/6.0).to_u64() {
+                        let top=pt.y+i.to_f32()*5.58
+                        glyph_line(mut c,pt.x,top,pt.x,top+2.2,ui.canvas.StrokeStyle {width:0.65,ink:ui.Color.srgb(153u8,143u8,130u8,1.0)})
+                    }
+                }
+            }
+        }
+        flash_image(mut v,"sectors",f.plate,76.23,187.23-z*0.93,256.0,140.0,fade)
+        for i in 0u64..4u64 {
+            v.canvas_styled("bytes-$i",size,layer) {mut c,_=>flash_bytes(mut c,i,z-63.0/0.93,f.seconds)}
+        }
+    }
+    let topFade=smooth_unit((f.age-1880.0)/450.0)*(1.0-smooth_unit((f.elapsed-13400.0)/1100.0))
+    if showPlate && topFade>0.0 {
+        let fade=v.style(ui.Style {opacity:topFade})
+        let y=100.06+89.28*p
+        v.canvas_styled("offer-line",size,fade) {mut c,_=>flash_leader(mut c,flash_xy(-59.0,-12.0,z-63.0/0.93),139.13,y,19.16,red)}
+        v.col("offer",ui.Box {style:fade,pad:ui.Insets {top:y-18.0,left:19.0,specified:true},gap:12.0}) {mut v=>
+            v.text("version",if f.component {"WireGuard"} else {display_release(if snap.offer!="" {snap.offer}else{snap.version})},active)
+            v.text("state",if f.phase==.Write {"Запись"} else if f.component {"Компонент"} else if snap.availability==.Available {"Доступна"} else {"Текущая"},dim)
+        }
+    }
+    let lowFade=smooth_unit((f.age-1300.0)/500.0)*(1.0-smooth_unit((f.elapsed-5200.0)/1600.0)+verified)
+    if lowFade>0.0 {
+        let fade=v.style(ui.Style {opacity:lowFade})
+        v.canvas_styled("installed-line",size,fade) {mut c,_=>flash_leader(mut c,flash_xy(11.0,49.0,21.0-63.0/0.93),267.47,350.23,398.6,if verified>0.0 {red} else {ink})}
+        v.col("installed",ui.Box {w:.Fixed(399.0),align:.End,style:fade,pad:ui.Insets {top:332.0,specified:true},gap:12.0}) {mut v=>
+            v.text("version",display_release(if verified>0.0 && !f.component && snap.offer!="" {snap.offer} else {snap.version}),if verified>0.0 {active} else {plain})
+            v.text("state","Установлена",dim)
+        }
+    }
+    if (!s.preparation.open || s.visualPreview) && (!f.component || s.visualPreview) && f.elapsed>2350.0 && f.elapsed<16000.0 {
+        draw_install_percent(mut v,(100.0*p).to_u64(),412.0,smooth_unit((f.elapsed-2350.0)/550.0)*(1.0-smooth_unit((f.elapsed-15300.0)/700.0)))
+    }
+}
+
+fn draw_install_percent(mut v:ui.View<Msg>,value:u64,height:f32,opacity:f32) {
+    let percent=v.style(ui.Style {color:.Some(ui.Color.srgb(237u8,234u8,228u8,1.0)),font:ui.Font.sized(38.0,ui.FACE_MONO)})
+    let active=v.style(ui.Style {color:.Some(ui.Color.srgb(255u8,48u8,79u8,1.0)),font:ui.Font.sized(14.0,ui.FACE_MONO)})
+    let fade=v.style(ui.Style {opacity})
+    v.row("progress",ui.Box {h:.Fixed(height),align:.End,style:fade}) {mut v=>
+        v.text("number","$value",percent)
+        v.row("unit",ui.Box {h:.Fixed(42.0),align:.Center}) {mut v=>v.text("sign","%",active)}
+    }
+}
+
+fn flash_host(mut f:FlashUI,snap:Snapshot,preview:bool,now:u64,flashRoot:str,strips:str,mut frames:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+    if f.opened==0u64 {
+        let glyphs=std.sys.Fs.read("$flashRoot-digit.rgba") ?? []
+        f.oldStamp=flash_stamp(snap.version,glyphs,f.oldStamp,mut sh)
+        f.newStamp=flash_stamp(snap.offer,glyphs,f.newStamp,mut sh)
+        if f.base.is_none() {
+            let packageArt=std.sys.Fs.read("$flashRoot-base.rgba") ?? []
+            let sheet=std.sys.Fs.read("$flashRoot-plate.rgba") ?? []
+            if packageArt.len()==2355712u64 {f.base=sh.upload_image(packageArt.view_of(),856u64,688u64)}
+            if sheet.len()==573440u64 {f.plate=sh.upload_image(sheet.view_of(),512u64,280u64)}
+        }
+    }
+    if f.approach && f.opened==0u64 {
+        let size=frame_file_size("$flashRoot-orbit$strips")
+        f.approach=if strips==".rgba" {size==48493536u64} else {size>340u64}
+        f.focusFrame=84u64
+    }
+    flash_tick(mut f,preview,now,flashRoot,strips,mut frames,mut sh)
+    if f.approach && f.age<1400.0 {
+        let i=std.num.min<u64>(83u64,(f.age*0.06).to_u64())
+        if f.focusFrame!=i {
+            f.focus=upload_frame("$flashRoot-orbit$strips",i,427u64,338u64,mut frames,f.focus,mut sh)
+            f.focusFrame=i
+        }
+    }
+}
+
+// proj(406.5,178.5,10) in the open Giga board. Same anchor on both sides of Update.
+fn flash_footprint(mut v:ui.View<Msg>,id:ui.ImageId,x:f32,y:f32,k:f32,a:f32) {
+    flash_image(mut v,"flash-memory",id,x-48.0*k,y-32.0*k,96.0*k,64.0*k,a)
+}

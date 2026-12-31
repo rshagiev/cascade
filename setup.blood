@@ -1,0 +1,188 @@
+namespace cascade
+
+// Only the authenticated worker compiles the immutable selection into commands.
+@derive(Copy, Eq) enum SetupMode { Services, Except, All }
+struct SetupDraft {
+    mode:SetupMode=.Services, domains:Vec<str>=[], packs:Vec<ServicePack>=[], commit:str="",
+    install:bool=false, base:[u8;32]=std.crypto.sha256("missing")
+}
+struct SetupScan {
+    wan:str="", current:str="", enabled:bool=false, scope:str="", guard:[u8;32]=std.crypto.sha256("setup"),
+    entries:Vec<str>=[], home:bool=false, nat:bool=false, isp:bool=false, hotspot:bool=false,
+    globals:u64=0u64, unsafe:bool=false, ignored:bool=false, publicLevel:bool=false,
+    peers:u64=0u64, addresses:u64=0u64
+}
+// Hash every unrelated line, retaining just the typed, reversible additions.
+// Refuse other policies, other active Internet exits and multi-segment NAT.
+fn observe_setup(mut a:SetupScan,bytes:[u8]) {
+    let line=std.text.trim(std.bytes.to_str(bytes) ?? {a.unsafe=true;return})
+    let root=bytes[0]!=32u8 && bytes[0]!=9u8
+    if root {
+        a.scope="";a.current=""
+        if begins(bytes,"interface ") {
+            let fields=std.text.split_whitespace(line)
+            if fields.len()==2u64 {a.current=fields[1].clone()}
+        }
+        if line=="interface Wireguard0" {a.scope="wg";return}
+        if line=="interface Bridge0" {a.home=true}
+        if line=="interface ISP" {a.scope="wan";a.wan="ISP"}
+        if line=="ip hotspot" {a.hotspot=true;a.scope="hot"}
+        if line=="ip nat Bridge0" {a.nat=true}
+        else if begins(bytes,"ip nat ") {a.unsafe=true}
+        if line=="ip policy Policy0" || begins(bytes,"object-group fqdn CascadeDirect") {
+            a.scope=line.clone();a.entries.push(line.clone());return
+        }
+        if begins(bytes,"ip policy ") || begins(bytes,"object-group fqdn ") || begins(bytes,"ip hotspot policy ") {a.unsafe=true}
+        if begins(bytes,"ip route ") || begins(bytes,"ip name-server ") {a.entries.push(line.clone());return}
+    } else {
+        if a.scope=="wg" {
+            if line=="security-level public" {a.publicLevel=true}
+            if std.text.starts_with(line,"wireguard peer ") {a.peers+=1u64}
+            if std.text.starts_with(line,"ip address ") {a.addresses+=1u64}
+            return
+        }
+        if line=="rename ISP" && a.current!="" {a.wan=a.current.clone();a.scope="wan"}
+        if a.scope=="wan" && (line=="ip no name-servers" || line=="no ip dhcp client name-servers" || line=="ip dhcp client no name-servers") {a.ignored=true;return}
+        if std.text.starts_with(line,"ip global ") {a.globals+=1u64;a.isp=a.scope=="wan"}
+        if a.scope=="hot" && std.text.starts_with(line,"policy ") {a.entries.push("ip hotspot $line");return}
+        if a.scope=="ip policy Policy0" || std.text.starts_with(a.scope,"object-group fqdn CascadeDirect") {
+            a.entries.push("${a.scope} $line");return
+        }
+        if std.text.starts_with(line,"dns-proxy route ") || std.text.starts_with(line,"route object-group ") {a.unsafe=true}
+    }
+    a.guard=mark_line(a.guard,bytes)
+}
+fn setup_read(mut term:RciSession,mut m:SwapRead,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    m=SwapRead {old:"CascadeUnused",fresh:"Wireguard0",setup:SetupScan {enabled:true}}
+    swap_read(mut term,mut m,false,c,controls)
+}
+fn setup_ip(n:u64) -> str {
+    "${n/16777216u64}.${(n/65536u64)%256u64}.${(n/256u64)%256u64}.${n%256u64}"
+}
+fn setup_domain(t:str) -> bool {
+    if t=="" || t.len()>253u64 || route_is_ip(t) {return false}
+    for l in std.text.split(t,".") {
+        if l=="" || l.len()>63u64 || std.text.starts_with(l,"-") || std.text.ends_with(l,"-") {return false}
+        for b in std.bytes.of_str(l).view_of() {
+            if !(b>=97u8 && b<=122u8) && !(b>=48u8 && b<=57u8) && b!=45u8 {return false}
+        }
+    }
+    true
+}
+struct SetupPlan { lines:Vec<str>=[], routes:Vec<str>=[], entries:Vec<str>=[], inverse:Vec<str>=[], policies:Vec<str>=[] }
+fn setup_add(mut p:SetupPlan,line:str,undo:str) {
+    p.lines.push(line.clone());p.inverse.push(undo.clone());p.entries.push(line.clone())
+}
+fn setup_route(mut p:SetupPlan,dst:str) {
+    p.routes.push(dst.clone())
+    setup_add(mut p,"ip route $dst Wireguard0 auto reject","no ip route $dst Wireguard0")
+}
+fn setup_plan(d:SetupDraft,s:Snapshot,b:SwapRead,server:AddressRange,client:AddressRange) -> Option<SetupPlan> {
+    let a=b.setup
+    if !a.enabled || a.unsafe || !a.home || !a.nat || a.globals!=1u64 || !a.isp || b.newSeen ||
+        s.auditConfig.wanPriority<2u16 || s.auditConfig.policyCount!=0u64 || s.auditConfig.doh+s.auditConfig.dot!=0u64 ||
+        s.auditConfig.manualOther!=0u64 || s.routes!=0u64 || !s.routeMappingKnown || !s.auditConfig.known || s.auditConfig.ambiguous ||
+        !inventory_known(s.inventory) || s.inventory.targets.len()!=0u64 || s.auditConfig.tunnels.len()!=0u64 ||
+        !s.auditRuntime.ipv6Known || s.auditRuntime.ipv6Default || !s.auditRuntime.dnsKnown || s.auditRuntime.defaultVpn ||
+        !s.auditRuntime.defaultKnown || !s.proof.hasGateway || s.proof.blocked || overlap(server,client) {return .None}
+    let p=SetupPlan {}
+    for e in a.entries {
+        let ip=std.text.strip_prefix(e,"ip name-server ") ?? return .None
+        if dns_index(ip) is .None {return .None}
+        p.entries.push(e.clone())
+    }
+    let protected:Vec<AddressRange>=[server,client]
+    for ip in guide_dns() {
+        let n=address_range(ip) ?? return .None
+        if overlap(server,n) || overlap(client,n) {return .None}
+        protected.push(n)
+        setup_route(mut p,ip)
+    }
+    for ip in guide_dns() {
+        if !swap_contains(a.entries,"ip name-server $ip") {setup_add(mut p,"ip name-server $ip","no ip name-server $ip")}
+    }
+    if !a.ignored {p.lines.push("interface ISP no ip dhcp client name-servers");p.inverse.push("interface ISP ip dhcp client name-servers")}
+    if d.mode==.Services {
+        if d.packs.len()==0u64 || !public_sha(d.commit) {return .None}
+
+        let ranges=Vec.new<AddressRange>()
+        let ids=Vec.new<str>()
+        for pack in d.packs {
+            if pack.id=="" || swap_contains(ids,pack.id) || pack.ranges.len()==0u64 {return .None}
+            ids.push(pack.id.clone())
+            for raw in pack.ranges {
+                let r=address_range(raw) ?? return .None
+                if !catalog_public_range(r) {return .None}
+                for n in protected {if overlap(n,r) {return .None}}
+                ranges.push(r)
+            }
+        }
+        for r in merge_ranges(ranges) {
+            let at=r.first
+            while at<=r.last {
+                let size=1u64
+                while size<=2147483648u64 && at%(size*2u64)==0u64 && size*2u64<=r.last-at+1u64 {size*=2u64}
+                let ip=setup_ip(at)
+                if size==1u64 {setup_route(mut p,ip)} else {setup_route(mut p,"$ip ${setup_ip(4294967296u64-size)}")}
+                at+=size
+            }
+        }
+    } else {
+        if !a.hotspot {return .None}
+        p.policies.push("Policy0")
+        p.entries.push("ip policy Policy0")
+        setup_add(mut p,"ip policy Policy0 permit global Wireguard0","no ip policy Policy0")
+        setup_add(mut p,"ip policy Policy0 no permit global ISP","")
+        if d.mode==.Except {
+            if d.domains.len()==0u64 {return .None}
+            for i in 0u64..d.domains.len() {
+                let name=d.domains[i]
+                if !setup_domain(name) {return .None}
+                let group="CascadeDirect${i/300u64}"
+                if i%300u64==0u64 {p.entries.push("object-group fqdn $group")}
+                setup_add(mut p,"object-group fqdn $group include $name",if i%300u64==0u64 {"no object-group fqdn $group"} else {""})
+                if i%300u64==299u64 || i+1u64==d.domains.len() {
+                    setup_add(mut p,"ip policy Policy0 dns-proxy route object-group $group ISP auto","ip policy Policy0 no dns-proxy route object-group $group ISP")
+                }
+            }
+        }
+        setup_add(mut p,"ip hotspot policy Bridge0 Policy0","no ip hotspot policy Bridge0")
+    }
+    .Some(move p)
+}
+
+// A static snapshot alone cannot rule out overlapping connected, DHCP or
+// dynamic routes. Bind the only active default to the observed ISP alias.
+fn setup_underlay(body:str,b:SwapRead,p:SetupPlan,server:AddressRange,client:AddressRange) -> bool {
+    let defaults=0u64
+    let nets=Vec.new<AddressRange>()
+    for dst in p.routes {
+        let row=route_record(std.text.split_whitespace("ip route $dst Wireguard0 auto reject")) ?? return false
+        nets.push(row.range)
+    }
+    for raw in std.text.lines(body) {
+        let fields=std.text.split_whitespace(raw)
+        if fields.len()<4u64 || !std.text.starts_with(fields[3],"U") {continue}
+        let wan=fields[2]=="ISP" || fields[2]==b.setup.wan
+        if fields[0]=="default" || fields[0]=="0.0.0.0/0" {
+            if !wan {return false}
+            defaults+=1u64
+            if address_range(fields[1]) is .Some(gw) {
+                if overlap(gw,client) || overlap(gw,server) {return false}
+                for n in nets {if overlap(n,gw) {return false}}
+            }
+            continue
+        }
+        let r=address_range(fields[0]) ?? continue
+        if overlap(r,client) || (!wan && overlap(r,server)) {return false}
+        for n in nets {if overlap(n,r) {return false}}
+    }
+    defaults==1u64
+}
+fn setup_check_underlay(mut term:RciSession,b:SwapRead,p:SetupPlan,server:AddressRange,client:AddressRange,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    let f=Frame {}
+    defer f.data.truncate_zeroize(0u64)
+    let err=rci_frame(mut term,"show ip route",mut f,c.id,controls,false)
+    if err!=.None {return err}
+    if setup_underlay(f.data.to_str() ?? return .Rejected,b,p,server,client) {.None} else {.Rejected}
+}

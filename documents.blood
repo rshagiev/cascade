@@ -1,0 +1,52 @@
+namespace cascade
+
+pub extern service Documents {
+    fn event(action:i32,mut out:[u8]) -> u64 = "cascade_document"
+}
+fn document_event(action:i32) -> str needs {Documents} {
+    let buf=std.bytes.Bytes.new()
+    buf.resize(4096u64,0u8)
+    let n=Documents.event(action,mut buf.slice_mut(0u64,4096u64))
+    if n==0u64 || n>4096u64 {return ""}
+    std.bytes.to_str(buf.view_range(0u64,n)) ?? ""
+}
+fn document_path(path:str) -> bool {
+    if !std.path.is_abs(path) || !is_conf(path) || path.len()>4096u64 {return false}
+    for b in std.bytes.of_str(path) {if b<32u8 || b==127u8 {return false}}
+    true
+}
+fn receive_document(mut s:State,path:str) {
+    if s.visualPreview || s.demo.active || s.profileBusy || s.profile.opened || s.first.returning ||
+        s.work.swap!=.Idle || s.updateOpen || s.first.exceptions {return}
+    if path!="" && document_path(path) && (s.stage==.Welcome || s.stage==.Router || s.stage==.Choice || s.stage==.Target || s.stage==.Connection || s.stage==.Searching) {
+        s.incoming=path.clone()
+    }
+    if s.incoming!="" && s.stage==.Connection && !s.flight.active && (s.work.intent==.Initial || s.work.intent==.Replace) {
+        s.profile.inputPath=s.incoming.clone();s.incoming=""
+        request_profile(mut s,.Read)
+    }
+}
+
+// Only after a click. One level, one unambiguous recent candidate. No home fallback.
+fn recent_profile(mut p:ProfilePicker) needs {std.sys.Fs,std.sys.Clock} {
+    p.error="Выберите .conf вручную."
+    if p.home=="" || !std.path.is_abs(p.home) {return}
+    let dir=std.path.join(p.home,"Downloads")
+    let folder=std.sys.Fs.stat(dir) ?? return
+    if folder.kind!=.Dir {return}
+    let entries=std.sys.Fs.list(dir) ?? return
+    let now=std.sys.Clock.wall().ns
+    let candidate=""
+    for e in entries {
+        if e.hidden || e.kind!=.File || !is_conf(e.name) || std.text.starts_with(e.name,".") {continue}
+        let path=std.path.join(dir,e.name)
+        if !document_path(path) {continue}
+        let info=std.sys.Fs.stat(path) ?? continue
+        if info.modified.ns>now || info.modified.ns<now-86400000000000i64 {continue}
+        if candidate!="" {p.error="Несколько .conf · выберите нужный.";return}
+        candidate=move path
+    }
+    if candidate=="" {p.error="За сутки новых .conf нет.";return}
+    read_profile(mut p,candidate)
+    if !p.evidence.compilable {p.selectedName="";p.selectedPath="";p.kind=.Unselected;p.error="Нужен профиль VPN · выберите другой."}
+}

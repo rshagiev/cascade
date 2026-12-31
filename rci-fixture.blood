@@ -1,0 +1,31 @@
+namespace cascade
+
+// State-machine fixtures run over local pipes. No address, auth or network.
+fn fixture_session(script:str) -> RciSession needs {std.sys.Process} fails {std.sys.IoError} {
+    let cmd=std.sys.argv_command(["/bin/sh","-c",script.clone()])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+    RciSession {target:WebTarget {address:"",realm:"",generation:0u64,port:0u16},fixture:.Some(move child)}
+}
+fn fixture_frame(mut term:RciSession,line:str,mut frame:Frame) -> Fault needs {std.sys.Process} {
+    match move term.fixture {
+        .Some(child)=>{
+            let result=fixture_io(mut child,line,mut frame)
+            term.fixture=.Some(move child)
+            return result
+        }
+        .None=>term.fixture=.None
+    }
+    .Io
+}
+fn fixture_io(mut child:std.sys.IoChild,line:str,mut frame:Frame) -> Fault needs {std.sys.Process} {
+    child.write_all("$line\n") ?? return .Io
+    let data=std.bytes.Bytes.new()
+    defer data.truncate_zeroize(0u64)
+    loop {
+        data.truncate_zeroize(0u64)
+        let n=child.read_stdout_within(mut data,4000000000u64) ?? return .Io
+        if n==0u64 {return .Eof}
+        let err=feed(mut frame,data.view_of())
+        if err!=.None || frame.prompt {return err}
+    }
+}

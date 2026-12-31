@@ -1,0 +1,204 @@
+namespace cascade
+
+// Freeze an additive alternative. Never delete or shadow an existing route.
+// A different tunnel is offered only for the whole selection and named before Apply.
+fn resolution_plan(s:State,target:str,partial:bool) -> Option<RouteReview> {
+    let snap=s.device.snapshot
+    if !wg_id(target) || !inventory_known(snap.inventory) || !swap_contains(snap.inventory.targets,target) ||
+        !snap.routeMappingKnown || !snap.auditConfig.known || snap.routeState!=.Counted || snap.unknownEndpoint ||
+        snap.routes!=snap.routeRecords.len() || !public_sha(s.routeCatalog.commit) {return .None}
+    let blocked=snap.routeGuards.clone()
+    let owner=std.text.ascii_lower_str(target)
+    for row in snap.routeRecords {
+        if row.target!=owner || row.mode==.Unknown {blocked.push(row.range)}
+    }
+    let guards=merge_ranges(blocked)
+    let review=RouteReview {resolution:true,id:s.device.authRequest,target:target.clone(),draft:SetupDraft {commit:s.routeCatalog.commit.clone(),base:snap.stamp}}
+    for i in s.work.selectedPacks {
+        if i>=s.routeCatalog.packs.len() {return .None}
+        let pack=s.routeCatalog.packs[i].clone()
+        let total=pack.ranges.len()
+        let kept=Vec.new<str>()
+        for cidr in pack.ranges {
+            let item=address_range(cidr) ?? return .None
+            let skip=false
+            for g in guards {
+                if g.first>item.last {break}
+                if overlap(g,item) {skip=true;break}
+            }
+            if skip {
+                if !partial {return .None}
+                review.skipped+=1u64
+                if review.example=="" {review.example=cidr.clone()}
+            } else {kept.push(cidr.clone())}
+        }
+        let name=profile_short(pack.name,15u64)
+        if kept.len()!=total {review.lines.push("$name · ${kept.len()} из $total через VPN")}
+        if kept.len()==0u64 {review.note="$name · для каждой подсети есть пересечение. Нужна проверка действующих правил. Ничего не изменим.";continue}
+        pack.ranges=move kept
+        review.draft.packs.push(move pack)
+    }
+    if review.note!="" {return .Some(move review)}
+    let b=RouteScan {count:snap.routes,records:snap.routeRecords.clone(),endpoints:snap.routeGuards.clone()}
+    b.swap.stamp=snap.stamp
+    let delta=route_delta(review.draft,target,b) ?? return .None
+    review.added=delta.len()
+    if review.added==0u64 {review.note=if review.skipped==0u64 {"Все выбранные адреса уже настроены через $target."} else {"Свободные адреса уже настроены. Для остальных потребуется изменить действующие правила."}}
+    .Some(move review)
+}
+fn suggest_routes(mut s:State) {
+    if s.stage!=.Routes || s.work.intent!=.AddRoutes {return}
+    s.routeReview=RouteReview {}
+
+    if s.recovery.blocked ||
+        s.work.swap!=.Idle || selected_conflict(s.work) is .None {return}
+    let snap=s.device.snapshot
+    let review=RouteReview {resolution:true,target:s.work.target.clone(),note:"Не хватает данных о маршрутах. Обновите сведения о подключении."}
+    for id in snap.inventory.targets {
+        if s.work.memory.restored || id==s.work.target {continue}
+        let online=false
+        for detail in snap.inventory.details {if detail.id==id && detail.link=="В сети" {online=true}}
+        if !online {continue}
+        if resolution_plan(s,id,false) is .Some(full) {
+            s.routeReview=move full;return
+        }
+    }
+    if resolution_plan(s,s.work.target,true) is .Some(safe) {review=move safe}
+    s.routeReview=move review
+}
+fn suggestion_ready(s:State) -> bool {
+    let r=s.routeReview
+    for i in 0u64..s.work.selectedPacks.len() {
+        let index=s.work.selectedPacks[i]
+        if index>=s.routeCatalog.packs.len() || i>=r.draft.packs.len() || r.draft.packs[i].id!=s.routeCatalog.packs[index].id {return false}
+    }
+    s.work.intent==.AddRoutes && r.resolution && r.note=="" && r.added>0u64 && r.id==s.device.authRequest &&
+        r.draft.packs.len()==s.work.selectedPacks.len() && r.draft.commit==s.routeCatalog.commit && same_stamp(r.draft.base,s.device.snapshot.stamp)
+}
+fn suggestion_text(s:State) -> str {
+    let r=s.routeReview
+    if !r.resolution || r.note!="" {return if r.added==0u64 && r.skipped>0u64 {"Нет свободных подсетей"} else {"Нужна проверка маршрутов"}}
+    if r.skipped==0u64 {return "Все сервисы через ${r.target}"}
+    if r.lines.len()==1u64 {return r.lines[0].clone()}
+    "Исключено подсетей · ${r.skipped}"
+}
+fn resolution_covered(r:RouteReview,snap:Snapshot) -> bool {
+    if !r.resolution || r.draft.packs.len()==0u64 || snap.unknownEndpoint || snap.routes!=snap.routeRecords.len() {return false}
+    let w=Work {intent:.AddRoutes,target:r.target.clone()}
+    seed_existing_packs(mut w,RouteCatalog {packs:r.draft.packs.clone()},snap)
+    w.coverageKnown && w.conflicts.len()==0u64 && w.installedPacks.len()==r.draft.packs.len()
+}
+
+test "Telegram conflict offers full online alternative or a bounded additive draft" {
+    let s=State {device:preview_device(),stage:.Routes,work:Work {intent:.AddRoutes,target:"Wireguard1"}}
+    s.device.authRequest=7u64
+    s.routeCatalog=RouteCatalog {commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",packs:[
+        ServicePack {name:"Telegram",scope:"",popular:true,id:"tg",ranges:["13.248.128.0/18","93.184.216.0/24"]},
+        ServicePack {name:"ChatGPT",scope:"",popular:true,id:"ai",ranges:["93.184.219.0/24"]}
+    ]}
+    let a=address_range("13.248.128.0/18") ?? fail std.NotFound {}
+    let b=address_range("93.184.216.0/24") ?? fail std.NotFound {}
+    let c=address_range("93.184.219.0/24") ?? fail std.NotFound {}
+    let snap=s.device.snapshot.clone()
+    snap.auditConfig.known=true;snap.routeMappingKnown=true;snap.routes=1u64
+    snap.inventory.targets.push("Wireguard2")
+    snap.inventory.details.push(TunnelDetail {id:"Wireguard2",link:"Отключён"})
+    snap.routeRecords=[RouteRecord {range:a,target:"other",mode:.Manual}]
+    s.device.snapshot=snap.clone()
+    seed_existing_packs(mut s.work,s.routeCatalog,snap)
+    toggle_pack(mut s.work,s.routeCatalog,0u64)
+    toggle_pack(mut s.work,s.routeCatalog,1u64)
+    suggest_routes(mut s);s.stage=.Review
+    assert route_can_apply(s) && s.routeReview.skipped==1u64 && s.routeReview.added==2u64
+    assert s.routeReview.example=="13.248.128.0/18" && s.routeReview.target=="Wireguard1"
+    assert !resolution_covered(s.routeReview,snap)
+    let after=snap.clone()
+    after.routeRecords.push(RouteRecord {range:b,target:"wireguard1",mode:.Auto})
+    after.routeRecords.push(RouteRecord {range:c,target:"wireguard1",mode:.Auto})
+    after.routes=3u64
+    assert resolution_covered(s.routeReview,after)
+    s.device.authRequest+=1u64
+    assert !route_can_apply(s)
+    route_leave(mut s)
+    snap.routeRecords[0].target="wireguard2"
+    s.device.snapshot=snap.clone()
+    suggest_routes(mut s);s.stage=.Review
+    assert s.routeReview.skipped==1u64
+    route_leave(mut s)
+    s.device.snapshot.inventory.details[0].link="В сети"
+    suggest_routes(mut s);s.stage=.Review
+    assert route_can_apply(s) && s.routeReview.skipped==0u64 && s.routeReview.target=="Wireguard2"
+    assert s.work.target=="Wireguard1" && s.routeReview.added==2u64
+    let controls=std.sync.Channel.new<AuthControl>(2u64)
+    submit_routes(mut s,controls)
+    submit_routes(mut s,controls)
+    assert controls.try_recv() is .Ok(cmd) && cmd.target=="Wireguard2" && cmd.routeDraft is .Some(_)
+    assert controls.try_recv() is .Err(.Empty)
+    std.sync.Channel.release(move controls)
+    s.work.swap=.Idle
+    route_leave(mut s)
+    s.work.target="Wireguard1"
+    s.device.snapshot.routeGuards=[b]
+    suggest_routes(mut s);s.stage=.Review
+    assert !route_can_apply(s) && s.routeReview.note!=""
+}
+
+test "Telegram uses published IPv4 routes on load and refresh without claiming shared hosting" {
+    let c=RouteCatalog {commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",packs:[
+        ServicePack {name:"Telegram",scope:"Global",popular:true,id:"Global/Telegram",ranges:["13.248.128.0/18","149.154.160.0/20"]},
+        ServicePack {name:"ChatGPT",scope:"Global",popular:true,id:"Global/ChatGPT",ranges:["93.184.219.0/24"]}
+    ]}
+    let s=State {device:preview_device(),stage:.Routes,work:Work {intent:.AddRoutes,target:"Wireguard1",selectedPacks:[0u64,1u64]},routeCatalog:c.clone()}
+    let shared=address_range("13.248.128.0/18") ?? fail std.NotFound {}
+    s.device.authRequest=7u64
+    s.device.snapshot.routeRecords=[RouteRecord {range:shared,target:"other",mode:.Manual}]
+    s.device.snapshot.routes=1u64;s.device.snapshot.routeMappingKnown=true;s.device.snapshot.auditConfig.known=true
+    seed_existing_packs(mut s.work,c,s.device.snapshot)
+    assert selected_conflict(s.work) is .Some(0u64)
+    apply_service_sources(mut s.routeCatalog)
+    assert s.routeCatalog.packs[0].ranges.len()==9u64
+    install_catalog(mut s,CatalogueReply {ok:true,changed:true,catalog:c.clone()})
+    assert selected_conflict(s.work) is .None && can_continue(s) && s.work.selectedPacks.len()==2u64
+    review_routes(mut s)
+    assert route_can_apply(s) && !s.routeReview.resolution
+    let scan=RouteScan {count:1u64,records:s.device.snapshot.routeRecords.clone()}
+    scan.swap.stamp=s.device.snapshot.stamp
+    let added=route_delta(s.routeReview.draft,"Wireguard1",scan) ?? fail std.NotFound {}
+    let actual=Vec.new<AddressRange>()
+    for row in added {
+        let rec=route_record(std.text.split_whitespace(route_move(row,"Wireguard1",false))) ?? fail std.NotFound {}
+        assert !overlap(rec.range,shared)
+        actual.push(rec.range)
+    }
+    let wanted=Vec.new<AddressRange>()
+    for ip in ["91.108.4.0/22","91.108.8.0/21","91.108.16.0/21","91.108.56.0/22","91.105.192.0/23","149.154.160.0/20","185.76.151.0/24","93.184.219.0/24"] {
+        let item=address_range(ip) ?? fail std.NotFound {}
+        wanted.push(item)
+    }
+    assert subtract_ranges(merge_ranges(wanted),merge_ranges(actual)).len()==0u64
+    assert subtract_ranges(merge_ranges(actual),merge_ranges(wanted)).len()==0u64
+    let owned=address_range("91.108.4.0/22") ?? fail std.NotFound {}
+    scan.records[0].range=owned
+    assert route_delta(s.routeReview.draft,"Wireguard1",scan) is .None
+}
+
+// Same occupied shared network as the regression. No discovery or write worker.
+fn preview_telegram(mut s:State) {
+    if !s.visualPreview || s.stage!=.Choice {return}
+    s.menu.turn=1.0
+    let snap=s.device.snapshot.clone()
+    snap.inventory.wgUp=true;snap.wgComponent=true;snap.routeMappingKnown=true;snap.auditConfig.known=true
+    for ip in ["8.8.8.8","8.8.4.4","1.1.1.1","1.0.0.1","104.237.160.0/19"] {
+        if address_range(ip) is .Some(range) {snap.routeRecords.push(RouteRecord {range,target:"wireguard1",mode:.Auto})}
+    }
+    if address_range("13.248.128.0/18") is .Some(range) {snap.routeRecords.push(RouteRecord {range,target:"other",mode:.Manual})}
+    snap.routes=snap.routeRecords.len()
+    s.device.snapshot=move snap
+    choose_task(mut s,.AddRoutes)
+    seed_existing_packs(mut s.work,s.routeCatalog,s.device.snapshot)
+    for i in 0u64..s.routeCatalog.packs.len() {
+        let id=s.routeCatalog.packs[i].id
+        if id=="Global/Telegram" || id=="Global/ChatGPT(OpenAI)" {toggle_pack(mut s.work,s.routeCatalog,i)}
+    }
+    suggest_routes(mut s)
+}

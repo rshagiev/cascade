@@ -1,0 +1,50 @@
+namespace cascade
+
+// welcome.ink stores a longitude mask, a fixed camera-space engraving map and
+// quantised unit vectors. Keep the 5.9 MB source out of cloned UI state.
+fn earth_word(raw:[u8],i:u64) -> u64 {raw[i].to_u64()+raw[i+1u64].to_u64()*256u64}
+fn earth_disk(raw:[u8],d:u64) -> Vec<u8> {
+    let dst:Vec<u8>=[];dst.resize_u8(944784u64,0u8)
+    for n in 0u64..236196u64 {
+        let i=4147200u64+n*6u64
+        if raw[i+1u64]==255u8 {continue}
+        let m=raw[earth_word(raw,i+2u64)*2880u64+(earth_word(raw,i)+d)%2880u64]
+        let value=raw[i+5u64].to_u64()+(if m>190u8 {172u64} else if m>0u8 {raw[i+4u64].to_u64()} else {0u64})
+        let p=n*4u64
+        dst[p]=std.num.min<u64>(255u64,value).to_u8()
+        dst[p+1u64]=std.num.min<u64>(255u64,value*975u64/1000u64).to_u8()
+        dst[p+2u64]=std.num.min<u64>(255u64,value*91u64/100u64).to_u8()
+        dst[p+3u64]=255u8
+    }
+    move dst
+}
+fn earth_coordinate(raw:[u8],i:u64) -> f32 {earth_word(raw,i).to_f32()/32767.0-1.0}
+fn earth_cloud(raw:[u8],lens:EarthLens,t:f32) -> Vec<u8> {
+    let dst:Vec<u8>=[]
+    dst.resize_u8(4339164u64,0u8)
+    let dive=1.0+0.75*ramp_key(t,0.44,0.636)
+    let i=5564376u64
+    while i+7u64<=raw.len() {
+        let p=EarthVec {x:earth_coordinate(raw,i),y:earth_coordinate(raw,i+2u64),z:earth_coordinate(raw,i+4u64)}
+        let grain=raw[i+6u64].to_u64().to_f32()/160.0
+        i+=7u64
+        let z=e_dot(p,lens.eye)-1.0
+        if z<0.0 || e_depth(lens,p)<0.025 {continue}
+        let q=e_screen(lens,p)
+        let a=q.x*1.5;let b=q.y*1.5
+        if a<0.0 || a>=1255.0 || b<0.0 || b>=861.0 {continue}
+        let x=a.to_u64();let y=b.to_u64()
+        let power=grain*dive*std.num.min<f32>(315.0,180.0+65.0*z+126.0*std.f32.pow(2.7182818,-26.0*z))
+        for j in 0u64..2u64 {
+            for l in 0u64..2u64 {
+                let v=power*(1.0-std.f32.abs(a-(x+l).to_f32())*0.84)*(1.0-std.f32.abs(b-(y+j).to_f32())*0.84)
+                let n=((y+j)*1257u64+x+l)*4u64
+                dst[n]=std.num.min<u64>(255u64,dst[n].to_u64()+v.to_u64()).to_u8()
+                dst[n+1u64]=std.num.min<u64>(255u64,dst[n+1u64].to_u64()+(v*0.97).to_u64()).to_u8()
+                dst[n+2u64]=std.num.min<u64>(255u64,dst[n+2u64].to_u64()+(v*0.89).to_u64()).to_u8()
+                dst[n+3u64]=255u8
+            }
+        }
+    }
+    move dst
+}

@@ -1,0 +1,153 @@
+namespace cascade
+
+// Only identify the local default gateway. Never authenticate, scan subnets or change settings.
+@derive(Copy, Eq) enum AccessState { Pending, Checking, Active, Unavailable, Unknown, Paused, InUse }
+struct DiscoveryResult { savedPin:str="",id: u64, name: str = "", address: str = "", access: AccessState = .Pending }
+
+fn gateway_text(out: str) -> str {
+    let words = std.text.split_whitespace(out)
+    for i in 0u64..words.len() {
+        if i + 1u64 < words.len() && (words[i] == "gateway:" || words[i] == "via") {
+            return words[i + 1u64].clone()
+        }
+    }
+    if words.len() == 1u64 { return words[0].clone() }
+    ""
+}
+
+fn parse_gateway() -> str needs { std.sys.Process } {
+    let cmd = if std.os.macos() { std.sys.argv_command(["/sbin/route", "-n", "get", "default"]) }
+    else if std.os.linux() { std.sys.argv_command(["ip", "-4", "route", "show", "default"]) }
+    else if std.os.windows() { std.sys.argv_command(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1 -ExpandProperty NextHop"]) }
+    else { return "" }
+    cmd.stdout = .Capture
+    std.sys.timeout(mut cmd, 1000000000u64)
+    let out = std.sys.Process.run(cmd) ?? std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }
+    gateway_text(out.stdout)
+}
+
+fn product_name(headers: str) -> str {
+    // Limit to the HTTP header block; no challenge, cookie or raw response is retained.
+    let chunks = std.text.splitn(headers, "\r\n\r\n", 2u64)
+    if chunks.len()!=2u64 {return ""}
+    let first=std.text.split_once(chunks[0],"\r\n") ?? return ""
+    let status=std.text.split_whitespace(first.before)
+    if status.len()<2u64 || (status[0]!="HTTP/1.1" && status[0]!="HTTP/1.0") || status[1]!="401" {return ""}
+    let brand = ""
+    let model = ""
+    for line in std.text.split(chunks[0], "\r\n") {
+        let pair = std.text.split_once(line, ":") ?? std.text.Pair { before: "", after: "" }
+        let key = std.text.ascii_lower_str(pair.before)
+        let value = std.text.trim(pair.after)
+        if key == "x-ndm-product" {if model!="" || value=="" {return ""};model=move value}
+        else if key == "x-ndm-realm" {if brand!="" || value=="" {return ""};brand=move value}
+    }
+    let lower = std.text.ascii_lower_str(brand)
+    if (std.text.starts_with(lower, "keenetic ") || std.text.starts_with(lower, "netcraze ")) && model.len() > 0u64 && brand.len() <= 80u64 {
+        return move brand
+    }
+    ""
+}
+
+fn local_router(ip: std.sys.Ipv4Addr) -> bool {
+    let octets = ip.octets()
+    // Refuse an internet-routable destination or loopback.
+    octets[0] == 10u8 || (octets[0] == 172u8 && octets[1] >= 16u8 && octets[1] <= 31u8) || (octets[0] == 192u8 && octets[1] == 168u8) || (octets[0] == 169u8 && octets[1] == 254u8)
+}
+
+fn probe_router(address: str) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let ip = std.sys.Ipv4Addr.parse(address) ?? return .None
+    if !local_router(ip) { return .None }
+    let fd = std.sys.Net.connect(.V4 { ip, port: 80u16 }, .Some(std.os.Timespec { sec: 1, nsec: 250000000 })) ?? return .None
+    defer std.sys.Net.close_quiet(move fd)
+    let request = "GET /auth HTTP/1.1\r\nHost: $address\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of()) ?? return .None
+    std.sys.Net.set_nonblocking(fd, true) ?? return .None
+    let buffer = std.bytes.Bytes.new()
+    defer buffer.truncate_zeroize(0u64)
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 1250000000u64 && buffer.len() < 8192u64 {
+        let available = std.sys.Net.readable(fd) ?? return .None
+        if available > 0u64 {
+            let count = std.sys.Net.recv_upto(fd, mut buffer, std.num.min<u64>(available, 8192u64 - buffer.len())) ?? return .None
+            if count == 0u64 { break }
+            let raw = buffer.to_str() ?? ""
+            defer std.text.zeroize(mut raw)
+            if std.text.contains(raw, "\r\n\r\n") { return .Some(product_name(raw)) }
+        } else { std.sys.Clock.sleep(std.time.millis(15)) }
+    }
+    .None
+}
+
+fn panel_result(id:u64,reply:Option<str>,address:str) -> DiscoveryResult {
+    let name=reply.clone() ?? return DiscoveryResult {id,access:.Unavailable}
+    if name=="" {return DiscoveryResult {id,access:.Unknown}}
+    DiscoveryResult {id,name,address:address.clone(),access:.Active}
+}
+
+fn discover(id:u64,home:str) -> DiscoveryResult needs {std.sys.Net,std.sys.Clock,std.sys.Process,std.sys.Fs} {
+    let address=parse_gateway()
+    let ip=std.sys.Ipv4Addr.parse(address) ?? return DiscoveryResult {id}
+    if !local_router(ip) {return DiscoveryResult {id}}
+    let base=auth_gate(home,gateway_pin(address))
+    // A cold neighbor table can require the public probe to resolve first.
+    if base=="" {return discover_public(id,address)}
+    let acquired=std.sys.Fs.try_lock_path("$base.lock") ?? return DiscoveryResult {id,access:.Paused}
+    let lock=acquired ?? return DiscoveryResult {id,access:.InUse}
+    defer std.sys.Fs.Lock.release(move lock)
+    if gate_recent("$base.pause",60) {return DiscoveryResult {id,access:.Paused}}
+    let result=discover_public(id,address)
+    if result.access==.Unavailable {let _=private_write("$base.pause","1")}
+    move result
+}
+fn discover_public(id:u64,address:str) -> DiscoveryResult needs {std.sys.Net,std.sys.Clock,std.sys.Process} {
+    let reply=probe_router(address)
+    if reply is .Some(_) {return panel_result(id,reply,address)}
+    // A cold ARP cache or a permission prompt can delay the first connection.
+    // Retry only the public challenge, on the same local gateway.
+    std.sys.Clock.sleep(std.time.millis(250))
+    if parse_gateway()!=address {return DiscoveryResult {id}}
+    panel_result(id,probe_router(address),address)
+}
+
+fn search_title(access:AccessState) -> str {
+    if access==.Paused {"Подключение приостановлено"}
+    else if access==.InUse {"Роутер уже открыт"}
+    else if access==.Unavailable {"Панель роутера не отвечает"}
+    else if access==.Unknown {"Роутер не распознан"}
+    else {"Роутер не найден"}
+}
+fn search_hint(access:AccessState) -> str {
+    if access==.Paused {"Подождите минуту и повторите поиск."}
+    else if access==.InUse {"Продолжите в другом окне Cascade."}
+    else if access==.Unavailable {"Проверьте доступ к панели из этой сети."}
+    else if access==.Unknown {"Панель не подтвердила Keenetic или Netcraze."}
+    else {"Подключитесь к сети Keenetic и повторите поиск."}
+}
+
+test "panel timeout and unexpected web reply never enable login" {
+    let lost=panel_result(1u64,.None,"192.168.73.1")
+    let other=panel_result(1u64,.Some(""),"192.168.73.1")
+    assert lost.access==.Unavailable && other.access==.Unknown
+    assert lost.address=="" && other.address=="" && lost.savedPin=="" && other.savedPin==""
+    assert search_title(lost.access)!=search_title(other.access) && search_title(.Pending)!=search_title(lost.access)
+    assert panel_result(2u64,.Some("Keenetic Alpha"),"192.168.73.1").access==.Active
+}
+
+test "gateway and identification" {
+    assert gateway_text("route to: default\n gateway: 192.168.73.1\n") == "192.168.73.1"
+    assert gateway_text("default via 10.1.0.1 dev eth0") == "10.1.0.1"
+    assert product_name("HTTP/1.1 401 Unauthorized\r\nX-Ndm-Product: Giga\r\nX-NDM-Realm: Keenetic Giga\r\n\r\n") == "Keenetic Giga"
+    assert product_name("HTTP/1.1 200 OK\r\n\r\nX-NDM-Realm: Keenetic Giga") == ""
+}
+
+test "discovery only offers a login on a single unambiguous panel challenge" {
+    let headers="X-NDM-Realm: Netcraze Alpha\r\nX-NDM-Product: Alpha\r\n"
+    assert product_name("HTTP/1.1 401 Unauthorized\r\n$headers\r\n")=="Netcraze Alpha"
+    for status in ["302 Found","200 OK","404 Not Found","500 Unavailable"] {
+        assert product_name("HTTP/1.1 $status\r\n$headers\r\n")==""
+    }
+    assert product_name("HTTP/1.1 401 Unauthorized\r\n$headers")==""
+    assert product_name("HTTP/1.1 401 Unauthorized\r\n$headers$headers\r\n")==""
+    assert !local_router(std.sys.Ipv4Addr.parse("127.0.0.1")?) && !local_router(std.sys.Ipv4Addr.parse("203.0.113.1")?)
+}
