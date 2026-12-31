@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cascade
+Comment=Configure VPN on Keenetic and Netcraze routers
+Comment[ru]=Настройка VPN на роутерах Keenetic и Netcraze
+Exec=Cascade %f
+Icon=cascade
+Terminal=false
+Categories=Network;Settings;

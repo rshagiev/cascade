@@ -1,0 +1,142 @@
+namespace cascade
+
+// Preferences only. Neither this file nor a matching route confers ownership.
+// Reuse the verified session binding, never rediscover a gateway for a write.
+@derive(std.Json) struct RoutePreferences { anchor:str, ids:Vec<str> }
+struct RouteMemory { checked:bool=false, restored:bool=false, fresh:bool=false, pending:Option<RoutePreferences>=.None }
+
+fn preference_path(s:State,home:str) -> str {
+    let pin=s.recovery.pin
+    let model=s.device.snapshot.model
+    let target=s.work.target
+    if s.visualPreview || s.demo.active || !inspected(s.device) || s.device.authRequest==0u64 ||
+        model=="" || !wg_id(target) || router_record(home,pin)=="" ||
+        !swap_contains(s.device.snapshot.inventory.targets,target) {return ""}
+    let id=""
+    for b in std.crypto.sha256("cascade-services-v1:$pin:$model:$target") {id="$id-$b"}
+    "$home/.cascade-services/$id"
+}
+fn route_anchor(row:RouteRecord) -> str {
+    std.enc.base64_str(std.crypto.sha256(route_key(row)),.Standard)
+}
+fn read_preferences(s:State,path:str) -> Option<RoutePreferences> needs {std.sys.Fs} {
+    let bytes=private_bytes(path) ?? return .None
+    let data=std.json.decode<RoutePreferences>(bytes.to_str() ?? return .None) ?? return .None
+    let target=std.text.ascii_lower_str(s.work.target)
+    for row in s.device.snapshot.routeRecords {
+        if row.target==target && row.exclusive && row.mode==.Auto && route_anchor(row)==data.anchor {return .Some(move data)}
+    }
+    .None
+}
+
+// Called only after final verified readback. A newly covered CIDR must exist
+// on this tunnel. Never infer intent from a pre-existing, fully covered pack.
+fn remember_services(mut s:State,before:Vec<AddressRange>) {
+    if s.visualPreview || s.work.swap!=.Applied || !s.device.snapshot.routeMappingKnown ||
+        s.device.snapshot.routeState!=.Counted || s.work.mode!=.Services {return}
+    let target=std.text.ascii_lower_str(s.work.target)
+    let intent=RoutePreferences {anchor:"",ids:[]}
+    let first=0u64
+    for i in s.work.selectedPacks {
+        if i>=s.routeCatalog.packs.len() {return}
+        let missing=subtract_ranges(ranges_for(s.routeCatalog,[i]),before)
+        if missing.len()==0u64 {continue}
+        if intent.ids.len()==0u64 || missing[0].first<first {first=missing[0].first}
+        intent.ids.push(s.routeCatalog.packs[i].id.clone())
+    }
+    if intent.ids.len()==0u64 {return}
+    for row in s.device.snapshot.routeRecords {
+        if row.target==target && row.exclusive && row.mode==.Auto && row.range.first<=first && row.range.last>=first {
+            intent.anchor=route_anchor(row)
+            s.work.memory.pending=.Some(move intent)
+            return
+        }
+    }
+}
+
+fn service_memory(mut s:State,home:str) needs {std.sys.Fs} {
+    let saving=s.work.memory.pending is .Some(_)
+    if !saving && (s.stage!=.Routes || s.work.intent!=.AddRoutes || s.work.memory.checked || !s.work.coverageKnown) {return}
+    s.work.memory.checked=true
+    let pending=s.work.memory.pending.clone()
+    s.work.memory.pending=.None
+    let path=preference_path(s,home)
+    if path=="" || !private_dir("$home/.cascade-services",saving) {return}
+    let data=read_preferences(s,path) ?? RoutePreferences {anchor:"",ids:[]}
+    if pending is .Some(intent) {
+        data.anchor=intent.anchor.clone()
+        for id in intent.ids {
+            if !swap_contains(data.ids,id) {data.ids.push(id.clone())}
+        }
+        let raw=std.json.encode(data)
+        if raw.len()>4096u64 || !private_write(path,raw) {s.routeReview.note="Маршруты применены. Выбор не сохранён на этом компьютере."}
+        return
+    }
+    if data.ids.len()==0u64 || s.work.selectedPacks.len()!=0u64 {return}
+    for i in 0u64..s.routeCatalog.packs.len() {
+        if swap_contains(data.ids,s.routeCatalog.packs[i].id) {s.work.selectedPacks.push(i)}
+    }
+    if s.work.selectedPacks.len()==0u64 {return}
+    s.work.memory.restored=true
+    refresh_pack_counts(mut s.work,s.routeCatalog)
+    suggest_routes(mut s)
+    if !s.catalogRefreshBusy {s.catalogRefreshBusy=true;s.catalogRefreshRequested=true}
+}
+
+test "service memory binds verified additions to a gateway and reconciles the refreshed catalogue" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home=dir.path().clone()
+        let s=State {device:preview_device(),stage:.Choice}
+        s.device.authRequest=7u64
+        s.recovery.pin=neighbor_id("02:00:00:00:00:01")
+        s.device.snapshot.routeMappingKnown=true;s.device.snapshot.auditConfig.known=true
+        s.routeCatalog=RouteCatalog {commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",packs:[
+            ServicePack {id:"owned",name:"A",scope:"",popular:true,ranges:["8.8.8.0/24"]},
+            ServicePack {id:"manual",name:"B",scope:"",popular:true,ranges:["9.9.9.0/24"]}]}
+        let manual=route_record(std.text.split_whitespace("ip route 9.9.9.0 255.255.255.0 Wireguard1")) ?? fail std.NotFound {}
+        s.device.snapshot.routeRecords=[manual.clone()];s.device.snapshot.routes=1u64
+        choose_task(mut s,.AddRoutes)
+        toggle_pack(mut s.work,s.routeCatalog,0u64)
+        toggle_pack(mut s.work,s.routeCatalog,1u64)
+        review_routes(mut s)
+        s.work.swap=.Saving
+        let result=AuthResult {id:7u64,serial:s.swapSerial,phase:.Verified,identity:.Remembered,swap:.Applied,snapshot:s.device.snapshot.clone()}
+        let failedState=s.clone()
+        accept_routes(mut failedState,result)
+        service_memory(mut failedState,home)
+        assert failedState.work.swap==.Attention && !(std.sys.Fs.exists(preference_path(s,home)) ?? false)
+        let added=route_record(std.text.split_whitespace("ip route 8.8.8.0 255.255.255.0 Wireguard1 auto reject")) ?? fail std.NotFound {}
+        result.snapshot.routeRecords.push(added.clone());result.snapshot.routes=2u64
+        accept_routes(mut s,result)
+        assert s.work.swap==.Applied && s.work.memory.pending is .Some(_)
+        service_memory(mut s,home)
+        let restart=State {device:s.device.clone(),stage:.Choice,routeCatalog:s.routeCatalog.clone()}
+        restart.recovery.pin=s.recovery.pin.clone()
+        restart.device.authRequest=8u64
+        choose_task(mut restart,.AddRoutes)
+        let other=restart.clone()
+        other.recovery.pin=neighbor_id("02:00:00:00:00:02")
+        service_memory(mut other,home)
+        assert other.device.routerAddress==s.device.routerAddress && other.work.selectedPacks.len()==0u64
+        let missing=restart.clone()
+        missing.device.snapshot.routeRecords=[manual.clone()];missing.device.snapshot.routes=1u64
+        service_memory(mut missing,home)
+        assert missing.work.selectedPacks.len()==0u64
+        service_memory(mut restart,home)
+        assert restart.work.selectedPacks.len()==1u64 && restart.work.selectedPacks[0]==0u64 && restart.catalogRefreshRequested
+        install_catalog(mut restart,CatalogueReply {})
+        assert !can_continue(restart)
+        let updated=RouteCatalog {commit:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",packs:[
+            s.routeCatalog.packs[1].clone(),s.routeCatalog.packs[0].clone()]}
+        updated.packs[1].ranges=["8.8.8.0/24","1.1.1.0/24","9.9.9.0/24"]
+        install_catalog(mut restart,CatalogueReply {ok:true,changed:true,catalog:move updated})
+        assert can_continue(restart) && restart.work.selectedPacks.len()==1u64 && restart.work.selectedPacks[0]==1u64
+        review_routes(mut restart)
+        let b=RouteScan {count:2u64,records:restart.device.snapshot.routeRecords.clone()}
+        b.swap.stamp=restart.device.snapshot.stamp
+        let delta=route_delta(restart.routeReview.draft,restart.work.target,b) ?? fail std.NotFound {}
+        assert delta.len()==1u64 && delta[0]=="1.1.1.0 255.255.255.0 auto reject"
+    }
+}

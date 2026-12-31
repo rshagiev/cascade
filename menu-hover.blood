@@ -1,0 +1,147 @@
+namespace cascade
+
+// One clock for the copper, the socket and the engraved mark on the action.
+fn menu_target(s:State,id:ui.Id) -> u8 {
+    if id.is_none() {return 0u8}
+    if id==choice_id(s,"routes") {1u8} else if id==choice_id(s,"optimize") {2u8} else if id==choice_id(s,"replace") {3u8} else {0u8}
+}
+fn menu_sample(mut s:State,hover:ui.Id,focus:ui.Id,now:u64) -> bool {
+    if s.flight.active {return false}
+    if s.stage!=.Choice || s.menu.turn<1.0 {
+        s.menu.hot=0u8;s.menu.born=0u64;s.menu.age=0.0
+        return false
+    }
+    let h=menu_target(s,hover)
+    let target=if h!=0u8 {h} else {menu_target(s,focus)}
+    if target!=s.menu.hot || s.menu.born==0u64 {
+        s.menu.born=now;s.menu.hot=target;s.menu.age=0.0
+        return true
+    }
+    if target!=0u8 && s.menu.age>=740.0 {return false}
+    let elapsed=(now-s.menu.born).to_f32()/1000000.0
+    s.menu.age=if target==0u8 {elapsed%3300.0} else {std.num.min<f32>(740.0,elapsed)}
+    true
+}
+
+// Same projection as proj(x,y,12) at the last pose of menu-camera.
+fn pcb(x:f32,y:f32) -> ui.canvas.Pt {
+    let u=0.731006*(x-425.0)+0.682370*(y-260.0)
+    let v=0.731006*(y-260.0)-0.682370*(x-425.0)
+    let k=252.0/580.0
+    ui.canvas.Pt.new(209.1+k*(0.758*u-0.14*v+0.396),300.5+k*(23.72+0.49*(0.089/0.672*u+v)))
+}
+fn pcb_len(a:ui.canvas.Pt,b:ui.canvas.Pt) -> f32 {
+    let dx=b.x-a.x;let dy=b.y-a.y
+    std.f32.sqrt(dx*dx+dy*dy)
+}
+fn pcb_trace(mut c:ui.canvas.Ctx,pts:[ui.canvas.Pt;6],p:f32,width:f32,color:ui.Color,rim:bool) {
+    if p<=0.0 {return}
+    let length=0.0f32
+    for j in 0u64..5u64 {length+=pcb_len(pts[j],pts[j+1u64])}
+    for pass in 0u64..2u64 {
+        if pass==0u64 && !rim {continue}
+        let style=ui.canvas.StrokeStyle {width:if pass==0u64 {width+1.12} else {width},ink:if pass==0u64 {ui.Color.srgb(0u8,0u8,0u8,1.0)} else {color},caps:ui.CAP_ROUND}
+        let left=p*length
+        for j in 0u64..5u64 {
+            let a=pts[j];let b=pts[j+1u64];let d=pcb_len(a,b)
+            if left<=0.0 {break}
+            if d>0.001 {
+                let t=unit(left/d)
+                glyph_line(mut c,a.x,a.y,a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,style)
+                left-=d
+            }
+        }
+    }
+}
+fn pcb_outline(mut c:ui.canvas.Ctx,x:f32,y:f32,w:f32,h:f32,p:f32,red:ui.Color) {
+    let a=pcb(x,y)
+    pcb_trace(mut c,[a,pcb(x+w,y),pcb(x+w,y+h),pcb(x,y+h),a,a],p,1.22,red,true)
+}
+fn pcb_contact(mut c:ui.canvas.Ctx,pt:ui.canvas.Pt,r:f32,red:ui.Color) {
+    audit_dot(mut c,pt.x,pt.y,r+0.43,red)
+    audit_dot(mut c,pt.x,pt.y,r-0.43,ui.Color.srgb(0u8,0u8,0u8,1.0))
+}
+fn tune_tip() -> ui.canvas.Pt {
+    // USB package starts at x=755. Seat the outer rim on the edge.
+    let edge=pcb(755.0,275.0);let lead=pcb(723.0,275.0)
+    let k=3.04/pcb_len(lead,edge)
+    ui.canvas.Pt.new(edge.x+(lead.x-edge.x)*k,edge.y+(lead.y-edge.y)*k)
+}
+fn pcb_effect(mut c:ui.canvas.Ctx,hot:u8,ms:f32) {
+    let p=smooth_unit(ms/740.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    if hot==0u8 || hot==1u8 {
+        for j in 0u64..3u64 {
+            let i=j.to_f32();let y=i*27.0
+            let end=pcb(725.0+70.0*i/3.0,109.0+y)
+            pcb_trace(mut c,[pcb(468.0,249.0+y),pcb(517.0,249.0+y),pcb(601.0,165.0+y),pcb(669.0+i*35.0,165.0+y),end,end],if hot==0u8 {1.0} else {p},1.04,if hot==0u8 {ui.Color.srgb(122u8,75u8,76u8,1.0)} else {red},true)
+            if hot==1u8 && p>0.99 {pcb_contact(mut c,end,2.17,red)}
+        }
+        if hot==0u8 {
+            let phase=ms/3300.0
+            c.arc(pcb(406.0,280.0),3.91+15.64*phase,0.0,6.283185,ui.canvas.StrokeStyle {width:1.08,ink:ui.Color.srgb(255u8,48u8,79u8,0.7*std.f32.sin(phase*3.141593))})
+        }
+    } else if hot==2u8 {
+        let tip=tune_tip()
+        for j in 0u64..3u64 {
+            let dy=63.0*(j.to_f32()-1.0)*(1.0-ramp_key(p,0.24,1.0))
+            pcb_trace(mut c,[pcb(468.0,275.0+dy*0.46),pcb(521.0,275.0+dy*0.46),pcb(578.0,275.0+dy),pcb(661.0,275.0+dy),pcb(723.0,275.0),tip],unit(p*2.15),1.22,red,true)
+        }
+        if p>0.95 {pcb_contact(mut c,tip,2.61,red)}
+    } else {
+        let f=ramp_key(p,0.0,0.62)
+        pcb_outline(mut c,495.0,218.0,56.0,96.0,1.0-f,red)
+        let end=pcb(590.0,363.0)
+        pcb_trace(mut c,[pcb(468.0,306.0),pcb(510.0,348.0),pcb(575.0,348.0),end,end,end],f,1.22,red,true)
+        pcb_outline(mut c,568.0,315.0,120.0,97.0,ramp_key(p,0.36,1.0),red)
+        for y in [345.0f32,362.0,379.0] {
+            let b=pcb(650.0,y)
+            pcb_trace(mut c,[pcb(593.0,y),b,b,b,b,b],ramp_key(p,0.72,1.0),0.96,red,true)
+        }
+    }
+}
+fn menu_rail(mut c:ui.canvas.Ctx,i:u64,y:f32,p:f32,red:ui.Color) {
+    let a=210.5+8.0*i.to_f32()
+    let x=if i==0u64 {371.7} else {353.7}
+    let sign=if i==0u64 {-1.0} else {1.0}
+    let first=ui.canvas.Pt.new(332.0,a)
+    let end=ui.canvas.Pt.new(394.7,y)
+    let pts=if i==1u64 {[first,end,end,end,end,end]} else {[first,ui.canvas.Pt.new(x-9.0,a),ui.canvas.Pt.new(x,a+sign*9.0),ui.canvas.Pt.new(x,y-sign*10.0),ui.canvas.Pt.new(x+10.0,y),end]}
+    pcb_trace(mut c,pts,1.0,1.0,ui.Color.srgb(112u8,106u8,98u8,1.0),false)
+    pcb_trace(mut c,pts,p,1.45,red,false)
+    for j in 0u64..12u64 {
+        let xx=332.0+j.to_f32()
+        glyph_line(mut c,xx,a,xx+1.0,a,ui.canvas.StrokeStyle {width:2.0,ink:ui.Color.srgb(0u8,0u8,0u8,1.0-j.to_f32()/12.0)})
+    }
+}
+test "menu copper follows all three native row hit targets" {
+    let image=ui.ImageId {raw:1u32}
+    let s=State {visualPreview:true,device:preview_device(),stage:.Choice,menu:MenuCamera {image,turn:1.0,globe:image,knobs:image}}
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    for i in 0u64..3u64 {
+        let tap=ui.Tape {steps:[.Move {x:550.0,y:221.0+i.to_f32()*92.4}]}
+        let _=tap.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{mut state,move msg,move cmds=>preview_reduce(mut state,move msg,move cmds)})
+        let _=menu_sample(mut s,scene.hovered(),scene.focused(),100u64)
+        assert s.menu.hot==(i+1u64).to_u8() && s.menu.age==0.0
+        let _=menu_sample(mut s,scene.hovered(),scene.focused(),740000100u64)
+        assert s.menu.age==740.0
+    }
+    assert std.f32.abs(pcb_len(tune_tip(),pcb(755.0,275.0))-3.04)<0.01
+}
+fn mark_pt(x:f32,y:f32) -> ui.canvas.Pt {ui.canvas.Pt.new(x*46.0/52.0,y*46.0/52.0)}
+fn menu_mark(mut c:ui.canvas.Ctx,globe:bool,p:f32,red:ui.Color) {
+    if p<=0.0 {return}
+    let line=ui.canvas.StrokeStyle {width:1.37,ink:red,caps:ui.CAP_ROUND}
+    if globe {
+        let join=mark_pt(37.0,25.0)
+        c.cubic_bezier(mark_pt(42.0,13.0),mark_pt(56.0,8.0),mark_pt(47.0,17.0),join,line.sliced(0.0,unit(p*3.0)))
+        if p>0.33334 {c.cubic_bezier(join,mark_pt(27.0,33.0),mark_pt(-9.0,49.0),mark_pt(6.0,31.0),line.sliced(0.0,unit((p-0.33333)*1.5)))}
+    } else {
+        let d=p*62.0
+        c.line(mark_pt(5.0,12.0),mark_pt(32.0,12.0),line.sliced(0.0,unit(d/27.0)))
+        if d>27.0 {c.line(mark_pt(5.0,26.0),mark_pt(16.0,26.0),line.sliced(0.0,unit((d-27.0)/11.0)))}
+        if d>38.0 {c.line(mark_pt(5.0,40.0),mark_pt(29.0,40.0),line.sliced(0.0,unit((d-38.0)/24.0)))}
+    }
+}

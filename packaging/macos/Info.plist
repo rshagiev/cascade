@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Cascade ищет роутер Keenetic или Netcraze в локальной сети и подключается к его панели управления.</string>
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>VPN Profile</string>
+        <key>CFBundleTypeExtensions</key><array><string>conf</string></array>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+    </dict></array>
+    <key>CFBundleDisplayName</key>
+	<string>Cascade</string>
+	<key>CFBundleExecutable</key>
+	<string>Cascade</string>
+	<key>CFBundleIconFile</key>
+	<string>Cascade.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>xyz.cascade.router.prototype</string>
+	<key>CFBundleName</key>
+	<string>Cascade</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.1</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

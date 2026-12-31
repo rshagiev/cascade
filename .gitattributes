@@ -1,0 +1,11 @@
+*.blood text eol=lf
+*.sh text eol=lf
+*.rgba binary
+*.ink binary
+*.icns binary
+*.ico binary
+*.mov binary
+*.mp4 binary
+*.png binary
+assets/route-catalog.json linguist-generated=true
+assets/geodata/* linguist-vendored=true

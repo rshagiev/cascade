@@ -1,0 +1,59 @@
+namespace cascade
+
+// Only the kernel's directly connected default gateway can receive the GET.
+// Use numeric routes to avoid reverse DNS. No address or port enumeration.
+fn web_word(words:Vec<str>,key:str) -> str {
+    let v=""
+    for i in 0u64..words.len() {
+        if words[i]==key {
+            if v!="" || i+1u64>=words.len() {return ""}
+            v=words[i+1u64].clone()
+        }
+    }
+    move v
+}
+fn web_lan(address:str,route:str,direct:str,mac:bool) -> str {
+    let a=std.text.split_whitespace(route)
+    let b=std.text.split_whitespace(direct)
+    let name=web_word(a,if mac {"interface:"} else {"dev"})
+    if name=="" || name.len()>15u64 || name!=web_word(b,if mac {"interface:"} else {"dev"}) {return ""}
+    for ch in std.bytes.of_str(name) {
+        if !(ch>=48u8 && ch<=57u8 || ch>=65u8 && ch<=90u8 || ch>=97u8 && ch<=122u8 || ch==45u8 || ch==95u8) {return ""}
+    }
+    if mac {
+        if !std.text.starts_with(name,"en") || web_word(a,"gateway:")!=address ||
+            web_word(b,"destination:")!=address || std.text.contains(direct,"GATEWAY") || std.text.contains(direct,"REJECT") || std.text.contains(direct,"BLACKHOLE") {return ""}
+    } else {
+        if !(std.text.starts_with(name,"en") || std.text.starts_with(name,"eth") || std.text.starts_with(name,"wl")) ||
+            a.len()<5u64 || a[0]!="default" || web_word(a,"via")!=address || b.len()<3u64 || b[0]!=address || swap_contains(b,"via") ||
+            swap_contains(a,"linkdown") || swap_contains(b,"linkdown") {return ""}
+    }
+    "if!$name"
+}
+fn web_source(t:WebTarget) -> str needs {std.sys.Process} {
+    if web_host(t)=="" {return ""}
+    lan_source(t.address)
+}
+fn lan_source(address:str) -> str needs {std.sys.Process} {
+    let ip4=std.sys.Ipv4Addr.parse(address) ?? return ""
+    if !local_router(ip4) || ip4.text()!=address {return ""}
+    if std.os.macos() {
+        let a=capture_catalog(["/sbin/route","-n","get","default"],2u64) ?? return ""
+        let b=capture_catalog(["/sbin/route","-n","get",address.clone()],2u64) ?? return ""
+        return web_lan(address,a,b,true)
+    }
+    if std.os.linux() {
+        let a=capture_catalog(["ip","-4","route","show","default"],2u64) ?? return ""
+        let b=capture_catalog(["ip","-4","route","get",address.clone()],2u64) ?? return ""
+        return web_lan(address,a,b,false)
+    }
+    if std.os.windows() {
+        // curl on Windows accepts an IP address, not an interface name.
+        let script="$$ErrorActionPreference='Stop'; $$g=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0'); if ($$g.Count -ne 1 -or $$g[0].NextHop -ne '${address}') {exit 1}; $$i=$$g[0].InterfaceIndex; if (!(Get-NetAdapter -Physical | Where-Object {$$_.ifIndex -eq $$i})) {exit 1}; $$r=@(Find-NetRoute -RemoteIPAddress '${address}'); if ($$r.Count -ne 2 -or $$r[0].InterfaceIndex -ne $$i -or $$r[1].InterfaceIndex -ne $$i -or $$r[1].NextHop -ne '0.0.0.0') {exit 1}; $$r[0].IPAddress"
+        let raw=capture_catalog(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe","-NoProfile","-NonInteractive","-Command",script],5u64) ?? return ""
+        let source=std.text.trim(raw)
+        let ip=std.sys.Ipv4Addr.parse(source) ?? return ""
+        if local_router(ip) && source!=address {return move source}
+    }
+    ""
+}

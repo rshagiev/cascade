@@ -1,0 +1,81 @@
+namespace cascade
+
+fn live_replace_ready(s:State) -> bool {
+    if s.visualPreview || s.stage!=.Connection || s.work.intent!=.Replace || s.profileBusy || s.profile.opened ||
+        !inspected(s.device) || swap_busy(s.work.swap) || s.work.swap==.Attention {return false}
+    if s.work.swap==.Applied {return true}
+    let plan=s.device.plan
+    plan.stage==.Draft && plan.target==s.work.target && plan.session==s.device.authRequest &&
+        s.profile.selectedPath!="" && s.profile.selectedName!="" && s.profile.evidence.compilable &&
+        swap_eligible(s.device.snapshot,s.work.target,s.profile.evidence)
+}
+fn toggle_backup(mut s:State) {
+    if s.stage==.Connection && s.work.intent==.Replace && !s.profileBusy && !s.profile.opened &&
+        s.work.previewReplacement==0u64 && !swap_busy(s.work.swap) && s.work.swap!=.Attention {
+        s.work.backup=!s.work.backup
+    }
+}
+fn start_swap(mut s:State,undo:bool,controls:std.sync.Channel<AuthControl>) {
+    if !live_replace_ready(s) || undo!=(s.work.swap==.Applied) {return}
+    s.swapSerial+=1u64
+    let cmd=AuthControl {id:s.device.authRequest,accept:true,apply:true,serial:s.swapSerial,undo,
+        target:s.work.target.clone(),backup:s.work.backup,path:if undo {""} else {s.profile.selectedPath.clone()},digest:s.profile.digest}
+    if controls.try_send(move cmd) is .Err(_) {s.work.swap=.Attention;return}
+    if !undo {s.work.backupPath=""}
+    s.work.swap=if undo {.Undoing} else {.Preparing}
+    s.work.keyStamp=0u64;s.work.turnStart=0u64
+    s.work.previewReplacement=1u64;s.work.profilePercent=0u64;s.work.keyTurn=0u64
+}
+fn swap_message(s:State) -> str {
+    match s.work.swap {
+        .BackupError => "Копия не создана. Замена отменена."
+        .Stopped => "Проверьте старый VPN и привязки."
+        .Drift => "Конфигурация изменилась. Войдите заново."
+        .FileError => "Файл изменён или не поддерживается."
+        .Restored => "Старый профиль восстановлен."
+        .Attention => "Проверьте настройки роутера вручную."
+        .Undoing => "Возвращаем прежнее подключение…"
+        .Saving => "Проверяем сохранённые настройки…"
+        .Applied => "Новый VPN работает. Изменения сохранены."
+        _ => if swap_busy(s.work.swap) {"Связь может ненадолго прерваться."}
+            else if !s.profile.evidence.compilable && !s.visualPreview && s.profile.evidence.scanned &&
+                swap_supported(s.device.plan.check,s.profile.evidence) {"Нужен профиль IPv4 /32 без ListenPort."}
+            else if !s.visualPreview && !live_replace_ready(s) && swap_supported(s.device.plan.check,s.profile.evidence) {"Нужны KeeneticOS 5.2 и основной выход ISP."}
+            else {replacement_reason(s.device.plan.check,s.profile.evidence)}
+    }
+}
+fn accept_swap(mut s:State,r:AuthResult) {
+    if r.id!=s.device.authRequest || r.serial!=s.swapSerial || !swap_busy(s.work.swap) || r.swap==.Idle {return}
+    s.work.swap=r.swap
+    let step=match r.swap {
+        .Preparing => 1u64
+        .Installing => 2u64
+        .Routing => 3u64
+        .Binding => 4u64
+        .DNS => 5u64
+        .Verifying | .Saving => 6u64
+        .Applied => 7u64
+        .Undoing => 1u64
+        _ => 0u64
+    }
+    s.work.previewReplacement=step
+    s.work.profilePercent=match r.swap {
+        .Installing => 12u64
+        .Routing => 25u64+if r.total==0u64 {0u64} else {r.confirmed*45u64/r.total}
+        .Binding => 72u64
+        .DNS => 81u64
+        .Verifying => 90u64
+        .Saving => 97u64
+        .Applied => 100u64
+        _ => 0u64
+    }
+    if swap_busy(r.swap) {return}
+    if r.phase==.Failed {s.device.authPhase=.Failed;s.device.identity=.Unverified;s.device.authNote=r.note.clone();s.device.plan=ChangePlan {};return}
+    if r.backupPath!="" {s.work.backupPath=r.backupPath.clone()}
+    if r.swapTarget!="" {s.work.target=r.swapTarget.clone()}
+    s.device.snapshot=r.snapshot.clone()
+    if r.swap!=.Applied {
+        s.work.keyDepth=0.0;s.work.keyTurn=0u64
+        s.device.plan=replacement_draft(s.device,s.profile,s.profileJob,s.work.target)
+    }
+}

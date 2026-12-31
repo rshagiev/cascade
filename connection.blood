@@ -1,0 +1,100 @@
+namespace cascade
+
+// Geometry belongs to the design primitive, not to the underlying bitmap.
+// The socket stays at the same coordinate, the plug follows a continuous path.
+fn cable_tip(gap: f32) -> ui.canvas.Pt {
+    let t = std.num.clamp<f32>(gap, 0.0, 1.0)
+    ui.canvas.Pt.new(233.5 - t * 22.0, 149.0 + t * 21.0)
+}
+
+fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, color: ui.Color) {
+    c.arc(ui.canvas.Pt.new(x, y), 1.3, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 3.0, ink: color, caps: ui.CAP_ROUND })
+}
+
+fn connection_scene(gap: f32, scanning: bool, mut c: ui.canvas.Ctx) {
+    let t = std.num.clamp<f32>(gap, 0.0, 1.0)
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let pale = ui.Color.srgb(211u8, 207u8, 197u8, 1.0)
+    let wire = ui.canvas.StrokeStyle { width: 1.7, ink: red, caps: ui.CAP_ROUND }
+    let socket = ui.canvas.StrokeStyle { width: 1.1, ink: pale, caps: ui.CAP_ROUND }
+    let start = ui.canvas.Pt.new(136.0, 149.0)
+    let tip = cable_tip(t)
+    c.cubic_bezier(start, ui.canvas.Pt.new(163.0, 149.0), ui.canvas.Pt.new(207.0 - t * 8.0, 149.0 + t * 8.0), tip, wire)
+    c.arc(ui.canvas.Pt.new(233.5, 149.0), 4.7, 0.0, 6.283185, socket)
+    dot(mut c, tip.x, tip.y, red)
+    // One orthogonal bus with tangent quarter-circle bends, shared by both devices.
+    // Keep the material, stroke thickness and device anchors unchanged.
+    let trunk_x = 486.0
+    let upper_y = 74.0
+    let lower_y = 164.0
+    let bend = 12.0
+    let tangent = 6.627417
+    c.line(ui.canvas.Pt.new(436.0, 148.0), ui.canvas.Pt.new(trunk_x, 148.0), wire)
+    c.line(ui.canvas.Pt.new(trunk_x, upper_y + bend), ui.canvas.Pt.new(trunk_x, lower_y - bend), wire)
+    c.cubic_bezier(ui.canvas.Pt.new(trunk_x, upper_y + bend), ui.canvas.Pt.new(trunk_x, upper_y + bend - tangent), ui.canvas.Pt.new(trunk_x + bend - tangent, upper_y), ui.canvas.Pt.new(trunk_x + bend, upper_y), wire)
+    c.line(ui.canvas.Pt.new(trunk_x + bend, upper_y), ui.canvas.Pt.new(526.0, upper_y), wire)
+    c.cubic_bezier(ui.canvas.Pt.new(trunk_x, lower_y - bend), ui.canvas.Pt.new(trunk_x, lower_y - bend + tangent), ui.canvas.Pt.new(trunk_x + bend - tangent, lower_y), ui.canvas.Pt.new(trunk_x + bend, lower_y), wire)
+    c.line(ui.canvas.Pt.new(trunk_x + bend, lower_y), ui.canvas.Pt.new(549.0, lower_y), wire)
+    c.arc(ui.canvas.Pt.new(526.0, 74.0), 4.1, 0.0, 6.283185, socket)
+    c.arc(ui.canvas.Pt.new(549.0, 164.0), 4.1, 0.0, 6.283185, socket)
+    dot(mut c, 526.0, 74.0, red)
+    dot(mut c, 549.0, 164.0, red)
+    if scanning {
+        // A signal travels into the actual front-panel port. Internal mechanism lights trace activity.
+        let pulse = ui.canvas.StrokeStyle { width: 3.1, ink: pale, s1: 0.25, tail_feather_px: 25.0, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Slide { period_ns: 660000000u64 } }
+        c.line(start, tip, pulse)
+        let run = ui.canvas.StrokeStyle { width: 3.0, ink: red, s1: 0.21, tail_feather_px: 20.0, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Slide { period_ns: 870000000u64 } }
+        c.line(ui.canvas.Pt.new(280.0, 149.0), ui.canvas.Pt.new(356.0, 149.0), run)
+        let arc = ui.canvas.StrokeStyle { width: 1.5, ink: red, s1: 0.7, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Fill { period_ns: 980000000u64 } }
+        c.ring(ui.canvas.Pt.new(233.5, 149.0), 9.0, -1.571, 4.712, 1.0, arc)
+    }
+
+}
+
+test "detached tip moves away from fixed socket" {
+    let seated = cable_tip(0.0)
+    let detached = cable_tip(1.0)
+    assert seated.x == 233.5
+    assert seated.y == 149.0
+    assert detached.x < seated.x
+    assert detached.y > seated.y
+    assert cable_tip(0.5).x > detached.x
+}
+
+// Soft leading band between two anchored material layers. Each strip clips a full-size
+// outline image, so it reveals the same geometry rather than resizing or moving the object.
+fn material_reveal(mut v: ui.View<Msg>, image: ui.ImageId, progress: f32, width: f32, height: f32) {
+    let y = std.num.clamp<f32>(progress, 0.0, 1.0) * height
+    let clip = v.style(ui.Style { clip_children: true })
+    let faint = v.style(ui.Style { opacity: 0.25 })
+    let mid = v.style(ui.Style { opacity: 0.50 })
+    if y > 0.0 {
+        v.stack("feather-light", ui.Box { w: .Fixed(width), h: .Fixed(std.num.clamp<f32>(y + 10.0, 0.0, height)), style: clip }) { mut v =>
+            v.image_styled("outline", ui.Size { w: width, h: height }, image, faint)
+        }
+        v.stack("feather-mid", ui.Box { w: .Fixed(width), h: .Fixed(std.num.clamp<f32>(y + 5.0, 0.0, height)), style: clip }) { mut v =>
+            v.image_styled("outline", ui.Size { w: width, h: height }, image, mid)
+        }
+        v.stack("reveal-solid", ui.Box { w: .Fixed(width), h: .Fixed(y), style: clip }) { mut v =>
+            v.image("outline", ui.Size { w: width, h: height }, image)
+        }
+    }
+}
+
+// Search uses exactly two devices, and preserves their positions when the router is found.
+fn discovery_scene(scanning: bool, found: bool, scale: f32, mut c: ui.canvas.Ctx) {
+    let red = ui.Color.srgb(255u8, 66u8, 88u8, 1.0)
+    let pale = ui.Color.srgb(211u8, 207u8, 197u8, 1.0)
+    let muted = ui.Color.srgb(87u8, 84u8, 80u8, 1.0)
+    let start = ui.canvas.Pt.new(218.8 * scale, 158.4 * scale)
+    let end = ui.canvas.Pt.new(339.6 * scale, 158.4 * scale)
+    let socket = ui.canvas.StrokeStyle { width: 1.1, ink: pale, caps: ui.CAP_ROUND }
+    let wire = ui.canvas.StrokeStyle { width: 1.7, ink: if found { red } else { muted }, caps: ui.CAP_ROUND }
+    c.line(start, end, wire)
+    c.arc(end, 4.7, 0.0, 6.283185, socket)
+    dot(mut c, end.x, end.y, if found { red } else { muted })
+    if scanning {
+        let pulse = ui.canvas.StrokeStyle { width: 2.0, ink: red, s1: 0.25, tail_feather_px: 25.0, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Slide { period_ns: 660000000u64 } }
+        c.line(start, end, pulse)
+    }
+}

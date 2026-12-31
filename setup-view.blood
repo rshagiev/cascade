@@ -1,0 +1,167 @@
+namespace cascade
+
+struct FirstUI { standalone:bool=false, networkOnly:bool=false, lastPoint:f32=0.0, located:f32=0.0, meterStart:f32=-1.0, meterAttempt:u64=0u64, sample:ExitSample=ExitSample {}, domains:Vec<str>=["","","","","",""],
+    preview:bool=false, extra:bool=false, exceptions:bool=false, component:bool=false,
+    demo:str="", start:u64=0u64, phase:u64=0u64, successAt:u64=0u64, returning:bool=false
+}
+fn first_router(s:State) -> bool {
+    s.stage==.Router && !s.updateOpen && after_inspection(s.device)==.Connection && s.device.snapshot.auditConfig.known &&
+    !s.device.snapshot.auditConfig.ambiguous && s.device.snapshot.auditConfig.tunnels.len()==0u64
+}
+fn first_busy(s:State) -> bool {setup_screen(s) && (swap_busy(s.work.swap) || s.work.swap==.Applied)}
+fn first_label(s:State) -> str {
+    if s.first.component || (s.work.swap!=.Idle && !s.device.snapshot.wgComponent) {return "02 / 03 · VPN  ›  КОМПОНЕНТЫ"}
+    if s.work.swap!=.Idle {return "03 / 03 · НАСТРОЙКА VPN"}
+    if s.stage==.Routes {return "01 / 03 · ПОДКЛЮЧЕНИЕ  ›  СЕРВИСЫ"}
+    if s.first.exceptions {return "01 / 03 · ПОДКЛЮЧЕНИЕ  ›  ИСКЛЮЧЕНИЯ"}
+    "01 / 03 · ПОДКЛЮЧЕНИЕ"
+}
+fn first_action(s:State) -> str {
+    if s.work.swap==.Attention {return if s.work.reconnect is .Some(_) {"Войти снова →"} else {"Проверить связь →"}}
+    if s.work.swap==.Applied {return "Готово"}
+    if swap_busy(s.work.swap) {return if s.first.component {"Установка…"} else {"Настраиваем…"}}
+    if s.work.swap!=.Idle {return "К настройке →"}
+    if s.stage==.Routes || s.first.exceptions || s.work.mode==.All {return "Настроить VPN →"}
+    if s.work.mode==.Except {"Указать исключения →"} else {"Выбрать сервисы →"}
+}
+fn first_title(s:State) -> str {
+    match s.work.swap {
+        .Idle => if s.first.exceptions {"Исключения"} else {"Настроить VPN"}
+        .Attention => if s.work.reconnect is .Some(_) {"Повторный вход"} else {"Связь потеряна"}
+        .Undoing => "Возвращаем настройки"
+        .Restored => "Настройки возвращены"
+        .Stopped | .Drift | .BackupError | .FileError => "Настройка остановлена"
+        _ => "Настраиваем VPN"
+    }
+}
+fn first_help(s:State) -> str {
+    if s.work.swap==.Idle {return if s.first.exceptions {"Эти домены будут открываться напрямую."} else {"Выберите, какой трафик пойдёт через VPN."}}
+    if !swap_busy(s.work.swap) && s.work.swap!=.Applied {return setup_hint(s)}
+    match s.work.mode {.Services=>"Только выбранные сервисы.",.Except=>"Всё, кроме исключений.",.All=>"Весь интернет."}
+}
+fn first_notice(s:State) -> str {
+    if s.work.swap==.Idle && s.stage==.Routes && setup_component(s.device.snapshot) {return "Установка VPN перезапустит роутер."}
+    if s.visualPreview {return "Макет · без записи на роутер"}
+    if s.work.swap==.Idle && s.profile.selectedName!="" && !s.profile.evidence.compilable {return "Профиль не поддерживается"}
+    if s.first.component {return "Не отключайте питание"}
+    if s.work.swap==.Idle {"Изменения ещё не применены"} else {"Проверка на роутере"}
+}
+fn first_panel(s:State,mut v:ui.View<Msg>) {
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let dim=ui.Color.srgb(162u8,157u8,150u8,1.0)
+    let mono=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let hint=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let gold=v.style(ui.Style {color:.Some(ui.Color.srgb(255u8,204u8,98u8,1.0)),font:ui.Font.sized(11.5,ui.FACE_MONO)})
+    let accent=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let bold=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD)})
+    let title=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(18.0,ui.FACE_SEMIBOLD)})
+    let line=v.style(ui.Style {bg:.Some(ui.Color.srgb(64u8,59u8,54u8,1.0))})
+    let hover=v.style(ui.Style {hover_bg:.Some(ui.Color.srgb(25u8,24u8,22u8,1.0))})
+    let live=s.work.swap!=.Idle
+    let selected=s.profile.selectedName!=""
+    v.col("summary",ui.Box {h:.Fixed(406.0),w:.Fixed(331.0)}) {mut v=>
+        v.row("top",ui.Box {h:.Fixed(33.0),align:.Center}) {mut v=>
+            v.text("title",if live {"ХОД НАСТРОЙКИ"} else if s.first.exceptions {"НАПРЯМУЮ"} else {"ФАЙЛ ПРОФИЛЯ"},mono)
+            v.space()
+            if !live && !selected && !s.visualPreview && !s.first.exceptions {
+                v.row("recent",ui.Box {h:.Fixed(30.0),align:.Center,style:hover}) {mut v=>v.on_click(.RecentProfile);v.text("label","Найти в Загрузках ↗",hint)}
+            } else {v.text("kind",if live {if s.visualPreview {"ДЕМО"} else {"VPN"}} else if s.first.exceptions {"ДОМЕНЫ"} else if std.os.macos() {"⌘ O"} else {"Ctrl O"},hint)}
+        }
+        v.rect("divider",ui.Box {h:.Fixed(1.0),style:line})
+        if live && (s.work.swap==.Undoing || s.work.swap==.Restored || s.work.reconnect is .Some(_)) {
+            let reboot=s.work.reconnect is .Some(_)
+            let labels=if reboot {["Установка компонентов","Повторный вход"]} else {["Возврат правил","Проверка сети"]}
+            for i in 0u64..2u64 {
+                v.row("recovery-$i",ui.Box {h:.Fixed(39.0),align:.Center}) {mut v=>
+                    v.text("task","0${i+1u64}  ${labels[i]}",mono);v.space()
+                    v.text("state",if reboot {if i==0u64 {"Сверить"} else {"Ожидание"}} else if s.work.swap==.Restored {"✓"} else if i==0u64 {"Откат"} else {"—"},accent)
+                }
+                v.rect("rule-$i",ui.Box {h:.Fixed(1.0),style:line})
+            }
+            v.rect("gap",ui.Box {h:.Fixed(20.0)})
+            v.text_box("notice",if reboot {"После перезапуска войдите снова. Cascade сверит устройство, версию ОС и установку WireGuard."} else if s.work.swap==.Restored {"Исходная сеть восстановлена. Выбор файла и режима сохранён в черновике."} else {"Возвращаем исходное подключение."},.Fill,.Hug,hint)
+        } else if live {
+            let names=["Резервная копия","Подключение","DNS","Маршруты","Сеть","Связь через VPN"]
+            let marks=["Проверка","Создание","Настройка","Запись","Привязка","Проверка"]
+            let phase=s.first.phase
+            for i in 0u64..6u64 {
+                v.row("job-$i",ui.Box {h:.Fixed(38.0),align:.Center}) {mut v=>
+                    v.text("label","0${i+1u64}  ${names[i]}",if i==phase {accent} else if i>phase {hint} else {mono})
+                    v.space()
+                    v.text("value",if i<phase {"✓"} else if i>phase {"—"} else if s.work.swap==.Undoing {"Откат"} else if s.work.swap==.Attention {"Нет связи"} else if s.work.swap==.Saving {"Сохранение"} else if swap_busy(s.work.swap) {marks[i].clone()} else {"—"},if i<=phase {accent} else {hint})
+                }
+                v.rect("line-$i",ui.Box {h:.Fixed(1.0),style:line})
+            }
+            v.canvas("track",ui.Size {w:331.0,h:8.0}) {mut c,_=>glyph_line(mut c,0.0,4.0,3.31*s.work.profilePercent.to_f32(),4.0,ui.canvas.StrokeStyle {width:2.0,ink:red})}
+            v.rect("after",ui.Box {h:.Fixed(12.0)})
+            v.text_box("status",if s.work.reconnect is .Some(_) {"После перезапуска войдите снова. Cascade проверит установку WireGuard."} else if s.work.swap==.Attention {"Проверьте связь с роутером. Результат изменений пока не подтверждён."} else if s.work.swap==.Restored {"Выбор файла и режима сохранён в черновике."} else if s.work.swap==.Preparing {"Проверяем настройки для отката."} else if s.work.swap==.Installing {profile_short(s.profile.selectedName,38u64)} else {setup_hint(s)},.Fill,.Hug,hint)
+        } else if s.first.exceptions {
+            v.rect("pad",ui.Box {h:.Fixed(12.0)})
+            let box=v.style(ui.Style {bg:.Some(ui.Color.srgb(12u8,12u8,12u8,1.0)),border:.Some(dim),border_w:1.0,radius:4.0,pad:ui.Insets.xy(12.0,12.0)})
+            let field=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(13.0,ui.FACE_MONO),caret_ink:.Some(red)})
+            v.col("domains",ui.Box {h:.Fixed(174.0),style:box}) {mut v=>
+                for j in 0u64..6u64 {
+                    let placeholder=if s.work.input.value!="" {""} else if j==0u64 {"example.org"} else if j==1u64 {"video.example.org"} else {""}
+                    v.field("domain-$j",placeholder,s.first.domains[j],ui.FieldSpec {w:.Fill,h:.Fixed(25.0),style:field},{move value=>.DomainLine {index:j,value:move value}})
+                    if j<5u64 {v.on_key(.Enter,ui.Mods {},.DomainNext {index:j+1u64})}
+                }
+            }
+            let n=setup_domains(s.work.input.value).len()
+            v.row("validation",ui.Box {h:.Fixed(39.0),align:.Center}) {mut v=>
+                v.text("count",if n>0u64 {"Доменов · $n"} else if s.work.input.value=="" {"По строкам или через запятую."} else {"Без https:// и путей · ASCII"},mono)
+            }
+            v.text_box("meaning","Остальная домашняя сеть — только через VPN. При обрыве туннеля доступ останется лишь к исключениям.",.Fill,.Fixed(66.0),hint)
+        } else {
+            v.col("file",ui.Box {h:.Fixed(66.0),gap:6.0,justify:.Center,style:hover}) {mut v=>
+                if !s.profileBusy {v.on_click(.BrowseProfile)}
+                v.text("name",if s.profileBusy {"Проверяем файл…"} else if selected {profile_short(s.profile.selectedName,26u64)} else {"Выбрать файл .conf"},title)
+                v.text("kind",if s.profile.error!="" {profile_short(s.profile.error,39u64)} else if selected {"Файл выбран  ·  Выбрать другой →"} else {"WireGuard / AmneziaWG"},hint)
+            }
+            if s.visualPreview && !selected {
+                v.row("sample",ui.Box {h:.Fixed(32.0),align:.Center,style:hover}) {mut v=>v.on_click(.ExampleSetup);v.text("label","Взять пример.conf  →",mono)}
+            }
+            v.row("heading",ui.Box {h:.Fixed(33.0),align:.Center}) {mut v=>v.text("label","ЧЕРЕЗ VPN",mono)}
+            v.rect("rule",ui.Box {h:.Fixed(1.0),style:line})
+            for mode in [SetupMode.Services,SetupMode.Except,SetupMode.All] {
+                if mode==.All && !s.first.extra && s.work.mode!=.All {continue}
+                let name=match mode {.Services=>"Только выбранные сервисы",.Except=>"Всё, кроме исключений",.All=>"Весь интернет"}
+                let on=s.work.mode==mode
+                v.row(name,ui.Box {h:.Fixed(32.0),gap:11.0,align:.Center,style:hover}) {mut v=>
+                    v.on_click(.SetupChoice {mode})
+                    v.canvas("radio",ui.Size {w:14.0,h:14.0}) {mut c,_=>
+                        c.arc(ui.canvas.Pt.new(7.0,7.0),6.0,0.0,6.283185,ui.canvas.StrokeStyle {width:1.0,ink:if on {red} else {dim}})
+                        if on {audit_dot(mut c,7.0,7.0,3.6,red)}
+                    }
+                    v.text("mode",name,bold);v.space()
+                    if on {v.text("selected","←",accent)}
+                }
+                v.rect("rule-$name",ui.Box {h:.Fixed(1.0),style:line})
+            }
+            if s.work.mode!=.All {
+                v.row("extra",ui.Box {h:.Fixed(32.0),align:.Center,style:hover}) {mut v=>
+                    v.on_click(.ExtraSetup);v.text("text","Дополнительно",hint);v.space();v.text("plus",if s.first.extra {"−"} else {"+"},hint)
+                }
+            }
+            v.rect("air",ui.Box {h:.Fixed(6.0)})
+            let desc=match s.work.mode {
+                .Services=>"Через VPN пойдут выбранные сервисы. Остальное — напрямую."
+                .Except=>"Основная сеть идёт через VPN. Исключения — напрямую. При обрыве остальные сайты недоступны."
+                .All=>"Вся основная сеть идёт через VPN. При обрыве интернет в этой сети остановится."
+            }
+            v.text_box("meaning",desc,.Fill,.Fixed(if s.work.mode==.Services {40.0} else {58.0}),hint)
+        }
+        if !live && setup_component(s.device.snapshot) {v.text_box("warning","Установка компонентов VPN перезапустит роутер.",.Fill,.Hug,gold)}
+    }
+}
+
+fn domain_id(index:u64) -> ui.Id {
+    ui.Id.root().child("window-frame").child("root").child("body").child("network").child("replacement").child("summary").child("domains").child("domain-$index")
+}
+fn set_domain_line(mut s:State,index:u64,value:str) {
+    if !setup_screen(s) || s.work.swap!=.Idle || !s.first.exceptions || index>=6u64 {return}
+    s.first.domains[index]=value.clone()
+    let raw=""
+    for line in s.first.domains {if line!="" {raw="$raw $line"}}
+    s.work.input.value=std.text.trim(raw)
+}

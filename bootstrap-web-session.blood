@@ -1,0 +1,166 @@
+namespace cascade
+@derive(Copy,Eq) enum WebPhase { Challenge, Legacy, Nonce, Proof, Signature, Inspect, Update }
+struct WebFlow {
+    mixed:bool=false,legacy:bool=false,legacyOffered:bool=false,phase:WebPhase=.Challenge,endpoint:str="/auth",cookie:str="",body:str="",nonce:str="",
+    inspection:Option<WebResult>=.None,challenge:Option<NdwChallenge>=.None
+}
+struct WebHeaders {status:u16=0u16,offer:str="",realm:str="",challenge:str="",data:str="",cookie:str=""}
+fn web_cookie(raw:str) -> bool {
+    if raw.len()>1024u64 {return false}
+    let pair=std.text.split_once(raw,"=") ?? return false
+    if !web_login_name(pair.before) || pair.after=="" {return false}
+    for b in std.bytes.of_str(pair.after) {
+        if !(b>=48u8 && b<=57u8 || b>=65u8 && b<=90u8 || b>=97u8 && b<=122u8 ||
+            b==43u8 || b==47u8 || b==61u8 || b==45u8 || b==95u8 || b==46u8 || b==37u8) {return false}
+    }
+    true
+}
+fn web_headers(raw:str) -> Option<WebHeaders> {
+    if raw.len()>16384u64 {return .None}
+    let lines=std.text.split(raw,"\r\n")
+    if lines.len()==0u64 {return .None}
+    let words=std.text.split_whitespace(lines[0])
+    if words.len()<2u64 || (words[0]!="HTTP/1.1" && words[0]!="HTTP/1.0") {return .None}
+    let h=WebHeaders {status:std.num.parse_u16(words[1]) ?? return .None}
+    for i in 1u64..lines.len() {
+        let kv=std.text.split_once(lines[i],":") ?? return .None
+        let v=std.text.trim(kv.after)
+        match std.text.ascii_lower_str(kv.before) {
+            "www-authenticate"=>{h.offer=if h.offer=="" {v.clone()} else {"${h.offer}, $v"}}
+            "x-ndm-realm"=>{if h.realm!="" {return .None};h.realm=v.clone()}
+            "x-ndm-challenge"=>{if h.challenge!="" {return .None};h.challenge=v.clone()}
+            "x-ndm-data"=>{if h.data!="" {return .None};h.data=v.clone()}
+            "set-cookie"=>{
+                let pair=std.text.split(v,";")
+                if h.cookie!="" || !web_cookie(pair[0]) {return .None}
+                h.cookie=pair[0].clone()
+            }
+            _=>{}
+        }
+    }
+    .Some(move h)
+}
+fn ndw_offered(offer:str,scheme:str) -> bool {
+    for part in std.text.split(offer,",") {
+        let line=std.text.trim(part)
+        let words=std.text.split_whitespace(line)
+        if words.len()>0u64 && words[0]==scheme {return true}
+    }
+    false
+}
+fn ndw_endpoint(offer:str) -> str {
+    let v=std.text.split_once(offer,"x-ndw4-interactive") ?? return ""
+    if !std.text.contains(v.after,"endpoint") {return "/auth"}
+    let rest=std.text.split_once(v.after,"endpoint") ?? return ""
+    let eq=std.text.strip_prefix(std.text.trim(rest.after),"=") ?? return ""
+    let quoted=std.text.strip_prefix(std.text.trim(eq),"\"") ?? return ""
+    let path=std.text.split_once(quoted,"\"") ?? return ""
+    match path.before {
+        "/auth"|"/auth4"|"/auth/ndw4"|"/ndw4"=>path.before.clone()
+        _=>""
+    }
+}
+fn web_advance(mut flow:WebFlow,t:WebTarget,user:str,password:[u8],h:WebHeaders,payload:str) -> Option<WebResult> {
+    let bad=WebResult {target:t.clone(),state:.Unsupported}
+    let denied=WebResult {target:t.clone(),state:.Denied}
+    std.text.zeroize(mut flow.body)
+    flow.body=""
+    if h.cookie!="" {
+        if !web_cookie(h.cookie) {return .Some(move bad)}
+        std.text.zeroize(mut flow.cookie)
+        flow.cookie=h.cookie.clone()
+    }
+    if flow.phase==.Inspect {
+        let r=web_response(t,h.status,std.bytes.of_str(payload).view_of())
+        if r.state!=.Version {return .Some(move r)}
+        flow.inspection=.Some(move r)
+        flow.phase=.Update
+        return .None
+    }
+    if flow.phase==.Update {
+        if h.status!=200u16 {return .Some(web_response(t,h.status,""))}
+        return read_web_state(mut flow,payload)
+    }
+    if h.status!=401u16 && h.status!=200u16 {return .Some(web_response(t,h.status,""))}
+    if h.realm!="" && h.realm!=t.realm {return .Some(WebResult {target:t.clone(),state:.Changed})}
+    match flow.phase {
+        .Challenge=>{
+            if h.status!=401u16 || flow.cookie=="" {return .Some(move bad)}
+            let offer=std.text.ascii_lower_str(h.offer)
+            if ndw_offered(offer,"x-ndw4-interactive") && !(flow.legacy && h.realm==t.realm && ndw_offered(offer,"x-ndw2-interactive")) {
+                flow.mixed=ndw_offered(offer,"x-ndw2-interactive") && h.realm==t.realm
+                flow.endpoint=ndw_endpoint(offer)
+                if flow.endpoint=="" || flow.nonce.len()!=24u64 || !ndw_ascii(flow.nonce) {return .Some(move bad)}
+                flow.body="{\"login\":\"$user\",\"nonce\":\"${flow.nonce}\"}"
+                flow.phase=.Nonce
+            } else if ndw_offered(offer,"x-ndw2-interactive") && (flow.legacy || !std.text.contains(offer,"x-ndw4")) && h.realm==t.realm {
+                let key=ndw2_response(user,h.realm,h.challenge,password)
+                defer std.text.zeroize(mut key)
+                if key=="" {return .Some(move bad)}
+                flow.body="{\"login\":\"$user\",\"password\":\"$key\"}"
+                flow.phase=.Legacy
+            } else {return .Some(move bad)}
+        }
+        .Nonce=>{
+            // Some dual-scheme routers cannot start NDW4 for an older account.
+            // An empty refusal ends this login. Never post another request here.
+            if flow.mixed && !flow.legacy && h.status==401u16 && h.data=="" && payload=="" && h.challenge=="" && ndw_offered(std.text.ascii_lower_str(h.offer),"x-ndw2-interactive") && ndw_offered(std.text.ascii_lower_str(h.offer),"x-ndw4-interactive") {
+                std.text.zeroize(mut flow.cookie)
+                flow.cookie="";flow.legacyOffered=true
+                return .Some(move denied)
+            }
+            if h.status!=401u16 || h.data=="" {return .Some(move denied)}
+            let bytes=std.enc.base64_decode_vec(std.bytes.of_str(h.data).view_of(),.Standard) ?? return .Some(move bad)
+            let c=std.json.decode_bytes<NdwChallenge>(bytes.view_of()) ?? return .Some(move bad)
+            let proof=ndw4_proof(user,flow.nonce,c,password,"")
+            defer std.text.zeroize(mut proof)
+            if proof=="" {return .Some(move bad)}
+            flow.body="{\"login\":\"$user\",\"nonce\":\"${c.nonce}\",\"proof\":\"$proof\"}"
+            flow.challenge=.Some(move c)
+            flow.phase=.Proof
+        }
+        .Proof=>{
+            if h.status!=401u16 || h.data=="" {return .Some(move denied)}
+            let bytes=std.enc.base64_decode_vec(std.bytes.of_str(h.data).view_of(),.Standard) ?? return .Some(move bad)
+            let sig=std.json.decode_bytes<NdwSignature>(bytes.view_of()) ?? return .Some(move bad)
+            if sig.signature=="" {return .Some(move denied)}
+            let c=flow.challenge ?? return .Some(move bad)
+            let proof=ndw4_proof(user,flow.nonce,c,password,sig.signature)
+            defer std.text.zeroize(mut proof)
+            if proof=="" {return .Some(move denied)}
+            flow.body="{\"login\":\"$user\",\"nonce\":\"${c.nonce}\",\"signature-proof\":\"$proof\"}"
+            flow.phase=.Signature
+        }
+        .Legacy|.Signature=>{
+            if h.status!=200u16 || flow.cookie=="" {return .Some(move denied)}
+            flow.phase=.Inspect
+        }
+        .Inspect|.Update=>return .Some(move bad)
+    }
+    .None
+}
+
+fn web_unique(node:std.json.DocNode,key:str) -> bool {
+    if node.kind()!=.Object {return false}
+    let fields=node.fields()
+    let count=0u64
+    loop {
+        let field=fields.next(node) ?? break
+        if field.key_eq(key) {count+=1u64}
+    }
+    count==1u64
+}
+fn read_web_state(mut flow:WebFlow,payload:str) -> Option<WebResult> {
+    let r=flow.inspection.clone() ?? return .None
+    let doc=std.json.Doc.parse(payload) ?? return .Some(move r)
+    let root=doc.root()
+    if flow.phase==.Update {
+        if !web_unique(root,"update") {return .Some(move r)}
+        let update=root.get("update") ?? return .Some(move r)
+        if !web_unique(update,"state") {return .Some(move r)}
+        let field=update.get("state") ?? return .Some(move r)
+        let state=field.as_str() ?? return .Some(move r)
+        r.update=match state {"idle"=>.Idle,"running"=>.Running,_=>.Other}
+    }
+    .Some(move r)
+}

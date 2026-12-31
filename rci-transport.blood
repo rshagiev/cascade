@@ -1,0 +1,206 @@
+namespace cascade
+
+struct RciSession {
+    timedOut:bool=false,checking:bool=false,denied:bool=false,saveSerial:u64=0u64,saveTarget:str="",saveGoal:Option<[u8;32]>=.None,
+    target:WebTarget,source:str="",cookie:str="",pin:str="",
+    fixture:Option<std.sys.IoChild>=.None, lost:bool=false
+}
+fn rci_close(move term:RciSession) needs {std.sys.Process} {
+    std.text.zeroize(mut term.cookie)
+    match move term.fixture {.Some(child)=>child.abort(),.None=>{}}
+}
+fn rci_bound(term:RciSession) -> bool needs {std.sys.Process} {
+    !term.timedOut && !term.denied && !term.lost && web_cookie(term.cookie) && term.source!="" && term.pin!="" &&
+    web_source(term.target)==term.source && gateway_pin(term.target.address)==term.pin
+}
+fn rci_path(path:str) -> bool {
+    if path.len()>256u64 || !(std.text.starts_with(path,"/rci/") || std.text.starts_with(path,"/ci/")) ||
+        std.text.contains(path,"..") || std.text.contains(path,"//") {return false}
+    for b in std.bytes.of_str(path) {
+        if !(b>=48u8 && b<=57u8 || b>=65u8 && b<=90u8 || b>=97u8 && b<=122u8 ||
+            b==47u8 || b==45u8 || b==95u8 || b==46u8 || b==58u8) {return false}
+    }
+    true
+}
+fn rci_payload(mut term:RciSession,data:[u8],limit:u64) -> Option<std.bytes.Bytes> {
+    let pos=0u64
+    while pos+4u64<=data.len() && pos<=16384u64 {
+        if data[pos]==13u8 && data[pos+1u64]==10u8 && data[pos+2u64]==13u8 && data[pos+3u64]==10u8 {
+            let raw=std.bytes.Bytes.new()
+            defer raw.truncate_zeroize(0u64)
+            raw.push_bytes(data[..pos])
+            let head=raw.to_str() ?? return .None
+            defer std.text.zeroize(mut head)
+            let h=web_headers(head) ?? return .None
+            defer std.text.zeroize(mut h.cookie)
+            if h.status==401u16 || h.status==403u16 || h.status==429u16 {term.denied=true}
+            if h.status!=200u16 || data.len()-pos-4u64>limit {return .None}
+            if h.cookie!="" {std.text.zeroize(mut term.cookie);term.cookie=h.cookie.clone()}
+            let payload=std.bytes.Bytes.new()
+            let start=pos+4u64
+            payload.push_bytes(data[start..])
+            return .Some(move payload)
+        }
+        pos+=1u64
+    }
+    .None
+}
+fn rci_fetch(mut term:RciSession,path:str,body:str,binary:bool) -> Option<std.bytes.Bytes> needs {std.sys.Process} {
+    if !rci_path(path) || body.len()>32768u64 || !rci_bound(term) {return .None}
+    for b in std.bytes.of_str(body) {if b<32u8 || b==127u8 {return .None}}
+    let limit=if binary {67108864u64} else {8388608u64}
+    let seconds=if term.checking {4u64} else if binary {90u64} else {18u64}
+    let cmd=web_path_command(term.target,web_host(term.target),path,limit,seconds)
+    cmd.args.push("--interface");cmd.args.push(term.source.clone())
+    let opts=std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let flow=WebFlow {cookie:term.cookie.clone(),body:body.clone()}
+    defer std.text.zeroize(mut flow.cookie)
+    defer std.text.zeroize(mut flow.body)
+    let config=web_config(flow)
+    defer config.truncate_zeroize(0u64)
+    let data=std.bytes.Bytes.new()
+    defer data.truncate_zeroize(0u64)
+    let child=std.sys.spawn_io(cmd,opts) ?? return .None
+    child.write_all(config.view_of()) ?? {child.abort();return .None}
+    child.close_stdin()
+    loop {
+        let n=child.read_stdout_within(mut data,(seconds+1u64)*1000000000u64) ?? {term.timedOut=true;child.abort();return .None}
+        if n==0u64 {break}
+        if data.len()>limit+16388u64 {child.abort();return .None}
+    }
+    let status=child.close_exit() ?? return .None
+    if status is .Code {code:28u8} {term.timedOut=true;return .None}
+    if !(status is .Code {code:0u8}) || !rci_bound(term) {return .None}
+    rci_payload(mut term,data.view_of(),limit)
+}
+fn rci_http(mut term:RciSession,path:str,body:str) -> Option<str> needs {std.sys.Process} {
+    if !std.text.starts_with(path,"/rci/") {return .None}
+    let data=rci_fetch(mut term,path,body,false) ?? {term.lost=true;return .None}
+    defer data.truncate_zeroize(0u64)
+    .Some(data.to_str() ?? return .None)
+}
+fn rci_download(mut term:RciSession,path:str) -> Option<std.bytes.Bytes> needs {std.sys.Process} {
+    if !std.text.starts_with(path,"/ci/") {return .None}
+    rci_fetch(mut term,path,"",true)
+}
+fn rci_running(body:str) -> Option<str> {
+    let doc=std.json.Doc.parse(body) ?? return .None
+    let root=doc.root()
+    if component_result(root)!=.Ready || !web_unique(root,"message") {return .None}
+    let rows=root.get("message") ?? return .None
+    if rows.kind()==.Str {return .Some(rows.as_str() ?? return .None)}
+    if rows.kind()!=.Array || rows.len()==0u64 {return .None}
+    let out=std.bytes.Bytes.new()
+    defer out.truncate_zeroize(0u64)
+    for i in 0u64..rows.len() {
+        let item=rows.at(i) ?? return .None
+        let line=item.as_str() ?? return .None
+        defer std.text.zeroize(mut line)
+        out.push_str(line);out.push_byte(10u8)
+    }
+    .Some(out.to_str() ?? return .None)
+}
+fn rci_show_path(line:str) -> str {
+    if line=="show ip policy" {return "/rci/show/ip/policy"}
+    if std.text.starts_with(line,"show interface ") {
+        let id=std.text.strip_prefix(line,"show interface ") ?? return ""
+        if wg_id(id) {return "/rci/show/interface/$id"}
+        return ""
+    }
+    for cmd in [ReadCommand.Version,ReadCommand.Interfaces,ReadCommand.Components,ReadCommand.Routes,ReadCommand.AuditDns,ReadCommand.AuditIPv6,ReadCommand.AuditDefault] {
+        if command_text(cmd)==line {return "/rci/${std.text.replace(line," ","/")}"}
+    }
+    ""
+}
+fn rci_frame(mut term:RciSession,line:str,mut f:Frame,id:u64,controls:std.sync.Channel<AuthControl>,write:bool) -> Fault needs {std.sys.Process,std.sys.Clock} {
+    if cancelled(id,controls) {return .Cancelled}
+    if term.fixture is .Some(_) {return fixture_frame(mut term,line,mut f)}
+    if term.lost {return .Eof}
+    if line=="more startup-config" && !write {
+        let data=rci_download(mut term,"/ci/startup-config.txt") ?? return .Io
+        defer data.truncate_zeroize(0u64)
+        return rci_lines(mut f,data.view_of())
+    }
+    let path=rci_show_path(line)
+    if path!="" && !write {
+        let body=rci_http(mut term,path,"") ?? return .Io
+        defer std.text.zeroize(mut body)
+        let text=if line=="show running-config" {rci_running(body)} else {rci_decode(line,body)}
+        let decoded=text ?? return .Unexpected
+        defer std.text.zeroize(mut decoded)
+        return rci_lines(mut f,std.bytes.of_str(decoded).view_of())
+    }
+    let prefix="tools ping one.one.one.one count 1 source "
+    let ping=std.text.strip_prefix(line,prefix) ?? ""
+    if !write && !wg_id(ping) {return .Rejected}
+    if write && (path!="" || ping!="") {return .Rejected}
+    if line.len()==0u64 || line.len()>2048u64 {return .Rejected}
+    for b in std.bytes.of_str(line) {if b<32u8 || b>126u8 {return .Rejected}}
+    let endpoint=if write {"/rci/parse"} else {"/rci/tools/ping"}
+    let requestBody=if write {std.json.encode(line)} else {"{\"host\":\"one.one.one.one\",\"count\":1,\"source\":\"$ping\"}"}
+    defer std.text.zeroize(mut requestBody)
+    for i in 0u64..16u64 {
+        if i!=0u64 {
+            std.sys.Clock.sleep(std.time.millis(600))
+            if cancelled(id,controls) {return .Cancelled}
+        }
+        let raw=rci_http(mut term,endpoint,if i==0u64 {requestBody.clone()} else {""}) ?? return .Io
+        defer std.text.zeroize(mut raw)
+        let progress=rci_ack(raw,mut f,!write)
+        if progress==.Failed {return .Rejected}
+        if progress==.Invalid {return .Unexpected}
+        if progress==.Ready {f.prompt=true;return .None}
+    }
+    .Timeout
+}
+fn rci_lines(mut f:Frame,data:[u8]) -> Fault {
+    if data.len()==0u64 {return .Unexpected}
+    let err=feed(mut f,data)
+    if err!=.None || f.prompt {return .Boundary}
+    if f.routesOnly && f.data.len()>0u64 {
+        route_line(mut f.scan,f.data.view_of())
+        f.data.truncate_zeroize(0u64)
+    }
+    f.prompt=true
+    .None
+}
+fn rci_ack(raw:str,mut frame:Frame,ping:bool) -> ComponentResult {
+    let doc=std.json.Doc.parse(raw) ?? return .Invalid
+    let root=doc.root()
+    if ping && root.kind()==.Object && root.len()==0u64 && frame.data.len()>0u64 {return .Ready}
+    let state=component_result(root)
+    if ping && state==.Invalid && web_unique(root,"continued") && root.get("error") is .None &&
+        root.get("errors") is .None && root.get("status") is .None {
+        let marker=root.get("continued") ?? return .Invalid
+        if marker.kind()==.Null {state=.Waiting}
+    }
+    if state==.Invalid || state==.Failed {return state}
+    if !ping && !web_unique(root,"status") && state!=.Waiting {return .Invalid}
+    if ping {
+        if root.get("message") is .Some(_) {
+            let text=rci_ping_messages(root) ?? return .Invalid
+            if feed(mut frame,std.bytes.of_str(text).view_of())!=.None {return .Invalid}
+        }
+        if root.get("status") is .Some(rows) {
+            for i in 0u64..rows.len() {
+                let item=rows.at(i) ?? return .Invalid
+                if item.get("message") is .Some(m) {
+                    let msg=m.as_str() ?? return .Invalid
+                    if feed(mut frame,std.bytes.of_str("$msg\n").view_of())!=.None {return .Invalid}
+                }
+            }
+        }
+    }
+    state
+}
+fn rci_ping_messages(root:std.json.DocNode) -> Option<str> {
+    let field=root.get("message") ?? return .None
+    if field.kind()==.Str {let text=field.as_str() ?? return .None;return .Some("$text\n")}
+    if field.kind()!=.Array {return .None}
+    let out=std.bytes.Bytes.new()
+    for i in 0u64..field.len() {
+        let row=field.at(i) ?? return .None
+        out.push_str(row.as_str() ?? return .None);out.push_byte(10u8)
+    }
+    .Some(out.to_str() ?? return .None)
+}

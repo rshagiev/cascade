@@ -1,0 +1,492 @@
+namespace cascade
+// Visual-only state is distinct from router evidence. All completion events in
+// preview are synthetic; live progress comes only from the authenticated worker.
+struct AuditUI { keep:Option<Vec<u64>>=.None, reveal:AuditRevealClock=AuditRevealClock {}, step:ApplyStage=.None,confirmed:u64=0u64,total:u64=0u64, epoch:u64=0u64,clock:f32=0.0,applyStart:f32=0.0,applying:bool=false,done:bool=false,selected:Vec<u64>=[],completed:Vec<u64>=[] }
+fn fixture_audit_rows() -> Vec<AuditRow> {
+    [
+        AuditRow { title:"Профиль VPN",value:"WireGuard",kind:.Pass },
+        AuditRow { title:"Доступность DNS",value:"2/5",kind:.Review,target:"5/5",note:"Три сервера не ответили. Проверим соединение и повторим запросы." },
+        AuditRow { title:"Маршруты DNS",value:"4/5",kind:.Review,target:"5/5",critical:true,note:"Пятый сервер сейчас доступен напрямую. Направим его трафик через VPN." },
+        AuditRow { title:"Активные DNS",value:"3/5",kind:.Info },
+        AuditRow { title:"Защищённые DNS",value:"1/3",kind:.Review,target:"3/3",note:"Включим шифрование запросов на двух оставшихся DNS-серверах." },
+        AuditRow { title:"Основной маршрут IPv4",value:"Провайдер",kind:.Pass },
+        AuditRow { title:"Блокировка при обрыве",value:"Выкл",kind:.Review,target:"Вкл",critical:true,note:"Если VPN отключится, выбранные сервисы не перейдут на прямое соединение." },
+        AuditRow { title:"Правила DNS",value:"VPN 1 · другие 0",kind:.Pass },
+        AuditRow { title:"Статические маршруты",value:"581",kind:.Review,target:"414",note:"Объединим соседние диапазоны. Набор IP-адресов останется прежним." }
+    ]
+}
+fn presented_audit_rows(s:State) -> Vec<AuditRow> { if s.visualPreview { fixture_audit_rows() } else { audit_rows(s.device.snapshot) } }
+fn audit_ready(s:State) -> bool { s.stage==.Optimize && !s.auditPending && s.auditStep>=9u8 && (!s.auditUi.reveal.started || s.auditUi.reveal.finished) && !s.auditUi.reveal.failed }
+fn audit_seed(mut s:State) {
+    s.auditUi.selected=[]
+    let rows=presented_audit_rows(s)
+    for i in 0u64..rows.len() { if rows[i].target!="" && rows[i].kind==.Review {
+        if s.auditUi.keep is .Some(prior) {if !contains_pack(prior,i) {continue}}
+        s.auditUi.selected.push(i)
+    } }
+    if together(s) && !contains_pack(s.auditUi.selected,2u64) {s.auditUi.selected=[]}
+    s.auditUi.keep=.None
+}
+fn audit_toggle(mut s:State,i:u64) {
+    if !audit_ready(s) || s.auditUi.applying || s.auditUi.done || s.auditUi.step!=.None { return }
+    let rows=presented_audit_rows(s)
+    if i>=rows.len() || rows[i].target=="" || rows[i].kind!=.Review { return }
+    if together(s) {
+        if i==2u64 && contains_pack(s.auditUi.selected,2u64) {s.auditUi.selected=[];return}
+        if i==1u64 && !contains_pack(s.auditUi.selected,2u64) {s.auditUi.selected=[1u64,2u64];return}
+    }
+    for j in 0u64..s.auditUi.selected.len() { if s.auditUi.selected[j]==i { let _=s.auditUi.selected.remove(j) ?? 0u64;return } }
+    s.auditUi.selected.push(i)
+}
+fn audit_reset_ui(mut s:State) { s.auditUi=AuditUI {};s.auditStep=0u8 }
+fn audit_apply_preview(mut s:State) {
+    if !s.visualPreview || !audit_ready(s) || s.auditUi.selected.len()==0u64 || s.auditUi.applying || s.auditUi.done { return }
+    s.auditUi.applying=true;s.auditUi.applyStart=s.auditUi.clock;s.auditUi.completed=[]
+}
+fn audit_delay(i:u64) -> f32 { match i { 1u64=>5.65,2u64=>1.32,4u64=>1.87,6u64=>1.65,8u64=>2.23,_=>1.8 } }
+fn audit_tick(mut s:State,now:u64) {
+    if s.stage!=.Optimize { return }
+    if s.flight.active && s.flight.p<0.61 && s.auditUi.epoch==0u64 {return}
+    if s.auditUi.epoch==0u64 { s.auditUi.epoch=now }
+    s.auditUi.clock=(now-s.auditUi.epoch).to_f32()/1000000000.0
+    if s.visualPreview && s.auditPending && s.auditUi.clock>=5.0 {s.auditPending=false}
+    audit_reveal(mut s,now)
+    if s.visualPreview && s.auditUi.applying {
+        let dt=s.auditUi.clock-s.auditUi.applyStart
+        for i in s.auditUi.selected {
+            // Keep the travel animation subordinate to the simulated acknowledgement.
+            if dt>=std.num.max<f32>(audit_delay(i),1.85+0.07*i.to_f32()) && !contains_pack(s.auditUi.completed,i) {
+                s.auditUi.completed.push(i)
+            }
+        }
+        if s.auditUi.completed.len()==s.auditUi.selected.len() { s.auditUi.applying=false;s.auditUi.done=true }
+    }
+}
+fn audit_action_text(s:State) -> str {
+    if s.auditUi.applying { return "Применяем…" }
+    if s.auditUi.done { return "Готово" }
+    let n=s.auditUi.selected.len()
+    if !audit_ready(s) || n==0u64 { return "Применить  →" }
+    if !s.visualPreview && contains_pack(s.auditUi.selected,8u64) {return "Применить оптимизацию"}
+    let suffix=if n==1u64 {"изменение"} else if n<5u64 {"изменения"} else {"изменений"}
+    "Применить $n $suffix  →"
+}
+fn audit_row_id(i:u64) -> ui.Id {
+    ui.Id.root().child("window-frame").child("root").child("body").child("network").child("audit-surface").child("audit-columns").child("checks").child("log").child("audit-$i")
+}
+fn audit_hover(s:State,mut v:ui.View<Msg>) -> Option<u64> {
+    if !audit_ready(s) || s.auditUi.applying || s.auditUi.done { return .None }
+    let rows=presented_audit_rows(s)
+    for i in 0u64..rows.len() {
+        if rows[i].target!="" && (v.hover_within(audit_row_id(i)) || s.focusedControl==audit_row_id(i)) { return .Some(i) }
+    }
+    .None
+}
+fn audit_dot(mut c:ui.canvas.Ctx,x:f32,y:f32,r:f32,color:ui.Color) {
+    c.line(ui.canvas.Pt.new(x-0.045,y),ui.canvas.Pt.new(x+0.045,y),ui.canvas.StrokeStyle { width:2.0*r,ink:color,caps:ui.CAP_ROUND })
+}
+fn audit_orbit_xy(t:f32,scale:f32,cx:f32,cy:f32) -> ui.canvas.Pt {
+    let x=91.0*std.f32.cos(t)*scale;let y=21.0*std.f32.sin(t)*scale
+    ui.canvas.Pt.new(cx+x*std.f32.cos(-0.30)-y*std.f32.sin(-0.30),cy+x*std.f32.sin(-0.30)+y*std.f32.cos(-0.30))
+}
+fn audit_orbit_half(mut c:ui.canvas.Ctx,cx:f32,cy:f32,scale:f32,front:bool,t:f32,satellite:bool) {
+    let st=ui.canvas.StrokeStyle { width:if front {0.75*scale} else {0.65*scale},ink:if front {ui.Color.srgb(170u8,167u8,158u8,0.90)} else {ui.Color.srgb(100u8,95u8,88u8,0.88)},caps:ui.CAP_ROUND }
+    let start=if front {0.0} else {3.141593}
+    for i in 0u64..64u64 {
+        let a=start+i.to_f32()/64.0*3.141593
+        let b=start+(i+1u64).to_f32()/64.0*3.141593
+        let p=audit_orbit_xy(a,scale,cx,cy);let q=audit_orbit_xy(b,scale,cx,cy)
+        let dx=(p.x+q.x)*0.5-cx;let dy=(p.y+q.y)*0.5-cy
+        if front || dx*dx+dy*dy>2500.0*scale*scale { c.line(p,q,st) }
+    }
+    if !satellite {return}
+    for i in 0u64..15u64 {
+        let j=14u64-i
+        let q=t-j.to_f32()*0.009
+        if (std.f32.sin(q)>=0.0)!=front { continue }
+        let p=audit_orbit_xy(q,scale,cx,cy)
+        let dx=p.x-cx;let dy=p.y-cy
+        if !front && dx*dx+dy*dy<=2500.0*scale*scale { continue }
+        if j==0u64 { audit_dot(mut c,p.x,p.y,3.5*scale,ui.Color.srgb(255u8,244u8,219u8,0.12)) }
+        audit_dot(mut c,p.x,p.y,if j==0u64 {1.55*scale} else {0.58*scale},ui.Color.srgb(234u8,230u8,218u8,if j==0u64 {1.0} else {0.6*(1.0-j.to_f32()/14.0)}))
+    }
+}
+fn audit_globe(mut c:ui.canvas.Ctx,w:f32,cy:f32,clock:f32,ready:bool,apply:f32,layer:u64) {
+    audit_globe_at(mut c,w,w*0.5,cy,clock,ready,apply,layer,true)
+}
+fn audit_globe_at(mut c:ui.canvas.Ctx,w:f32,cx:f32,cy:f32,clock:f32,ready:bool,apply:f32,layer:u64,satellite:bool) {
+    let breath=if apply>=0.0 && apply<0.78 {let q=std.f32.sin(3.141593*apply/0.78);1.0+0.055*q*q} else {1.0};let scale=w/220.0*breath;let tau=6.283185
+    let R=50.0*scale
+    let a=if ready {1.0+clock/52.0} else {clock/4.35}
+    let phase=if ready {1.48+(a-1.0)*8.0} else {a*1.48}
+    let phase=phase-std.f32.floor(phase)
+    let t=0.17+tau*clock/14.5
+    if layer==0u64 {
+    let seed=391u64
+    for _i in 0u64..60u64 {
+        seed=(seed*16807u64)%2147483647u64;let x=seed.to_f32()/2147483647.0*220.0-110.0
+        seed=(seed*16807u64)%2147483647u64;let y=seed.to_f32()/2147483647.0*143.0-71.0
+        seed=(seed*16807u64)%2147483647u64;let r=seed.to_f32()/2147483647.0
+        if x*x+y*y>=54.0*54.0 { audit_dot(mut c,cx+x*scale,cy+y*scale,(r+0.25)*scale*0.5,ui.Color.srgb(190u8,190u8,180u8,r*0.55)) }
+    }
+    audit_orbit_half(mut c,cx,cy,scale,false,t,satellite)
+    return
+    }
+    if layer<=7u64 {
+    let tilt=-0.30;let ct=std.f32.cos(tilt);let st=std.f32.sin(tilt)
+    for j in (layer-1u64)*5u64..layer*5u64 {
+        let lat=(j.to_f32()-17.0)*3.141593/36.0
+        let cl=std.f32.cos(lat);let sl=std.f32.sin(lat)
+        let n=std.num.max<u64>(8u64,(92.0*cl).to_u64())
+        for k in 0u64..n {
+            let lon=k.to_f32()*tau/n.to_f32()+a*1.02
+            let x=cl*std.f32.sin(lon);let z=cl*std.f32.cos(lon)
+            let yy=sl*std.f32.cos(0.32)-z*std.f32.sin(0.32)
+            let zz=sl*std.f32.sin(0.32)+z*std.f32.cos(0.32)
+            if zz<0.0 { continue }
+            let radius=std.f32.sqrt(x*x+yy*yy)
+            let d=radius-phase*1.95+0.54
+            let beam=if apply>=0.0 && apply<1.6 { let q=radius-std.num.max<f32>(0.0,(apply-0.33)*4.3);1.4*std.f32.exp(-q*q*9.0) } else {std.f32.exp(-d*d*12.0)*(0.95-0.38*radius)*(if ready {0.34} else {1.0})}
+            let light=std.num.clamp<f32>(0.21+0.57*std.num.max<f32>(0.0,-x*0.45-yy*0.65+zz*0.5)+0.38*beam,0.0,1.0)
+            audit_dot(mut c,cx+(x*ct-yy*st)*R,cy+(x*st+yy*ct)*R,(0.4+0.4*light+0.14*beam)*scale,ui.Color.srgb(220u8,217u8,204u8,light))
+        }
+    }
+    return
+    }
+    c.arc(ui.canvas.Pt.new(cx,cy),R,0.0,tau,ui.canvas.StrokeStyle {width:0.55*scale,ink:ui.Color.srgb(140u8,138u8,128u8,0.93)})
+    for k in 0u64..88u64 {
+        let q=k.to_f32()/88.0*tau
+        audit_dot(mut c,cx+54.0*scale*std.f32.cos(q),cy+54.0*scale*std.f32.sin(q),0.35,ui.Color.srgb(85u8,85u8,79u8,0.9))
+    }
+    audit_orbit_half(mut c,cx,cy,scale,true,t,satellite)
+}
+fn audit_box_check(mut c:ui.canvas.Ctx,selected:bool) {
+    let ink=if selected {ui.Color.srgb(222u8,219u8,212u8,1.0)} else {ui.Color.srgb(112u8,109u8,102u8,1.0)}
+    let line=ui.canvas.StrokeStyle {width:1.0,ink,caps:ui.CAP_ROUND}
+    glyph_box(mut c,1.0,1.0,13.0,13.0,line)
+    if selected {
+        for j in 2u64..14u64 { glyph_line(mut c,2.0,j.to_f32(),13.0,j.to_f32(),line) }
+        let black=ui.canvas.StrokeStyle {width:1.4,ink:ui.Color.srgb(0u8,0u8,0u8,1.0),caps:ui.CAP_ROUND}
+        glyph_line(mut c,4.0,7.0,6.6,10.0,black);glyph_line(mut c,6.6,10.0,11.0,4.5,black)
+    }
+}
+fn audit_draw_row(s:State,mut v:ui.View<Msg>,row:AuditRow,i:u64,w:f32) {
+    let ready=audit_ready(s);let chosen=contains_pack(s.auditUi.selected,i)
+    let actionable=row.target!="" && row.kind==.Review && (s.auditUi.step==.None || s.auditUi.applying)
+    let complete=contains_pack(s.auditUi.completed,i)
+    let waiting=s.auditUi.applying && chosen && !complete
+    let visible=i<s.auditStep.to_u64()
+    let r=s.auditUi.reveal
+    let scanning=i==s.auditStep.to_u64() && !r.failed && r.elapsed>=audit_begin(i)
+    let fraction=if scanning {unit((r.elapsed-audit_begin(i)).to_f32()/(audit_end(i)-audit_begin(i)).to_f32())} else {1.0}
+    let age=if visible && r.started && !r.finished {unit((r.elapsed-audit_end(i)).to_f32()/180000000.0)} else {1.0}
+    let fade=v.style(ui.Style {opacity:0.32+0.68*timing(age,0.3,0.55,0.55)})
+    let signal=ui.Color.srgb(255u8,48u8,79u8,1.0)
+    let caret=v.style(ui.Style {bg:.Some(signal),opacity:if r.blink%600000000u64<300000000u64 {1.0} else {0.19}})
+    let foreground=if ready && (!actionable || s.auditUi.done) && !complete {ui.Color.srgb(105u8,102u8,96u8,1.0)} else {ui.Color.srgb(237u8,234u8,228u8,1.0)}
+    let mute=ui.Color.srgb(152u8,147u8,140u8,1.0)
+    let tonal=if row.critical {ui.Color.srgb(255u8,48u8,79u8,1.0)} else {ui.Color.srgb(244u8,196u8,100u8,1.0)}
+    let txt=v.style(ui.Style {color:.Some(foreground),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let idx=v.style(ui.Style {color:.Some(if scanning {signal} else if ready && !actionable {foreground} else {mute}),font:ui.Font.sized(11.0,ui.FACE_MONO)})
+    let colored=v.style(ui.Style {color:.Some(if actionable && !complete && !s.auditUi.done {tonal} else {foreground}),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let normal=v.style(ui.Style {})
+    let hit=v.style(ui.Style {hover_bg:.Some(ui.Color.srgb(21u8,21u8,19u8,1.0))})
+    let value=if complete && s.visualPreview {row.target.clone()} else if complete && i==8u64 {"${s.device.snapshot.routes}"} else if visible {row.value.clone()} else {"▌"}
+    let future=ready && chosen && actionable && !complete && !s.auditUi.done
+    let valueWidth=if scanning {6.0} else {std.text.grapheme_count(value).to_f32()*7.3+3.0}
+    let labelWidth=std.text.grapheme_count(row.title).to_f32()*7.3+3.0
+    let futureWidth=if future {(std.text.grapheme_count(row.target).to_f32()+2.0)*7.3+3.0} else {0.0}
+    let leader=std.num.max<f32>(6.0,w-15.0-14.0-(if future {45.0} else {36.0})-labelWidth-valueWidth-futureWidth)
+    v.row("audit-$i",ui.Box {w:.Fixed(w),h:.Fixed(34.0),align:.Center,gap:9.0,style:if ready && actionable && !s.auditUi.applying && !s.auditUi.done {hit} else {normal}}) { mut v =>
+        if ready && actionable && !s.auditUi.applying && !s.auditUi.done { v.on_click(.AuditToggle { index:i }) }
+        v.canvas("choice",ui.Size {w:15.0,h:15.0}) { mut c,_ =>
+            if complete {
+                let st=ui.canvas.StrokeStyle {width:1.4,ink:foreground,caps:ui.CAP_ROUND}
+                glyph_line(mut c,3.0,7.0,6.0,10.0,st);glyph_line(mut c,6.0,10.0,12.0,4.0,st)
+            } else if waiting {
+                glyph_line(mut c,3.0,7.0,12.0,7.0,ui.canvas.StrokeStyle {width:1.5,ink:mute,caps:ui.CAP_ROUND})
+            } else if ready && actionable && !s.auditUi.done { audit_box_check(mut c,chosen) }
+        }
+        if visible || scanning {
+            v.row("index-slot",ui.Box {w:.Fixed(14.0),align:.Center}) {mut v=>v.text("index","0${i+1u64}",idx)}
+            v.row("label-slot",ui.Box {w:.Fixed(labelWidth),align:.Center}) {mut v=>v.text("label",row.title,txt)}
+            v.canvas("dots",ui.Size {w:leader,h:3.0}) { mut c,_ =>
+                let y=34.0*i.to_f32()-2.0
+                let arrival=0.33+std.f32.sqrt(185.0*185.0+y*y)/320.0
+                let t=s.auditUi.clock-s.auditUi.applyStart-arrival
+                let pos=leader*(0.5+0.5*std.f32.cos(t*3.079))
+                for k in 0u64..(leader/5.0).to_u64() {
+                    let x=2.5+k.to_f32()*5.0
+                    if scanning {
+                        if x<=fraction*leader {glyph_line(mut c,x-0.5,1.5,x+0.5,1.5,ui.canvas.StrokeStyle {width:2.0,ink:ui.Color.srgb(172u8,168u8,158u8,1.0),caps:ui.CAP_ROUND})}
+                        continue
+                    }
+                    let light=if waiting && t>=0.0 {let d=x-pos;std.f32.exp(-d*d/500.0)} else {0.0}
+                    audit_dot(mut c,x,1.5,0.50+light*0.7,ui.Color.mix_srgb(ui.Color.srgb(74u8,71u8,66u8,0.82),ui.Color.srgb(255u8,244u8,213u8,1.0),light))
+                }
+            }
+            if scanning {v.rect("cursor",ui.Box {w:.Fixed(6.0),h:.Fixed(13.0),style:caret})}
+            else {v.row("value-slot",ui.Box {w:.Fixed(valueWidth),justify:.End,align:.Center,style:fade}) {mut v=>v.text("value",value,colored)}}
+            if future { v.row("future-slot",ui.Box {w:.Fixed(futureWidth),align:.Center,justify:.End}) {mut v=>v.text("future","→ ${row.target}",txt)} }
+        }
+    }
+}
+fn audit_diagram_lock(mut c:ui.canvas.Ctx,x:f32,y:f32,scale:f32,closed:bool,ink:ui.Color) {
+    let edge=ui.canvas.StrokeStyle {width:1.45,ink,caps:ui.CAP_ROUND}
+    glyph_box(mut c,(x-10.0)*scale,(y-1.0)*scale,20.0*scale,14.0*scale,edge)
+    c.arc(ui.canvas.Pt.new(x*scale,(y-6.0)*scale),6.0*scale,3.141593,6.283185,edge)
+    glyph_line(mut c,(x-6.0)*scale,(y-6.0)*scale,(x-6.0)*scale,y*scale,edge)
+    glyph_line(mut c,(x+6.0)*scale,(y-6.0)*scale,(x+6.0)*scale,(if closed {y} else {y-5.0})*scale,edge)
+    glyph_line(mut c,x*scale,(y+4.0)*scale,x*scale,(y+9.0)*scale,edge)
+}
+fn audit_diagram_node(mut c:ui.canvas.Ctx,x:f32,y:f32,scale:f32,ink:ui.Color) {
+    c.arc(ui.canvas.Pt.new(x*scale,y*scale),6.5*scale,0.0,6.283185,ui.canvas.StrokeStyle {width:1.0,ink})
+    audit_dot(mut c,x*scale,y*scale,2.4*scale,ink)
+}
+fn audit_figure(mut c:ui.canvas.Ctx,w:f32,h:f32,i:u64,clock:f32,critical:bool,layer:u64) {
+    let scale=w/312.0
+    let mono=ui.Color.srgb(225u8,221u8,210u8,0.82)
+    let dim=ui.Color.srgb(81u8,79u8,74u8,0.95)
+    let tone=if critical {ui.Color.srgb(255u8,48u8,79u8,1.0)} else {ui.Color.srgb(244u8,196u8,100u8,1.0)}
+    let whiteLine=ui.canvas.StrokeStyle {width:0.88,ink:mono,caps:ui.CAP_ROUND}
+    let faint=ui.canvas.StrokeStyle {width:0.9,ink:dim,caps:ui.CAP_ROUND}
+    let colored=ui.canvas.StrokeStyle {width:1.0,ink:tone,caps:ui.CAP_ROUND}
+    if i==8u64 {
+        for k in layer*29u64..(layer+1u64)*29u64 {
+            let yy=(14.0+k.to_f32()*2.7)*scale;let j=k*41u64/58u64;let end=(38.0+j.to_f32()*2.7)*scale
+            let merge=k>0u64 && j==(k-1u64)*41u64/58u64
+            let st=ui.canvas.StrokeStyle {width:0.68,ink:if merge {tone} else {ui.Color.srgb(180u8,177u8,169u8,0.54)},caps:ui.CAP_ROUND}
+            glyph_line(mut c,9.0*scale,yy,54.0*scale,yy,st)
+            let p0=ui.canvas.Pt.new(54.0*scale,yy);let p1=ui.canvas.Pt.new(132.0*scale,yy);let p2=ui.canvas.Pt.new(165.0*scale,end);let p3=ui.canvas.Pt.new(249.0*scale,end)
+            c.cubic_bezier(p0,p1,p2,p3,st)
+            glyph_line(mut c,249.0*scale,end,304.0*scale,end,st)
+            let t=clock/2.2+k.to_f32()*0.277;let f=t-std.f32.floor(t)
+            c.cubic_bezier(p0,p1,p2,p3,ui.canvas.StrokeStyle {width:1.12,ink:if merge {tone} else {mono},s0:f,s1:std.num.min<f32>(1.0,f+0.065),caps:ui.CAP_ROUND})
+            audit_dot(mut c,6.0*scale,yy,0.92,if merge {tone} else {mono});audit_dot(mut c,307.0*scale,end,0.88,mono)
+        }
+    } else {
+        if layer>0u64 {return}
+        if i==4u64 {
+            for k in 0u64..3u64 {
+                let y=38.0+k.to_f32()*52.0
+                glyph_line(mut c,37.0*scale,y*scale,279.0*scale,y*scale,faint)
+                audit_diagram_node(mut c,37.0,y,scale,mono);audit_diagram_node(mut c,279.0,y,scale,mono)
+                audit_diagram_lock(mut c,96.0,y-1.0,scale,k==0u64,if k==0u64 {mono} else {tone})
+                audit_diagram_lock(mut c,217.0,y-1.0,scale,true,mono)
+                glyph_arrow(mut c,145.0*scale,y*scale,20.0*scale,whiteLine)
+                let t=clock/2.2+k.to_f32()*0.19;let f=t-std.f32.floor(t)
+                audit_dot(mut c,(37.0+242.0*f)*scale,y*scale,1.1,tone)
+            }
+        } else if i==6u64 {
+            let cx=154.0*scale
+            c.cubic_bezier(ui.canvas.Pt.new(18.0*scale,94.0*scale),ui.canvas.Pt.new(69.0*scale,94.0*scale),ui.canvas.Pt.new(64.0*scale,48.0*scale),ui.canvas.Pt.new(135.0*scale,48.0*scale),faint)
+            c.cubic_bezier(ui.canvas.Pt.new(176.0*scale,48.0*scale),ui.canvas.Pt.new(250.0*scale,48.0*scale),ui.canvas.Pt.new(242.0*scale,94.0*scale),ui.canvas.Pt.new(294.0*scale,94.0*scale),faint)
+            glyph_line(mut c,(cx/scale-8.0)*scale,40.0*scale,(cx/scale+8.0)*scale,56.0*scale,colored)
+            glyph_line(mut c,(cx/scale+8.0)*scale,40.0*scale,(cx/scale-8.0)*scale,56.0*scale,colored)
+            c.cubic_bezier(ui.canvas.Pt.new(18.0*scale,94.0*scale),ui.canvas.Pt.new(69.0*scale,94.0*scale),ui.canvas.Pt.new(64.0*scale,139.0*scale),ui.canvas.Pt.new(148.0*scale,139.0*scale),colored)
+            let dashed=ui.canvas.StrokeStyle {width:1.0,ink:dim,dash_period:6.0,dash_duty:0.42}
+            c.cubic_bezier(ui.canvas.Pt.new(165.0*scale,139.0*scale),ui.canvas.Pt.new(250.0*scale,139.0*scale),ui.canvas.Pt.new(242.0*scale,94.0*scale),ui.canvas.Pt.new(294.0*scale,94.0*scale),dashed)
+            glyph_line(mut c,151.0*scale,125.0*scale,151.0*scale,153.0*scale,colored)
+            glyph_line(mut c,159.0*scale,125.0*scale,159.0*scale,153.0*scale,colored)
+            audit_diagram_node(mut c,18.0,94.0,scale,mono);audit_diagram_node(mut c,294.0,94.0,scale,mono)
+        } else if i==2u64 {
+            let dash=ui.canvas.StrokeStyle {width:1.0,ink:dim,dash_period:6.0,dash_duty:0.33}
+            glyph_line(mut c,52.0*scale,56.0*scale,262.0*scale,56.0*scale,dash)
+            glyph_line(mut c,52.0*scale,116.0*scale,262.0*scale,116.0*scale,dash)
+            for k in 0u64..5u64 {
+                let y=(66.0+10.0*k.to_f32())*scale
+                let st=if k==4u64 {colored} else {whiteLine}
+                c.cubic_bezier(ui.canvas.Pt.new(14.0*scale,86.0*scale),ui.canvas.Pt.new(52.0*scale,86.0*scale),ui.canvas.Pt.new(48.0*scale,y),ui.canvas.Pt.new(87.0*scale,y),st)
+                glyph_line(mut c,87.0*scale,y,228.0*scale,y,st)
+                c.quad_bezier(ui.canvas.Pt.new(228.0*scale,y),ui.canvas.Pt.new(265.0*scale,y),ui.canvas.Pt.new(297.0*scale,86.0*scale),st)
+                let t=clock/2.2+k.to_f32()*0.18;let f=t-std.f32.floor(t)
+                audit_dot(mut c,(87.0+141.0*f)*scale,y,1.3,if k==4u64 {tone} else {mono})
+            }
+            let bypass=ui.canvas.StrokeStyle {width:1.0,ink:tone,dash_period:8.0,dash_duty:0.38}
+            c.cubic_bezier(ui.canvas.Pt.new(14.0*scale,86.0*scale),ui.canvas.Pt.new(56.0*scale,86.0*scale),ui.canvas.Pt.new(52.0*scale,151.0*scale),ui.canvas.Pt.new(99.0*scale,151.0*scale),bypass)
+            glyph_line(mut c,99.0*scale,151.0*scale,215.0*scale,151.0*scale,bypass)
+            c.cubic_bezier(ui.canvas.Pt.new(215.0*scale,151.0*scale),ui.canvas.Pt.new(260.0*scale,151.0*scale),ui.canvas.Pt.new(258.0*scale,86.0*scale),ui.canvas.Pt.new(297.0*scale,86.0*scale),bypass)
+            audit_diagram_node(mut c,14.0,86.0,scale,mono);audit_diagram_node(mut c,297.0,86.0,scale,mono)
+        } else {
+            for k in 0u64..5u64 {
+                let yy=(26.0+k.to_f32()*32.0)*scale
+                let col=if k>=2u64 {tone} else {mono}
+                let st=ui.canvas.StrokeStyle {width:0.9,ink:col,caps:ui.CAP_ROUND}
+                c.cubic_bezier(ui.canvas.Pt.new(22.0*scale,90.0*scale),ui.canvas.Pt.new(86.0*scale,90.0*scale),ui.canvas.Pt.new(104.0*scale,yy),ui.canvas.Pt.new(146.0*scale,yy),st)
+                glyph_line(mut c,146.0*scale,yy,264.0*scale,yy,st)
+                audit_diagram_node(mut c,264.0,26.0+k.to_f32()*32.0,scale,col)
+                if k>=2u64 {c.arc(ui.canvas.Pt.new(264.0*scale,yy),12.0*scale,0.0,6.283185,ui.canvas.StrokeStyle {width:0.6,ink:col,dash_period:5.0,dash_duty:0.40})}
+                let t=clock*0.6+k.to_f32()*0.17;let f=t-std.f32.floor(t)
+                audit_dot(mut c,(146.0+118.0*f)*scale,yy,1.7,col)
+            }
+            audit_diagram_node(mut c,22.0,90.0,scale,mono)
+        }
+    }
+}
+fn audit_wave(mut c:ui.canvas.Ctx,w:f32,h:f32,cx:f32,cy:f32,t:f32,layer:u64) {
+    let radius=(t-0.33)*320.0
+    if radius<=0.0 || radius>=410.0 {return}
+    let energy=std.num.min<f32>(1.0,radius/48.0)*(1.0-radius/410.0)
+    for k in layer*6u64..(layer+1u64)*6u64 {
+        let offset=(k.to_f32()-8.5)*4.0
+        let r=std.num.max<f32>(1.0,radius+offset)
+        let opacity=energy*(0.012*std.f32.exp(-offset*offset/1000.0)+0.006*std.f32.exp(-offset*offset/185.0))
+        for j in 0u64..36u64 {
+            let a=j.to_f32()/36.0*6.283185;let b=(j+1u64).to_f32()/36.0*6.283185
+            let x=cx+r*std.f32.cos((a+b)*0.5);let y=cy+r*std.f32.sin((a+b)*0.5)
+            let fade=std.num.clamp<f32>(std.num.min<f32>(std.num.min<f32>(x,w-x)/100.0,std.num.min<f32>(y,h-y)/58.0),0.0,1.0)
+            if fade>0.0 {c.arc(ui.canvas.Pt.new(cx,cy),r,a,b,ui.canvas.StrokeStyle {width:7.5,ink:ui.Color.srgb(250u8,238u8,210u8,opacity*fade)})}
+        }
+    }
+}
+fn draw_audit(s:State,mut v:ui.View<Msg>) {
+    let rows=presented_audit_rows(s);let ready=audit_ready(s)
+    let red=ui.Color.srgb(255u8,48u8,79u8,1.0);let dim=ui.Color.srgb(152u8,147u8,140u8,1.0)
+    let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
+    let mono=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let chapter=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+    let title=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(30.0,ui.FACE_SEMIBOLD)})
+    let subtitle=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(14.0,ui.FACE_MONO)})
+    let label=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(19.0,ui.FACE_SEMIBOLD)})
+    let detail=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(22.0,ui.FACE_SEMIBOLD)})
+    let number=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(35.0,ui.FACE_SEMIBOLD)})
+    let rule=v.style(ui.Style {bg:.Some(ui.Color.srgb(81u8,77u8,72u8,1.0))})
+    let width=std.num.min<f32>(v.width()-64.0,776.0);let left=width*0.55;let right=width-left-20.0
+    let hover=audit_hover(s,mut v)
+    v.stack("audit-surface",ui.Box {w:.Fixed(width),h:.Fill}) { mut v=>
+    v.row("audit-columns",ui.Box {w:.Fixed(width),h:.Fill,gap:20.0}) { mut v =>
+        v.col("checks",ui.Box {w:.Fixed(left),h:.Fill,gap:0.0}) { mut v =>
+            v.col("hero",ui.Box {h:.Fixed(105.0),gap:8.0}) { mut v =>
+                v.row("breadcrumb",ui.Box {h:.Fixed(18.0),align:.Center}) {mut v=>if !s.auditUi.applying {v.on_click(.Back)};v.text("section","02 / 03 · ПОДКЛЮЧЕНИЕ",chapter)}
+                v.text("headline","Оптимизировать VPN",title)
+                v.text("subtitle",if s.auditUi.reveal.failed {"Не удалось прочитать настройки"} else if !s.visualPreview && s.auditUi.step!=.None {apply_caption(s.auditUi)} else if s.auditUi.applying {"Применение настроек · демонстрация"} else if s.auditUi.done {"Готово · демонстрация"} else if ready {"Проверка завершена"} else {"Диагностика конфигурации · только чтение"},subtitle)
+            }
+            let counter=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO),opacity:0.64+0.36*std.f32.cos(s.auditUi.clock*3.14159265)})
+            v.row("section",ui.Box {h:.Fixed(31.0),align:.Center,gap:9.0}) { mut v =>
+                v.text("label",if s.auditUi.applying {"ПРИМЕНЕНИЕ / VPN"} else if s.auditUi.done {"РЕЗУЛЬТАТ / VPN"} else {"ДИАГНОСТИКА / VPN"},if ready {mono} else {chapter})
+                v.space()
+                let possible=0u64
+                for r in rows { if r.kind==.Review && r.target!="" {possible=possible+1u64} }
+                if !s.auditUi.applying {v.on_click(.AuditRepeat);v.describe_click_label("Повторить проверку")}
+                v.text("counter",if s.auditUi.reveal.failed {"Повторить ↻"} else if !s.visualPreview && s.auditUi.step!=.None {"${s.auditUi.confirmed} / ${s.auditUi.total}"} else if s.auditUi.done {"${s.auditUi.completed.len()} / $possible"} else if s.auditUi.applying {"${s.auditUi.completed.len()} / ${s.auditUi.selected.len()}"} else if ready {"Выбрано ${s.auditUi.selected.len()} из $possible"} else {"0${s.auditStep} / 09"},if ready {mono} else {counter})
+                v.canvas("indicator",ui.Size {w:6.0,h:6.0}) {mut c,_=>audit_dot(mut c,3.0,3.0,2.5,if ready {dim} else {red})}
+            }
+            v.rect("rule",ui.Box {h:.Fixed(1.0),style:rule})
+            v.col("log",ui.Box {h:.Fixed(306.0),gap:0.0}) { mut v =>
+                for i in 0u64..rows.len() { audit_draw_row(s,mut v,rows[i],i,left) }
+            }
+        }
+        v.stack("right",ui.Box {w:.Fixed(right),h:.Fill}) { mut v =>
+            if s.flight.active {v.space()} else if hover is .Some(i) && i<rows.len() {
+                let row=rows[i]
+                v.col("detail",ui.Box {w:.Fixed(right),h:.Fill,justify:.Center,gap:12.0,pad:ui.Insets.xy(12.0,0.0)}) {mut v=>
+                    v.text("type",if row.critical {"КРИТИЧНО"} else {"ОПТИМИЗАЦИЯ"},if row.critical {chapter} else {mono})
+                    v.text("name",row.title,detail)
+                    v.stack("figure",ui.Box {w:.Fixed(right-24.0),h:.Fixed(180.0)}) {mut v=>
+                        for layer in 0u64..2u64 { v.canvas("figure-$layer",ui.Size {w:right-24.0,h:180.0}) {mut c,_=>audit_figure(mut c,right-24.0,180.0,i,s.auditUi.clock,row.critical,layer)} }
+                    }
+                    v.row("score",ui.Box {h:.Fixed(53.0),align:.Center,gap:12.0}) {mut v=>
+                        v.col("before",ui.Box {gap:4.0}) {mut v=>v.text("caption","Сейчас",mono);v.text("value",row.value,number)}
+                        v.text("arrow","→",detail)
+                        v.col("after",ui.Box {gap:4.0}) {mut v=>v.text("caption",if row.kind==.Info {"Оценка"} else {"После"},mono);v.text("value",row.target,number)}
+                    }
+                    v.rect("divider",ui.Box {h:.Fixed(1.0),style:rule})
+                    v.text_box("explanation",row.note,.Fill,.Hug,mono)
+                }
+            } else {
+                let shift=v.spring("planet-lift",if ready {1.0} else {0.0},motion.Token {enter:motion.Spring {duration:0.85,bounce:0.0},exit:motion.Spring {duration:0.40,bounce:0.0}})
+                let cy=219.0-63.0*shift
+                v.stack("orb",ui.Box {w:.Fixed(right),h:.Fixed(398.0)}) {mut v=>
+                    for layer in 0u64..9u64 {
+                        v.canvas("layer-$layer",ui.Size {w:right,h:398.0}) {mut c,_=>audit_globe(mut c,right,cy,s.auditUi.clock,ready,if s.auditUi.applying {s.auditUi.clock-s.auditUi.applyStart} else {-1.0},layer)}
+                    }
+                }
+                if ready {
+                    v.col("caption",ui.Box {w:.Fixed(right),h:.Fixed(432.0),gap:7.0}) {mut v=>
+                        v.rect("clear",ui.Box {h:.Fixed(285.0)})
+                        v.row("main",ui.Box {h:.Fixed(26.0),justify:.Center,align:.Center}) {mut v=>v.text("title",if !s.visualPreview && s.auditUi.step!=.None && !s.auditUi.applying && !s.auditUi.done {"Проверка остановлена"} else if s.auditUi.done {"Готово"} else if s.auditUi.applying {"Применяем изменения"} else if s.auditUi.selected.len()>0u64 {"Рекомендуем оптимизацию"} else {"Проверка завершена"},label)}
+                        v.row("note",ui.Box {h:.Fixed(32.0),justify:.Center,align:.Center}) {mut v=>
+                            v.text("description",if !s.visualPreview && s.auditUi.step!=.None {if s.auditUi.done && contains_pack(s.auditUi.completed,8u64) {"Сохранено на роутере"} else {apply_detail(s.auditUi)}} else if s.auditUi.done {let possible=0u64;for row in rows {if row.target!="" {possible=possible+1u64}};"Применено ${s.auditUi.completed.len()} из $possible · демо"} else if s.auditUi.applying {"Ожидаем подтверждения · демо"} else if s.visualPreview {"1 блокер · 1 критичное замечание"} else if s.auditUi.selected.len()>0u64 {if contains_pack(s.auditUi.selected,8u64) {"С сохранением на роутере"} else if live_selection(s) {"Без сохранения при перезагрузке"} else {"Отметьте маршруты DNS"}} else {"Подтверждённых исправлений нет"},mono)
+                        }
+                    }
+                }
+            }
+        }
+    }
+        if s.auditUi.applying {
+            for layer in 0u64..3u64 {v.canvas("breath-wave-$layer",ui.Size {w:width,h:445.0}) {mut c,_=>audit_wave(mut c,width,445.0,left+20.0+right*0.5,156.0,s.auditUi.clock-s.auditUi.applyStart,layer)}}
+        }
+    }
+
+}
+
+test "audit preview plans, toggles, applies only selected fixture rows, never enables live apply" {
+    let s=State { stage:.Optimize,visualPreview:true,auditStep:9u8 }
+    audit_seed(mut s)
+    assert s.auditUi.selected.len()==5u64
+    audit_toggle(mut s,8u64);assert s.auditUi.selected.len()==4u64
+    audit_toggle(mut s,0u64);assert s.auditUi.selected.len()==4u64
+    audit_apply_preview(mut s);assert s.auditUi.applying
+    audit_tick(mut s,1000000000u64);audit_tick(mut s,3500000000u64)
+    assert s.auditUi.completed.len()<4u64 && s.auditUi.applying
+    audit_tick(mut s,7000000000u64)
+    assert s.auditUi.done && s.auditUi.completed.len()==4u64 && !contains_pack(s.auditUi.completed,8u64)
+    let live=State { stage:.Optimize,visualPreview:false,auditStep:9u8,auditUi:AuditUI {selected:[8u64]} }
+    audit_apply_preview(mut live);assert !live.auditUi.applying && !live.auditUi.done
+}
+
+test "planet canvas partition never drops strokes" {
+    for layer in 0u64..9u64 {
+        let c=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:329.0,h:398.0},0u64)
+        audit_globe(mut c,329.0,156.0,8.0,true,-1.0,layer)
+        assert c.dropped()==0u64
+    }
+}
+
+test "ready audit row hit targets match visual positions and hover opens detail" {
+    let s=State { stage:.Optimize,visualPreview:true,auditStep:9u8 }
+    audit_seed(mut s)
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let r=scene.rect_of(audit_row_id(8u64)) ?? ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    assert r.w>420.0 && r.h==34.0 && r.y+r.h<525.0
+    let tape=ui.Tape {steps:[.Move {x:r.x+55.0,y:r.y+17.0}]}
+    let _=tape.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{mut state,move msg,move cmds=>preview_reduce(mut state,move msg,move cmds)})
+    let panel=ui.Id.root().child("window-frame").child("root").child("body").child("network").child("audit-surface").child("audit-columns").child("right")
+    assert scene.rect_of(panel.child("detail")) is .Some(_)
+}
+
+fn live_selection(s:State) -> bool {
+    if s.visualPreview || s.auditSerial==0u64 || s.device.authPhase!=.Verified || s.device.identity==.Unverified ||
+        !s.device.snapshot.proof.eligible || s.auditUi.step!=.None {return false}
+    if contains_pack(s.auditUi.selected,8u64) {return s.auditUi.selected.len()==1u64 && s.device.snapshot.proof.fold.plan.add.len()>0u64}
+    let dns=contains_pack(s.auditUi.selected,1u64)
+    let routes=contains_pack(s.auditUi.selected,2u64)
+    for i in s.auditUi.selected {if i!=1u64 && i!=2u64 {return false}}
+    (routes || dns) && (!dns || routes || s.device.snapshot.proof.via==31u64)
+}
+fn apply_caption(a:AuditUI) -> str {
+    match a.step {
+        .Checking => "Проверяем план и резервную копию"
+        .Writing => "Проверяем ответ роутера"
+        .Undoing => "Возвращаем прежние настройки"
+        .Applied => "Изменения подтверждены роутером"
+        .Restored => "Исходное состояние подтверждено"
+        .Changed => "Данные изменились · повторите проверку"
+        .ProbeFailed => "Не подтверждена связь через VPN"
+        .BackupFailed => "Не удалось создать резервную копию"
+        .Attention => "Проверьте настройки вручную"
+        .None => ""
+    }
+}
+fn apply_detail(a:AuditUI) -> str {
+    match a.step {
+        .Writing | .Undoing => "Проверено операций · ${a.confirmed} из ${a.total}"
+        .Applied => "Без сохранения при перезагрузке"
+        .Attention => "Копия в ~/.cascade-rollback-*.txt"
+        .Restored => "Изменения не применены"
+        .Checking => "Повторная диагностика"
+        _ => "Записи не выполнялись"
+    }
+}

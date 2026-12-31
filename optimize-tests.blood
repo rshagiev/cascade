@@ -1,0 +1,128 @@
+namespace cascade
+
+// Local shell is a test peer only. Unknown commands kill the fixture,
+// including broad deletes, save and commands for an unchecked row.
+@target(os: "macos")
+test "optimization session readback rollback drift rejection EOF boundary and idempotence" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        for mode in ["ok","reject","lost","health","drift","undo","backup","routes","silent","race","probe","postprobe"] {
+            let script="mode=$mode; true\nr=0; d=0; k=0\nwhile read -r cmd; do\ncase \"$$cmd\" in\n'tools ping one.one.one.one count 1 source Wireguard1')\n if [ \"$$mode\" = probe ] || { [ \"$$mode\" = postprobe ] && [ $$d = 1 ]; }; then echo '% failed'; else\n echo '96 bytes from 1.1.1.1: icmp_req=1, ttl=110, time=30 ms.'\n echo '1 packets transmitted, 1 packets received, 0% packet loss,'\n fi;;\n'show version') echo 'release: 5.2'; echo 'components: base,wireguard'; echo 'device: Alpha';;\n'show interface') echo 'id: Wireguard1'; echo ' type: Wireguard'; echo ' state: up';;\n'show components status') echo 'state: idle';;\n'show running-config')\n k=$$((k+1))\n echo '! $$$$$$ Model: Alpha'; echo '! $$$$$$ Version: 5.2'\n echo 'interface Wireguard1'\n if [ \"$$mode\" = drift ] && [ $$k -gt 1 ]; then echo '    ip global 23'; fi\n if [ \"$$mode\" = race ] && [ $$r = 1 ]; then echo 'ip policy Policy1'; fi\n for ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1; do echo \"ip name-server $$ip\"; echo \"ip route $$ip Wireguard1 auto\"; done\n [ $$r = 1 ] && echo 'ip route 9.9.9.9 Wireguard1 auto'\n [ $$d = 1 ] && echo 'ip name-server 9.9.9.9'\n echo '!';;\n'show ip name-server')\n echo 'server:'\n for ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1; do echo \" address: $$ip\"; done\n [ $$d = 1 ] && [ \"$$mode\" != health ] && echo ' address: 9.9.9.9';;\n'show ip route')\n echo '0.0.0.0/0 192.0.2.1 ISP U 10'\n for ip in 8.8.8.8 8.8.4.4 1.1.1.1 1.0.0.1; do echo \"$$ip/32 0.0.0.0 Wireguard1 UH 20\"; done\n [ $$r = 1 ] && echo '9.9.9.9/32 0.0.0.0 Wireguard1 UH 20';;\n'show ipv6 route') echo 'route6:';;\n'ip route 9.9.9.9 Wireguard1 auto')\n [ $$r = 0 ] && [ $$k = 3 ] || exit 8\n [ \"$$mode\" = lost ] && exit 9\n [ \"$$mode\" != silent ] && r=1\n echo 'Network::RoutingTable: Added static route: 9.9.9.9/32 via Wireguard1.';;\n'ip name-server 9.9.9.9')\n [ $$r = 1 ] && [ $$d = 0 ] && [ \"$$mode\" != routes ] || exit 10\n case $$mode in reject|undo) echo '% rejected';; *) d=1; echo 'Dns::InterfaceSpecific: Name server added.';; esac;;\n'no ip name-server 9.9.9.9') [ $$d = 1 ] || exit 11; d=0;;\n'no ip route 9.9.9.9 Wireguard1') [ $$d = 0 ] || exit 12; if [ \"$$mode\" = undo ]; then echo '% rejected'; else r=0; fi;;\n*) exit 7;;\nesac\nprintf '(config)> '\ndone"
+            let term=fixture_session(script)?
+            let replies=std.sync.Channel.new<AuthResult>(0u64)
+            let controls=std.sync.Channel.new<AuthControl>(0u64)
+            let s=Snapshot {}
+            assert refresh_audit(mut term,mut s,7u64,controls)==.None
+            assert safe_scan(s)
+            assert repair_plan(s,true,true).len()==2u64
+            assert repair_plan(s,true,false).len()==0u64
+            assert repair_plan(s,false,true).len()==1u64
+            let c=AuthControl {id:7u64,accept:true,apply:true,auditSerial:1u64,dns:mode!="routes",routes:true}
+            let result=execute_repairs(mut term,mut s,c,.Remembered,replies,controls,if mode=="backup" {""} else {dir.path()})
+            rci_close(move term)
+            std.sync.Channel.release(move replies)
+            std.sync.Channel.release(move controls)
+            if mode=="ok" {
+                assert result.step==.Applied && result.confirmed==2u64
+                assert s.proof.via==31u64 && resolver_bits(s.auditConfig)==31u64 && repair_plan(s,true,true).len()==0u64
+            } else if mode=="routes" {
+                assert result.step==.Applied && result.confirmed==1u64 && resolver_bits(s.auditConfig)==15u64
+                assert repair_plan(s,true,false).len()==1u64
+            } else if mode=="probe" {assert result.step==.ProbeFailed}
+            else if mode=="backup" {assert result.step==.BackupFailed}
+            else if mode=="drift" {assert result.step==.Changed}
+            else if mode=="lost" {assert result.phase==.Failed && result.step==.Attention}
+            else if mode=="undo" || mode=="race" {assert result.step==.Attention && result.phase==.Verified}
+            else {assert result.step==.Restored && s.proof.via==15u64 && resolver_bits(s.auditConfig)==15u64}
+        }
+    }
+}
+
+test "optimization command vocabulary and protected scope" {
+    let op=Repair {kind:.HostRoute,index:4u64}
+    assert repair_line(op,"Wireguard1",false)=="ip route 9.9.9.9 Wireguard1 auto"
+    assert repair_line(op,"Wireguard1",true)=="no ip route 9.9.9.9 Wireguard1"
+    assert repair_line(op,"Wireguard1\rnext",false)==""
+    assert repair_line(Repair {kind:.Resolver,index:5u64},"Wireguard1",false)==""
+    let p=Proof {}
+    protect_line(mut p,"ip name-server 9.9.9.9 on ISP")
+    assert p.blocked
+    let a=AuditConfig {}
+    audit_config_line(mut a,"ip name-server 8.8.8.8")
+    audit_config_line(mut a,"ip name-server 8.8.8.8")
+    assert a.ambiguous
+    runtime_proof(mut p,.AuditDefault,"9.9.9.0/24 0.0.0.0 ISP U 20","Wireguard1")
+    assert p.conflict==16u64
+}
+
+test "optimization live click consumes one selection and stale replies cannot finish it" {
+    let requests = std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results = std.sync.Channel.new<DiscoveryResult>(0u64)
+    let jobs = std.sync.Channel.new<ProfileJob>(4u64)
+    let returns = std.sync.Channel.new<ProfileJob>(0u64)
+    let authjobs = std.sync.Channel.new<AuthJob>(1u64)
+    let authresults = std.sync.Channel.new<AuthResult>(0u64)
+    let authcontrols = std.sync.Channel.new<AuthControl>(0u64)
+    let s = State { stage: .Router, device: Device { identity: .Remembered, snapshot: Snapshot { routeState: .Counted, inventory: Inventory { records: 1u64, typed: 1u64 }, model: "Test device", version: "4", interfaces: 1u64, update: .Idle, availability: .Unknown }, authPhase: .Verified, authRequest: 7u64, routerName: "Test device", routerAddress: "192.0.2.1", access: .Active }, diagnosticStep: 7u8 }
+    s.stage=.Optimize;s.auditStep=9u8;s.auditSerial=3u64
+    s.device.snapshot.proof.eligible=true
+    s.auditUi.selected=[1u64]
+    assert !can_continue(s)
+    s.auditUi.selected=[8u64]
+    assert !can_continue(s)
+    s.auditUi.selected=[2u64]
+    assert can_continue(s)
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let action=ui.Id.root().child("window-frame").child("root").child("body").child("footer").child("action")
+    let tape=ui.Tape {steps:[.Activate {id:action}]}
+    let _=tape.run_with(mut scene,mut s,mut shell,ui.OutlineText {},draw,{mut state,move msg,move cmds=>
+        on(mut state,move msg,move cmds,requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    })
+    assert s.auditUi.applying
+    for event in [Msg.AuditApply,Msg.AuditRepeat,Msg.Back] {
+        let _=on(mut s,event.clone(),ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    }
+    assert authcontrols.try_recv() is .Ok(AuthControl {apply:true,routes:true,dns:false,auditSerial:3u64,id:7u64,..})
+    assert authcontrols.try_recv() is .Err(_)
+    assert s.stage==.Optimize && s.auditUi.applying && !can_continue(s)
+    let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,step:.Applied,auditSerial:2u64})
+    let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,step:.Writing,auditSerial:3u64,total:3u64,confirmed:1u64})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    audit_tick(mut s,100000000000u64)
+    assert s.auditUi.applying && !s.auditUi.done && s.auditUi.confirmed==1u64 && s.device.snapshot.version=="4"
+    let _=authresults.try_send(AuthResult {id:7u64,phase:.Verified,identity:.Remembered,step:.Applied,auditSerial:3u64,total:3u64,confirmed:3u64,snapshot:Snapshot {routes:5u64}})
+    let _=on(mut s,.AuthPoll {id:7u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,authresults,authcontrols)
+    assert s.auditUi.done && !s.auditUi.applying && s.device.snapshot.routes==5u64 && !can_continue(s)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move authresults)
+    std.sync.Channel.release(move authcontrols)
+}
+test "a DNS host route beats a broader same-tunnel prefix in either order" {
+    let s=Snapshot {inventory:Inventory {records:1u64,typed:1u64,targets:["Wireguard1"]}}
+    let net=RouteRecord {range:address_range("8.8.8.0/24") ?? AddressRange {first:0u64,last:0u64},target:"wireguard1",mode:.Auto}
+    let host=RouteRecord {range:address_range("8.8.8.8/32") ?? AddressRange {first:0u64,last:0u64},target:"wireguard1",mode:.Auto}
+    s.routeRecords=[net.clone()]
+    assert host_bits(s) is .None
+    for reverse in [true,false] {
+        s.routeRecords=if reverse {[host.clone(),net.clone()]} else {[net.clone(),host.clone()]}
+        assert (host_bits(s) ?? 0u64)==1u64
+        let p=Proof {}
+        let a="8.8.8.0/24 0.0.0.0 Wireguard1 U 20"
+        let b="8.8.8.8/32 0.0.0.0 Wireguard1 UH 20"
+        runtime_proof(mut p,.AuditDefault,if reverse {"$a\n$b"} else {"$b\n$a"},"Wireguard1")
+        assert p.cover==1u64 && p.via==1u64 && p.conflict==0u64
+        runtime_proof(mut p,.AuditDefault,b,"Wireguard1")
+        assert p.conflict==1u64
+    }
+    s.routeRecords=[host.clone(),host.clone()]
+    assert host_bits(s) is .None
+    net.target="other";s.routeRecords=[host.clone(),net.clone()]
+    assert host_bits(s) is .None
+}

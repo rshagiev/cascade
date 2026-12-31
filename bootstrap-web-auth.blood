@@ -1,0 +1,82 @@
+namespace cascade
+
+// Wire format of the panel, no password in JSON. Only the server-advertised
+// protocol may be used. Only an empty pre-proof challenge can restart negotiation.
+@derive(std.Json) struct NdwChallenge {salt:str,nonce:str,iter:u32,memcost:u32}
+@derive(std.Json) struct NdwSignature {signature:str}
+fn web_password(secret:[u8]) -> bool {
+    if secret.len()==0u64 || secret.len()>1024u64 {return false}
+    for b in secret {if b<32u8 || b==127u8 {return false}}
+    true
+}
+fn web_login_name(user:str) -> bool {
+    if user=="" || user.len()>128u64 {return false}
+    for b in std.bytes.of_str(user) {
+        if !(b>=48u8 && b<=57u8 || b>=65u8 && b<=90u8 || b>=97u8 && b<=122u8 || b==45u8 || b==95u8 || b==46u8 || b==64u8) {return false}
+    }
+    true
+}
+fn ndw2_response(user:str,realm:str,challenge:str,secret:[u8]) -> str {
+    if !web_login_name(user) || !web_password(secret) || realm=="" || challenge.len()!=32u64 {return ""}
+    let buf=std.bytes.Bytes.new()
+    defer buf.truncate_zeroize(0u64)
+    buf.push_str("$user:$realm:");buf.push_bytes(secret)
+    let digest=std.enc.hex_str(std.crypto.md5(buf.view_of()))
+    defer std.text.zeroize(mut digest)
+    buf.truncate_zeroize(0u64)
+    buf.push_str(challenge);buf.push_str(digest)
+    std.enc.hex_str(std.crypto.sha256(buf.view_of()))
+}
+// HMAC with SHA3-512's 72-byte rate. This protocol only uses 64-byte keys.
+fn ndw_mac(key:[u8],message:str) -> Vec<u8> {
+    if key.len()!=64u64 {return []}
+    let inner=std.bytes.Bytes.new();let outer=std.bytes.Bytes.new()
+    defer inner.truncate_zeroize(0u64)
+    defer outer.truncate_zeroize(0u64)
+    for i in 0u64..72u64 {
+        let b=if i<64u64 {key[i]} else {0u8}
+        inner.push_byte(b ^ 54u8);outer.push_byte(b ^ 92u8)
+    }
+    inner.push_str(message)
+    outer.push_bytes(std.crypto.sha3_512(inner.view_of()))
+    let mac=Vec.new<u8>()
+    mac.push_bytes(std.crypto.sha3_512(outer.view_of()))
+    move mac
+}
+fn ndw_ascii(raw:str) -> bool {
+    if raw=="" || raw.len()>512u64 {return false}
+    for b in std.bytes.of_str(raw) {
+        if !(b>=48u8 && b<=57u8 || b>=65u8 && b<=90u8 || b>=97u8 && b<=122u8 ||
+            b==43u8 || b==47u8 || b==61u8 || b==45u8 || b==95u8) {return false}
+    }
+    true
+}
+fn ndw4_proof(user:str,nonce:str,c:NdwChallenge,password:[u8],signature:str) -> str {
+    if !web_login_name(user) || !web_password(password) || !ndw_ascii(c.nonce) || nonce.len()!=24u64 ||
+        !std.text.starts_with(c.nonce,nonce) || c.nonce.len()<=nonce.len() ||
+        c.iter!=2u32 || c.memcost!=8u32 || c.salt.len()!=24u64 || !ndw_ascii(c.salt) {return ""}
+    let salt=std.enc.base64_decode_vec(std.bytes.of_str(c.salt).view_of(),.Standard) ?? return ""
+    if salt.len()!=16u64 {return ""}
+    let key=std.crypto.argon2id(password,salt.view_of(),c.memcost,c.iter,1u32,64u64) ?? return ""
+    defer key.zeroize()
+    let client=ndw_mac(key.view_of(),"NDW4 Interactive Client Key")
+    defer client.zeroize()
+    let stored=Vec.new<u8>();stored.push_bytes(std.crypto.sha3_512(client.view_of()))
+    defer stored.zeroize()
+    let transcript="login1=$user,nonce1=$nonce;iter2=${c.iter},memcost2=${c.memcost},nonce2=${c.nonce},salt2=${c.salt};login3=$user,nonce3=${c.nonce}"
+    if signature!="" {
+        if signature.len()!=88u64 || !ndw_ascii(signature) {return ""}
+        let got=std.enc.base64_decode_vec(std.bytes.of_str(signature).view_of(),.Standard) ?? return ""
+        if got.len()!=64u64 {return ""}
+        let server=ndw_mac(key.view_of(),"NDW4 Interactive Server Key")
+        defer server.zeroize()
+        let expected=ndw_mac(server.view_of(),transcript)
+        defer expected.zeroize()
+        if !std.crypto.ct_eq(expected.view_of(),got.view_of()) {return ""}
+        transcript="$transcript;signature4=$signature"
+    }
+    let proof=ndw_mac(stored.view_of(),transcript)
+    defer proof.zeroize()
+    for i in 0u64..64u64 {proof[i]=proof[i] ^ client[i]}
+    std.enc.base64_str(proof.view_of(),.Standard)
+}

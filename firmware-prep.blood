@@ -1,0 +1,66 @@
+namespace cascade
+@derive(Copy,Eq) enum PrepPhase {Idle,Backup,Check,Write,Reboot,Verify,Complete,Stopped}
+struct PrepProgress {phase:PrepPhase=.Idle,note:str=""}
+struct PrepPlan {required:bool=false,allowed:bool=false,reason:str="",version:str="",install:Vec<str>=[]}
+fn prep_busy(phase:PrepPhase) -> bool {
+    phase!=.Idle && phase!=.Complete && phase!=.Stopped
+}
+fn prep_plan(s:Snapshot) -> PrepPlan {
+    let p=PrepPlan {required:true,reason:"Не удалось проверить версию ОС."}
+    if status_version(s.version)=="" {return move p}
+    if compatibility(s.version,.Amnezia)==.Recommended {return PrepPlan {}}
+    let catalog=s.updateCatalog
+    p.reason="Нет подходящей версии в основном канале."
+    if s.availability!=.Available || catalog.local!=s.version || catalog.channel!="stable" || catalog.localChannel!="stable" ||
+        status_version(catalog.offered)=="" || compatibility(catalog.offered,.Amnezia)!=.Recommended {return move p}
+    p.version=catalog.offered.clone()
+    p.reason="Не удалось подтвердить состав компонентов."
+    if !update_catalog_complete(catalog) || s.update!=.Idle || !s.auditConfig.known || s.routeState!=.Counted {return move p}
+    for id in vpn_component_ids() {
+        let part=component_for(catalog,id) ?? return move p
+        if part.installed=="" {
+            p.install.push(id.clone())
+        }
+    }
+    for part in catalog.parts {
+        if part.installed=="" && !swap_contains(p.install,part.id) {continue}
+        for dep in part.depends {
+            let item=component_for(catalog,dep) ?? return move p
+            if item.installed=="" && !swap_contains(p.install,dep) {return move p}
+        }
+    }
+    if !rci_set_valid(s,UpdateDraft {changed:p.install.clone()}) {return move p}
+    p.reason="Не удалось проверить маршруты или подключения."
+    if !s.routeMappingKnown || !inventory_known(s.inventory) {return move p}
+    p.reason=""
+    p.allowed=true
+    move p
+}
+fn begin_prep(mut d:Device,controls:std.sync.Channel<AuthControl>) -> bool {
+    if !inspected(d) || prep_busy(d.prep.phase) || !prep_plan(d.snapshot).allowed {return false}
+    if controls.try_send(AuthControl {id:d.authRequest,accept:true,apply:true,prepare:true,digest:d.snapshot.stamp}) is .Err(_) {return false}
+    d.prep=PrepProgress {phase:.Backup}
+    true
+}
+
+test "preparation preserves installed features and requires verified inventory" {
+    let c=Catalog {local:"5.1",offered:"5.2",channel:"stable",localChannel:"stable"}
+    for id in ["base","wireguard","dns-https","dns-tls","opkg"] {
+        let have=id!="dns-tls"
+        c.parts.push(UpdateComponent {id:id.clone(),installed:if have {"1"} else {""},version:"2",queuedKnown:true,queued:have})
+    }
+    let s=Snapshot {version:"5.1",update:.Idle,availability:.Available,updateCatalog:c.clone(),auditConfig:AuditConfig {known:true},routeState:.Counted}
+    let p=prep_plan(s)
+    assert p.required && !p.allowed && p.install.len()==1u64 && p.install[0]=="dns-tls"
+    s.routeMappingKnown=true;s.inventory=Inventory {records:1u64,typed:1u64}
+    assert prep_plan(s).allowed
+    let next=c.clone();next.local="5.2"
+    for i in 0u64..next.parts.len() {next.parts[i].installed="2";next.parts[i].queued=true}
+    assert installed_exact(c,next,p.install)
+    next.parts[4].installed="";next.parts[4].queued=false
+    assert !installed_exact(c,next,p.install)
+    s.updateCatalog.channel="draft"
+    assert prep_plan(s).version==""
+    s.version="5.02.C.3.0-0"
+    assert !prep_plan(s).required
+}

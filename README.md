@@ -1,4 +1,4 @@
-<p align="right"><a href="https://github.com/rshagiev/cascade-router-source">Исходный код</a> · <a href="README.en.md">English</a></p>
+<p align="right"><a href="https://github.com/rshagiev/cascade-router-releases/tree/source-v0.1.0">Исходный код</a> · <a href="BUILDING.md">Сборка</a> · <a href="README.en.md">English</a></p>
 <p align="center">
   <img src="media/impulse.png" width="148" height="148" alt="Знак Cascade — Импульс">
 </p>
@@ -66,7 +66,7 @@ Cascade не предоставляет VPN. Для нового подключ�
 
 ## О бета-версии
 
-Интерфейс Cascade и демо на русском языке. [Исходный код Cascade](https://github.com/rshagiev/cascade-router-source) открыт под [лицензией MIT](https://github.com/rshagiev/cascade-router-source/blob/main/LICENSE). Для сторонних компонентов, данных и изображений действуют [их собственные условия](https://github.com/rshagiev/cascade-router-source/blob/main/NOTICE.md). Уведомления также доступны в папке `assets` внутри сборок.
+Интерфейс Cascade и демо на русском языке. [Исходный код Cascade](https://github.com/rshagiev/cascade-router-releases/tree/source-v0.1.0) открыт под [лицензией MIT](LICENSE). Для сторонних компонентов, данных и изображений действуют [их собственные условия](NOTICE.md). Уведомления также доступны в папке `assets` внутри сборок.
 
 Проверили автономный интерфейс на Mac и операции на симуляторе. Этот выпуск не испытывали на физическом роутере. Windows и Linux собраны без проверки запуска. На macOS используется подпись ad hoc без нотариализации, на Windows нет подписи Authenticode. Если система блокирует запуск, не отключайте защиту.
 

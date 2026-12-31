@@ -1,0 +1,45 @@
+namespace cascade
+
+// The OS releases this lock even when a window or CLI process dies. Keep
+// its inode separate from the atomically replaced, timestamp-only marker.
+fn auth_gate(home:str,pin:str) -> str needs {std.sys.Fs} {
+    let path=router_record(home,pin)
+    if path=="" || !private_dir("$home/.cascade-auth",true) {return ""}
+    std.text.replace(path,"/.cascade-routers/","/.cascade-auth/")
+}
+fn gate_recent(path:str,seconds:i64) -> bool needs {std.sys.Fs,std.sys.Clock} {
+    let stamp=std.sys.Fs.lstat(path) ?? return false
+    let now=std.sys.Clock.wall().ns
+    stamp.modified.ns>now-seconds*1000000000
+}
+fn gate_error(id:u64,message:str) -> AuthResult {
+    let r=failed(id,.Rejected)
+    r.note=message.clone()
+    move r
+}
+fn verify_rci(mut job:AuthJob,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>) -> AuthResult needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Random} {
+    defer job.secret.truncate_zeroize(0u64)
+    let id=job.id
+    let pin=gateway_pin(job.address)
+    if pin=="" || (job.pin!="" && job.pin!=pin) {return failed(id,.DeviceChanged)}
+    job.pin=pin.clone()
+    let home=job.home.clone()
+    let base=auth_gate(home,pin)
+    let unavailable="Не удалось защитить вход от повторов."
+    if base=="" {return gate_error(id,unavailable)}
+    let acquired=std.sys.Fs.try_lock_path("$base.lock") ?? return gate_error(id,unavailable)
+    let lock=acquired ?? return gate_error(id,"Роутер уже открыт в другом окне Cascade.")
+    defer std.sys.Fs.Lock.release(move lock)
+    if gate_recent("$base.pause",60) {return gate_error(id,"Вход приостановлен. Подождите минуту.")}
+    if cancelled(id,controls) {return failed(id,.Cancelled)}
+    if job.lookup && gate_recent("$base.manual",600) {return gate_error(id,"Для входа введите пароль вручную.")}
+    if job.lookup && !load_router(mut job,pin) {return AuthResult {id,phase:.Pending}}
+    // Reserve BEFORE sending, so a crash cannot immediately replay a proof.
+    if !private_write("$base.pause","1") {return gate_error(id,unavailable)}
+    let result=run_session(mut job,replies,controls,base)
+    if result.fault==.Credentials || result.fault==.Timeout || result.fault==.Io || result.fault==.Eof ||
+        result.fault==.Rejected || job.submitted && result.phase==.Failed && result.fault!=.Cancelled {
+        let _=private_write("$base.pause","1")
+    } else {std.sys.Fs.remove("$base.pause") ?? ()}
+    move result
+}

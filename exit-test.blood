@@ -1,0 +1,159 @@
+namespace cascade
+
+// Available only for a verified current session. No IP, trace or file
+// name leaves the worker. Use the same HTTPS connection for both observations.
+@derive(Copy,Eq) enum ExitPhase { Idle, Checking, Unknown, Busy, Measured }
+struct ExitSample { down:Vec<u64>=[],up:Vec<u64>=[],upload:u64=0u64, phase:ExitPhase=.Idle, country:str="", mbps:u64=0u64, latency:u64=0u64 }
+struct ExitCounters {rx:u64,tx:u64}
+fn exit_caption(m:ExitSample) -> str {
+    match m.phase {
+        .Idle=>"Проверить VPN ↗"
+        .Checking=>"Измеряем…"
+        .Busy=>"Параллельный трафик"
+        .Unknown=>"Путь не подтверждён"
+        .Measured=>"${m.country}  ·  ${m.mbps/10u64}.${m.mbps%10u64} Мбит/с"
+    }
+}
+fn exit_bridge(body:str,address:str) -> bool {
+    let doc=std.json.Doc.parse(body) ?? return false
+    let root=doc.root()
+    let item=if rd_single(root,"Bridge0") {root.get("Bridge0") ?? return false} else {root}
+    (rd_text(item,"id") ?? "")=="Bridge0" && (rd_text(item,"state") ?? "")=="up" &&
+        (rd_text(item,"address") ?? "")==address
+}
+fn exit_hosts() -> Vec<str> needs {std.sys.Process} {
+    let output=if std.os.macos() {capture_catalog(["/usr/bin/dscacheutil","-q","host","-a","name","speed.cloudflare.com"],3u64) ?? return []}
+        else if std.os.linux() {capture_catalog(["getent","ahostsv4","speed.cloudflare.com"],3u64) ?? return []} else {return []}
+    let hosts=Vec.new<str>()
+    for raw in std.text.lines(output) {
+        let p=std.text.split_whitespace(raw)
+        if p.len()<2u64 || std.os.macos() && p[0]!="ip_address:" {continue}
+        let address=if std.os.macos() {p[1].clone()} else {p[0].clone()}
+        let ip=std.sys.Ipv4Addr.parse(address) ?? continue
+        if ip.text()!=address {continue}
+        let host=address_range(address) ?? continue
+        if hosts.len()<8u64 && catalog_public_range(host) && !swap_contains(hosts,address) {hosts.push(address.clone())}
+    }
+    move hosts
+}
+fn exit_gateway(term:RciSession,ip:str) -> bool needs {std.sys.Process} {
+    if !rci_bound(term) {return false}
+    let mac=std.os.macos()
+    let route=if mac {capture_catalog(["/sbin/route","-n","get",ip.clone()],2u64) ?? return false}
+        else {capture_catalog(["ip","-4","route","get",ip.clone()],2u64) ?? return false}
+    let p=std.text.split_whitespace(route)
+    let name=web_word(p,if mac {"interface:"} else {"dev"})
+    term.source=="if!$name" && web_word(p,if mac {"gateway:"} else {"via"})==term.target.address
+}
+fn exit_table(body:str,ip:str,target:str,full:bool) -> bool {
+    let host=address_range(ip) ?? return false
+    let matches=0u64
+    let defaults=0u64
+    for raw in std.text.lines(body) {
+        let p=std.text.split_whitespace(raw)
+        if p.len()<4u64 {continue}
+        if p[0]=="default" || p[0]=="0.0.0.0/0" {defaults+=1u64;continue}
+        let range=address_range(p[0]) ?? continue
+        if !overlap(range,host) {continue}
+        if p[2]!=target || !std.text.starts_with(p[3],"U") {return false}
+        matches+=1u64
+    }
+    defaults==1u64 && (matches==1u64 || full && matches==0u64)
+}
+fn exit_path(mut term:RciSession,h:SetupHistory,ip:str,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> bool needs {std.sys.Process,std.sys.Clock} {
+    if !exit_gateway(term,ip) {return false}
+    let live=SwapRead {}
+    if swap_read(mut term,mut live,false,c,controls)!=.None || !same_stamp(live.stamp,c.digest) {return false}
+    let full=h.available && same_stamp(h.installed,c.digest) && c.target=="Wireguard0" && h.plan.policies.len()==1u64 && h.plan.policies[0]=="Policy0"
+    if full {
+        let body=rci_http(mut term,"/rci/show/interface/Bridge0","") ?? return false
+        defer std.text.zeroize(mut body)
+        if !exit_bridge(body,term.target.address) {return false}
+        // DNS-based bypass rules can change the effective path at any time.
+        for line in h.plan.lines {if std.text.contains(line,"dns-proxy route") {return false}}
+        if !swap_contains(h.plan.lines,"ip hotspot policy Bridge0 Policy0") ||
+            !swap_contains(h.plan.lines,"ip policy Policy0 no permit global ISP") ||
+            !swap_contains(h.plan.lines,"ip policy Policy0 permit global ${c.target}") {return false}
+    }
+    let table=Frame {}
+    defer table.data.truncate_zeroize(0u64)
+    if rci_frame(mut term,"show ip route",mut table,c.id,controls,false)!=.None ||
+        !exit_table(table.data.to_str() ?? return false,ip,c.target,full) {return false}
+    if c.existingMeter && !full {return true}
+    swap_policy(mut term,SwapRead {before:h.plan.routes.clone(),policies:h.plan.policies.clone()},c.target,c,controls)==.None
+}
+fn exit_counts(mut term:RciSession,c:AuthControl,controls:std.sync.Channel<AuthControl>) -> Option<ExitCounters> needs {std.sys.Process,std.sys.Clock} {
+    let f=Frame {}
+    defer f.data.truncate_zeroize(0u64)
+    if rci_frame(mut term,"show interface ${c.target}",mut f,c.id,controls,false)!=.None {return .None}
+    let p=std.text.split_whitespace(f.data.to_str() ?? return .None)
+    if web_word(p,"id:")!=c.target || web_word(p,"connected:")!="yes" || web_word(p,"online:")!="yes" ||
+        (std.num.parse_u64(web_word(p,"last-handshake:")) ?? 999u64)>=180u64 {return .None}
+    .Some(ExitCounters {rx:std.num.parse_u64(web_word(p,"rxbytes:")) ?? return .None,tx:std.num.parse_u64(web_word(p,"txbytes:")) ?? return .None})
+}
+fn exit_result(body:str,ip:str,before:ExitCounters,after:ExitCounters) -> Option<ExitSample> {
+    if after.rx<=before.rx || after.tx<=before.tx {return .None}
+    let received=after.rx-before.rx
+    if received<2097152u64 || received>2359296u64 {return .None}
+    let country=""
+    let port=""
+    let rate=0u64
+    let latency=0u64
+    for raw in std.text.lines(body) {
+        let line=std.text.trim(raw)
+        if (try std.text.strip_prefix(line,"loc=")) is .Ok(code) {
+            if country!="" || code.len()!=2u64 || code=="XX" || code=="T1" {return .None}
+            for b in std.bytes.of_str(code) {if b<65u8 || b>90u8 {return .None}}
+            country=code.clone()
+        } else if std.text.starts_with(line,"TRACE ") {
+            let p=std.text.split_whitespace(line)
+            if port!="" || p.len()!=4u64 || p[1]!=ip || p[3]!="200" {return .None}
+            port=p[2].clone()
+        } else if std.text.starts_with(line,"SAMPLE ") {
+            let p=std.text.split_whitespace(line)
+            if rate!=0u64 || p.len()!=8u64 || p[1]!=ip || p[2]!=port || p[3]!="200" || p[4]!="0" || p[5]!="2097152" {return .None}
+            let first=std.num.parse_f64(p[6]) ?? return .None
+            let total=std.num.parse_f64(p[7]) ?? return .None
+            if !(first>0.0 && total>first+0.0001 && total<=10.0) {return .None}
+            rate=(167.77216/(total-first)+0.5).to_u64()
+            latency=(first*1000.0+0.5).to_u64()
+        }
+    }
+    if rate==0u64 || country=="" {return .None}
+    .Some(ExitSample {phase:.Measured,country,mbps:rate,latency})
+}
+fn measure_exit(mut term:RciSession,h:SetupHistory,c:AuthControl,inbox:std.sync.Channel<AuthControl>,replies:std.sync.Channel<AuthResult>) -> Option<ExitSample> needs {std.sys.Process,std.sys.Clock} {
+    if c.apply || !wg_id(c.target) || (!c.existingMeter && (!h.available || c.target!="Wireguard0" || !same_stamp(h.installed,c.digest))) || term.fixture is .Some(_) {return .None}
+    // Leaving the success screen can queue another real operation. The frame
+    // reader must never consume its control message as a cancellation poll.
+    let controls=std.sync.Channel.new<AuthControl>(1u64)
+    defer std.sync.Channel.release(move controls)
+    if inbox.is_closed() {return .None}
+    let hosts=exit_hosts()
+    let ip=""
+    for address in hosts {
+        if term.lost || inbox.is_closed() {return .None}
+        if exit_path(mut term,h,address,c,controls) {ip=address.clone();break}
+    }
+    if ip=="" {return .None}
+    let before=exit_counts(mut term,c,controls) ?? return .None
+    if inbox.is_closed() {return .None}
+    let sample=speed_stream(ip,term.source,c,inbox,replies) ?? return .None
+    if inbox.is_closed() {return .None}
+    let after=exit_counts(mut term,c,controls) ?? return .None
+    if !exit_path(mut term,h,ip,c,controls) {return .None}
+    sample.phase=speed_verdict(before,after)
+    if sample.phase==.Unknown {return .None}
+    .Some(move sample)
+}
+// Extra bytes belong to other flows on the same tunnel. Keep the actual
+// HTTPS result distinct from a confirmed, isolated VPN measurement.
+fn speed_verdict(before:ExitCounters,after:ExitCounters)->ExitPhase {
+    if after.rx<=before.rx || after.tx<=before.tx || after.rx-before.rx<2097152u64 || after.tx-before.tx<2097152u64 {return .Unknown}
+    if speed_counts(before,after) {.Measured} else {.Busy}
+}
+fn speed_counts(before:ExitCounters,after:ExitCounters)->bool {
+    if after.rx<=before.rx || after.tx<=before.tx {return false}
+    let rx=after.rx-before.rx;let tx=after.tx-before.tx
+    rx>=2097152u64 && rx<=2359296u64 && tx>=2097152u64 && tx<=2359296u64
+}

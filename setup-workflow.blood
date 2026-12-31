@@ -1,0 +1,123 @@
+namespace cascade
+
+fn setup_screen(s:State) -> bool {
+    (!s.visualPreview || s.first.preview) && s.work.intent==.Initial && (s.stage==.Connection || s.stage==.Routes)
+}
+fn setup_domains(raw:str) -> Vec<str> {
+    let domains=Vec.new<str>()
+    for part in std.text.split_whitespace(std.text.replace(std.text.replace(raw,","," "),";"," ")) {
+        let v=std.text.ascii_lower_str(part)
+        let t=std.text.strip_prefix(v,".") ?? v.clone()
+        if !setup_domain(t) {return []}
+        let labels=std.text.split(t,".")
+        if labels.len()<2u64 {return []}
+        let letter=false
+        for b in std.bytes.of_str(labels[labels.len()-1u64]) {if b>=97u8 && b<=122u8 {letter=true}}
+        if !letter {return []}
+        if !swap_contains(domains,t) {domains.push(t.clone())}
+    }
+    move domains
+}
+fn setup_ready(s:State) -> bool {
+    if setup_screen(s) && !swap_busy(s.work.swap) && s.work.swap!=.Idle {return s.work.swap!=.Applied || (s.first.returning && !s.earth.active)}
+    if !setup_screen(s) || s.profileBusy || s.profile.opened || swap_busy(s.work.swap) ||
+        s.work.swap==.Attention || !inspected(s.device) {return false}
+    let snap=s.device.snapshot
+    if after_inspection(s.device)!=.Connection || !snap.auditConfig.known || snap.routeState!=.Counted ||
+        !snap.routeMappingKnown || snap.update!=.Idle || s.profile.selectedName=="" || (!s.visualPreview && (s.profile.selectedPath=="" || !s.profile.evidence.compilable)) ||
+        (!snap.wgComponent && !setup_component(snap)) {return false}
+    if s.work.mode==.Except {
+        if !s.first.exceptions {return true}
+        let names=setup_domains(s.work.input.value)
+        return names.len()>0u64
+    }
+    if s.stage==.Routes {return selected_conflict(s.work) is .None && s.work.mode==.Services && !s.catalogRefreshBusy && s.work.selectedPacks.len()>0u64 &&
+        s.work.catalogRangeCount>0u64 && public_sha(s.routeCatalog.commit)}
+    true
+}
+fn setup_hint(s:State) -> str {
+    match s.work.swap {
+        .Applied => "Сохранено · VPN подключён"
+        .Attention => if setup_component(s.device.snapshot) {"Проверьте WireGuard · войдите снова"} else {"Войдите снова и проверьте сеть"}
+        .Stopped => "Туннель не подтверждён. Повторите проверку"
+        .BackupError => "Не удалось создать копию"
+        .FileError => "Проверьте файл профиля"
+        .Drift => "Проверьте версию и настройки"
+        .Restored => "Исходная сеть восстановлена"
+        .Preparing => "Проверка настроек и копии"
+        .Installing => if setup_component(s.device.snapshot) {"Установка WireGuard"} else {"Подключение VPN"}
+        .Routing => "Добавление маршрутов"
+        .Binding => "Подключение домашней сети"
+        .DNS => "Настройка DNS и маршрутов"
+        .Verifying => "Проверка VPN"
+        .Saving => "Сохранение на роутере"
+        .Undoing => "Возврат настроек"
+        .Idle => if setup_component(s.device.snapshot) {"WireGuard · будет перезапуск"} else if !s.device.snapshot.wgComponent {"Нужен компонент WireGuard"} else if s.profile.selectedName!="" && !s.profile.evidence.compilable {"Профиль не поддерживается"} else if s.work.mode==.Services {"Выбранные IP и DNS через VPN"} else {"При обрыве VPN сеть без интернета"}
+    }
+}
+fn start_setup(mut s:State,undo:bool,controls:std.sync.Channel<AuthControl>) {
+    if s.visualPreview || !setup_ready(s) || (!undo && s.work.swap!=.Idle) || undo!=(s.work.swap==.Applied) {return}
+    if !undo && s.stage==.Connection && s.work.mode==.Services {
+        s.stage=.Routes;seed_first_services(mut s)
+        return
+    }
+    let d=SetupDraft {mode:s.work.mode,base:s.device.snapshot.stamp,install:setup_component(s.device.snapshot)}
+    if !undo && d.mode==.Services {
+        d.commit=s.routeCatalog.commit.clone()
+        for i in s.work.selectedPacks {
+            if i>=s.routeCatalog.packs.len() {return}
+            d.packs.push(s.routeCatalog.packs[i].clone())
+        }
+    }
+    if !undo && d.mode==.Except {d.domains=setup_domains(s.work.input.value)}
+    s.swapSerial+=1u64
+    let cmd=AuthControl {id:s.device.authRequest,accept:true,apply:true,serial:s.swapSerial,undo,setup:.Some(move d),
+        backup:false,path:s.profile.selectedPath.clone(),digest:s.profile.digest}
+    s.stage=.Connection
+    if controls.try_send(move cmd) is .Err(_) {s.work.swap=.Attention;return}
+    if undo {s.work.swap=.Undoing;s.first.returning=false;s.earth.celebrate=false} else {first_begin(mut s)}
+}
+fn accept_setup(mut s:State,r:AuthResult) {
+    if r.id!=s.device.authRequest || r.serial!=s.swapSerial || !swap_busy(s.work.swap) || r.swap==.Idle {return}
+    if r.prep.phase==.Reboot {s.flash.phase=.Reboot;return}
+    if r.prep.phase==.Verify {s.flash.phase=.Verify;return}
+    if r.prep.phase==.Complete {
+        first_exit(mut s)
+        s.device.identity=r.identity;s.device.snapshot=r.snapshot.clone()
+    }
+    first_progress(mut s,r)
+    s.work.swap=r.swap
+    if swap_busy(r.swap) {return}
+    if r.backupPath!="" {s.work.backupPath=r.backupPath.clone()}
+    if r.componentPending {
+        let v=s.device
+        s.work.reconnect=.Some(SetupReconnect {id:v.authRequest,address:v.routerAddress.clone(),port:v.port,
+            model:v.snapshot.model.clone(),version:v.snapshot.version.clone(),base:v.snapshot.stamp,commit:s.routeCatalog.commit.clone()})
+    }
+    if r.phase==.Failed {s.device.authPhase=.Failed;s.device.identity=.Unverified;s.device.authNote=r.note.clone();return}
+    s.device.snapshot=r.snapshot.clone()
+    s.work.target=r.swapTarget.clone()
+    if r.phase==.Verified && r.identity!=.Unverified && r.swap==.Applied {remember_services(mut s,[])}
+}
+
+// Manual recovery after automatic reconnection was unavailable or failed.
+struct SetupReconnect { id:u64,address:str,port:u16,model:str,version:str,base:[u8;32],commit:str }
+fn restore_setup_selection(mut s:State) {
+    if s.work.reconnect is .Some(v) {
+        let d=s.device
+        if d.authRequest>v.id && d.identity==.Remembered && d.routerAddress==v.address && d.port==v.port &&
+            after_inspection(d)==.Connection && d.snapshot.model==v.model && d.snapshot.version==v.version &&
+            d.snapshot.wgComponent && d.snapshot.update==.Idle && same_stamp(v.base,d.snapshot.stamp) &&
+            s.routeCatalog.commit==v.commit && update_catalog_complete(d.snapshot.updateCatalog) {
+            if component_for(d.snapshot.updateCatalog,"wireguard") is .Some(wg) {
+                if wg.installed!="" {
+                    s.work.reconnect=.None;s.work.swap=.Idle
+                    if s.work.mode==.Services {s.stage=.Routes} else if s.work.mode==.Except {s.first.exceptions=true}
+                    return
+                }
+            }
+        }
+        s.profile=ProfilePicker {home:s.profile.home.clone(),configDir:s.profile.configDir.clone()}
+    }
+    s.work=Work {}
+}

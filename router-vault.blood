@@ -1,0 +1,112 @@
+namespace cascade
+
+// Separate local wrapping key and authenticated record. Neither address nor
+// router name selects the record. No secrets go through argv, environment or UI.
+fn router_record(home:str,pin:str) -> str {
+    if home=="" || !std.path.is_abs(home) || pin.len()!=50u64 || !std.text.starts_with(pin,"SHA256:") {return ""}
+    let id=""
+    for b in std.crypto.sha256(pin) {id="$id-$b"}
+    "$home/.cascade-routers/$id"
+}
+fn private_dir(path:str,create:bool) -> bool needs {std.sys.Fs} {
+    if create {std.sys.Fs.create_dir_mode(path,0o700u32) ?? ()}
+    let info=std.sys.Fs.lstat(path) ?? return false
+    info.kind==.Dir && (std.os.windows() || (info.mode & 0o777u16)==0o700u16)
+}
+fn private_bytes(path:str) -> Option<std.bytes.Bytes> needs {std.sys.Fs} {
+    let info=std.sys.Fs.lstat(path) ?? return .None
+    if info.kind!=.File || (!std.os.windows() && (info.mode & 0o777u16)!=0o600u16) {return .None}
+    .Some(std.sys.Fs.read_regular_bounded_nofollow(path,4096u64) ?? return .None)
+}
+fn private_write(path:str,data:[u8]) -> bool needs {std.sys.Fs} {
+    let out=std.sys.AtomicFile.create(path,0o600u32) ?? return false
+    out.write_all(data) ?? {out.abort();return false}
+    out.commit_durable(.Stable) ?? return false
+    let check=private_bytes(path) ?? return false
+    defer check.truncate_zeroize(0u64)
+    std.bytes.cmp(check.view_of(),data) is .Equal
+}
+fn remember_router(job:AuthJob) -> bool needs {std.sys.Fs,std.sys.Random} {
+    let path=router_record(job.home,job.pin)
+    if path=="" || job.secret.len()==0u64 || job.secret.len()>1024u64 || job.user=="" || job.user.len()>256u64 {return false}
+    for b in std.bytes.of_str(job.user) {if b<32u8 || b==127u8 {return false}}
+    if !private_dir("${job.home}/.cascade-routers",true) || !private_dir("${job.home}/.cascade-keys",true) {return false}
+    let keyPath=std.text.replace(path,"/.cascade-routers/","/.cascade-keys/")
+    if !(std.sys.Fs.exists(keyPath) ?? return false) {
+        let k=std.bytes.Bytes.from_vec(std.sys.Random.bytes(32u64) ?? return false)
+        defer k.truncate_zeroize(0u64)
+        if !private_write(keyPath,k.view_of()) {return false}
+    }
+    let key=private_bytes(keyPath) ?? return false
+    defer key.truncate_zeroize(0u64)
+    if key.len()!=32u64 {return false}
+    let plain=std.bytes.Bytes.new()
+    defer plain.truncate_zeroize(0u64)
+    plain.push_str(job.user);plain.push_byte(0u8);plain.push_bytes(job.secret.view_of())
+    let nonce=std.sys.Random.bytes(12u64) ?? return false
+    let sealed=std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key.view_of(),nonce.view_of(),std.bytes.of_str(job.pin).view_of(),plain.view_of(),mut sealed) ?? return false
+    let data=std.bytes.Bytes.from_vec(move nonce)
+    data.push_bytes(sealed.view_of())
+    private_write(path,data.view_of())
+}
+fn load_router(mut job:AuthJob,pin:str) -> bool needs {std.sys.Fs} {
+    let path=router_record(job.home,pin)
+    if path=="" || !private_dir("${job.home}/.cascade-routers",false) || !private_dir("${job.home}/.cascade-keys",false) {return false}
+    let data=private_bytes(path) ?? return false
+    if data.len()<31u64 {return false}
+    let key=private_bytes(std.text.replace(path,"/.cascade-routers/","/.cascade-keys/")) ?? return false
+    defer key.truncate_zeroize(0u64)
+    if key.len()!=32u64 {return false}
+    let plain=std.bytes.Bytes.new()
+    defer plain.truncate_zeroize(0u64)
+    std.crypto.aes_gcm_open(key.view_of(),data.view_range(0u64,12u64),std.bytes.of_str(pin).view_of(),data.view_range(12u64,data.len()),mut plain) ?? return false
+    let pos=0u64
+    for b in plain.view_of() {if b==0u8 {break};pos+=1u64}
+    if pos==0u64 || pos>256u64 || pos+1u64>=plain.len() || plain.len()-pos>1025u64 {return false}
+    let user=std.bytes.to_str(plain.view_range(0u64,pos)) ?? return false
+    if job.resume is .Some(_) && job.user!=user {return false}
+    job.user=user.clone();job.pin=pin.clone();job.saved=true
+    job.secret.truncate_zeroize(0u64)
+    job.secret.push_bytes(plain.view_range(pos+1u64,plain.len()))
+    true
+}
+fn forget_router(job:AuthJob) needs {std.sys.Fs} {
+    let path=router_record(job.home,job.pin)
+    if path!="" && private_dir("${job.home}/.cascade-routers",false) {std.sys.Fs.remove(path) ?? ()}
+}
+
+test "router vault survives restart and never selects a password by address or model" {
+    provide {std.sys.Host} {
+        let dir=std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let pin="SHA256:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ"
+        let other="SHA256:ZBCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopQ"
+        let job=AuthJob {home:dir.path().clone(),id:1u64,realm:"Alpha",port:80u16,address:"192.0.2.1",pin:pin.clone(),user:"fixture",secret:std.bytes.Bytes.new()}
+        job.secret.push_str("тестовый пароль")
+        assert remember_router(job)
+        let path=router_record(job.home,pin)
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,4096u64)?
+        assert !std.text.contains(std.text.from_utf8_lossy(raw.view_of()),"тестовый пароль")
+        let next=AuthJob {home:dir.path().clone(),id:2u64,realm:"Alpha",port:80u16,address:"192.0.2.1",user:"",secret:std.bytes.Bytes.new()}
+        assert !load_router(mut next,other) && next.secret.len()==0u64
+        next.address="192.0.2.99"
+        assert load_router(mut next,pin)
+        assert next.user=="fixture" && next.secret.to_str()?=="тестовый пароль"
+        next.secret.truncate_zeroize(0u64)
+        job.pin=other.clone();job.user="second";job.secret.truncate_zeroize(0u64);job.secret.push_str("new")
+        assert remember_router(job)
+        let second=router_record(job.home,other)
+        assert private_write(second,raw.view_of())
+        assert !load_router(mut next,other)
+        assert remember_router(job) && load_router(mut next,other)
+        assert next.user=="second" && next.secret.to_str()?=="new"
+        next.secret.truncate_zeroize(0u64)
+        forget_router(job)
+        assert !load_router(mut next,other) && load_router(mut next,pin)
+        next.secret.truncate_zeroize(0u64)
+        assert private_write(path,raw.view_range(0u64,raw.len()-1u64))
+        assert !load_router(mut next,pin)
+        job.secret.truncate_zeroize(0u64)
+    }
+}

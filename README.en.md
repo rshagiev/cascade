@@ -1,4 +1,4 @@
-<p align="right"><a href="https://github.com/rshagiev/cascade-router-source">Source code</a> · <a href="README.md">Русский</a></p>
+<p align="right"><a href="https://github.com/rshagiev/cascade-router-releases/tree/source-v0.1.0">Source code</a> · <a href="BUILDING.md">Build</a> · <a href="README.md">Русский</a></p>
 <p align="center">
   <img src="media/impulse.png" width="148" height="148" alt="Cascade icon">
 </p>
@@ -24,7 +24,7 @@
 
 ## Download
 
-The app and demo use **Russian**. [Cascade source code](https://github.com/rshagiev/cascade-router-source) is available under the [MIT license](https://github.com/rshagiev/cascade-router-source/blob/main/LICENSE). Third-party components, data and artwork retain [their own terms](https://github.com/rshagiev/cascade-router-source/blob/main/NOTICE.md). Notices are also included in the packaged `assets` folder.
+The app and demo use **Russian**. [Cascade source code](https://github.com/rshagiev/cascade-router-releases/tree/source-v0.1.0) is available under the [MIT license](LICENSE). Third-party components, data and artwork retain [their own terms](NOTICE.md). Notices are also included in the packaged `assets` folder.
 
 - **[Windows x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.exe)** — run the EXE. Cascade installs for your account and opens. Use the Start menu next time.
 - **[macOS · Apple Silicon](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg)** — open the DMG, drag Cascade to Applications and open it there.

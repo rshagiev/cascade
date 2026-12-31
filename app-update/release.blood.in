@@ -1,0 +1,79 @@
+namespace cascade
+// Application releases have no dependency on router state or credentials.
+const APP_VERSION:str="@VERSION@"
+@derive(Copy,Eq) enum ReleasePhase { Quiet, Offered, Requested, Downloading, Failed }
+struct AppRelease { phase:ReleasePhase=.Quiet, id:str="" }
+struct ReleaseReply { stage:bool, value:str }
+fn release_safe(s:State)->bool {
+    !s.visualPreview && !s.demo.active && s.incoming=="" && !s.recovery.login && !s.recovery.blocked &&
+    !s.first.returning && !s.earth.active && !s.flight.active && !s.updateOpen && !s.preparation.open &&
+    !swap_busy(s.work.swap) && !prep_busy(s.device.prep.phase) && !s.auditUi.applying &&
+    !s.profileBusy && !s.catalogRefreshBusy && s.authSecret.len()==0u64 &&
+    (s.stage==.Welcome || s.stage==.NotFound || s.stage==.Choice || s.stage==.Done ||
+      (s.stage==.Router && s.device.authPhase!=.Connecting && s.device.authPhase!=.Authenticated))
+}
+fn release_busy(s:State)->bool { s.appRelease.phase==.Requested || s.appRelease.phase==.Downloading }
+fn release_request(mut s:State) {
+    if release_safe(s) && (s.appRelease.phase==.Offered || s.appRelease.phase==.Failed) && s.appRelease.id.len()==64u64 {
+        s.appRelease.phase=.Requested
+    }
+}
+fn app_executable()->str needs {std.sys.Env,std.sys.Fs} {
+    // Desktop entries on Linux may provide just "Cascade" as argv[0].
+    if !std.os.windows() && !std.os.macos() {return std.sys.Fs.read_link("/proc/self/exe") ?? ""}
+
+    let a=std.os.argv0_bytes() ?? return ""
+    a.to_str() ?? ""
+}
+fn release_tool()->str needs {std.sys.Env,std.sys.Fs} {
+    let exe=app_executable()
+    if !std.path.is_abs(exe) && !std.text.starts_with(exe,"./") {return ""}
+    let dir=std.path.parent(exe) ?? return ""
+    std.path.join(dir,if std.os.windows() {"CascadeUpdate.exe"} else {"CascadeUpdate"})
+}
+fn release_fetch(tool:str,id:str)->ReleaseReply needs {std.sys.Process} {
+    let stage=id!=""
+    let args:Vec<str>=if stage {[tool.clone(),"stage",id.clone()]} else {[tool.clone(),"check"]}
+    let cmd=std.sys.argv_command(args)
+    cmd.stdout=.Capture;cmd.stderr=.Null
+    std.sys.timeout(mut cmd,if stage {240000000000u64} else {12000000000u64})
+    let result=std.sys.Process.run(cmd) ?? return ReleaseReply {stage:stage,value:""}
+    ReleaseReply {stage:stage,value:result.stdout.clone()}
+}
+fn release_launch(runner:str)->bool needs {std.sys.Process} {
+    if !std.path.is_abs(runner) {return false}
+    let cmd=std.sys.argv_command([runner.clone(),"apply","${std.os.current_pid()}"])
+    let opts=std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true,detached:true}
+    let child=std.sys.spawn_io(cmd,opts) ?? return false
+    let outcome=std.sys.IoChild.detach(move child)
+    match move outcome {
+        .Ok(_) => true
+        .Err {error} => {let std.sys.IoDetachError {child:failed,error:_}=move error;failed.abort();false}
+    }
+}
+test "self update never interrupts router work or accepts preview clicks" {
+    let s=State {}
+    s.appRelease=AppRelease {phase:.Offered,id:"0000000000000000000000000000000000000000000000000000000000000000"}
+    s.visualPreview=true;release_request(mut s);assert !release_busy(s)
+    s.visualPreview=false;s.work.swap=.Saving;release_request(mut s);assert !release_busy(s)
+    s.work.swap=.Idle;s.device.prep.phase=.Write;release_request(mut s);assert !release_busy(s)
+    s.device.prep.phase=.Idle;s.stage=.Review;release_request(mut s);assert !release_busy(s)
+    s.stage=.Welcome;s.incoming="example.conf";release_request(mut s);assert !release_busy(s)
+    s.incoming="";s.recovery.blocked=true;release_request(mut s);assert !release_busy(s)
+    s.recovery.blocked=false;s.stage=.Choice;s.first.returning=true;release_request(mut s);assert !release_busy(s)
+    s.first.returning=false;s.stage=.Welcome;release_request(mut s);assert s.appRelease.phase==.Requested
+}
+
+test "the header gives a pending profile priority over the release action" {
+    let s=State {incoming:"example.conf",appRelease:AppRelease {phase:.Offered}}
+    let scene=ui.Scene.new<Msg>(840.0,620.0)
+    let shell=ui.FakeShell {}
+    let header=ui.Id.root().child("window-frame").child("root").child("header")
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert scene.rect_of(header.child("demo")) is .Some(_)
+    assert scene.rect_of(header.child("app-update")) is .None
+    s.incoming=""
+    scene.invalidate()
+    let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert scene.rect_of(header.child("app-update")) is .Some(_)
+}

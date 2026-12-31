@@ -1,0 +1,52 @@
+namespace cascade
+
+fn draw_task(s: State, mut v: ui.View<Msg>) {
+    let ink = ui.Color.srgb(238u8,236u8,230u8,1.0)
+    let text = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(14.0,ui.FACE_MONO) })
+    let accent = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8,66u8,88u8,1.0)), font: ui.Font.sized(14.0,ui.FACE_SEMIBOLD) })
+    let row = v.style(ui.Style { bg: .Some(ui.Color.srgb(14u8,14u8,14u8,1.0)), color: .Some(ink), pad: ui.Insets.xy(12.0,6.0), radius: 4.0, hover_bg: .Some(ui.Color.srgb(39u8,37u8,36u8,1.0)) })
+    if s.stage == .Target {
+        v.scroll("targets",ui.Box { h: .Fill,gap: 5.0 }) { mut v =>
+            for i in 0u64..s.device.snapshot.inventory.targets.len() {
+                v.row_ix(i,ui.Box { h: .Fixed(44.0),style: row,align: .Center }) { mut v =>
+                    v.on_click(.PickTarget { index: i })
+                    let snap=s.device.snapshot
+                    let id=snap.inventory.targets[i]
+                    let info=if i<snap.inventory.details.len() && snap.inventory.details[i].id==id {snap.inventory.details[i].clone()} else {TunnelDetail {id:id.clone()}}
+                    let dim=v.style(ui.Style {color:.Some(ui.Color.srgb(161u8,158u8,152u8,1.0)),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+                    v.col("identity",ui.Box {w:.Fixed(270.0),gap:1.0}) {mut v=>
+                        v.text("name",if info.label=="" {"WireGuard"} else {profile_short(info.label,19u64)},text)
+                        v.text("identifier",id,dim)
+                    }
+                    v.text("link",info.link,dim)
+                    v.space()
+                    v.text("routes",tunnel_routes(snap,id),dim)
+                    v.space()
+                    v.text("arrow","→",accent)
+                }
+            }
+        }
+    } else {
+        v.row("editor",ui.Box { h: .Fixed(42.0),gap: 12.0 }) { mut v =>
+            v.text_field("destination","IPv4 или сеть, например 192.0.2.0/24",s.work.input,ui.FieldSpec { h: .Fixed(42.0),style: row },{ move change => .EditRoute { change: move change } })
+            v.on_key(.Enter,ui.Mods {},.AddRoute)
+            v.row("add",ui.Box { w: .Fixed(188.0), h: .Fixed(42.0),style: row,align: .Center,justify: .Center }) { mut v =>
+                v.on_click(.AddRoute)
+                v.text("label","В черновик  +",accent)
+            }
+        }
+        if s.work.error != "" { v.text("error",s.work.error,accent) }
+        v.scroll("destinations",ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            for i in 0u64..s.work.destinations.len() {
+                v.row_ix(i,ui.Box { h: .Fixed(35.0),style: row,align: .Center }) { mut v =>
+                    v.text("route",s.work.destinations[i],text)
+                    v.space()
+                    v.row("remove",ui.Box { w: .Fixed(90.0),h: .Fixed(22.0),align: .Center }) { mut v =>
+                        v.on_click(.RemoveRoute { index: i })
+                        v.text("delete","Удалить",accent)
+                    }
+                }
+            }
+        }
+    }
+}
