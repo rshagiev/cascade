@@ -1,30 +1,61 @@
-# Cascade Router · BETA
+<p align="center">
+  <img src="media/impulse.png" width="148" height="148" alt="Знак Cascade — Импульс">
+</p>
+<h1 align="center">Cascade</h1>
+<p align="center"><strong>VPN для всего дома. Одно подключение. Все устройства.</strong></p>
+<p align="center">
+  Настройте WireGuard или AmneziaWG на роутере Keenetic или Netcraze.<br>
+  Выберите, что пойдёт через VPN, а что останется на прямом соединении.
+</p>
+<p align="center">
+  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest"><strong>Скачать Cascade · 0.1.0 BETA</strong></a>
+  &nbsp;&nbsp;·&nbsp;&nbsp;
+  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip"><strong>Попробовать без роутера · Windows Demo</strong></a>
+</p>
 
-Настройте WireGuard или AmneziaWG на Keenetic или Netcraze. Выберите сервисы, которые должны работать через VPN. После настройки Cascade можно закрыть.
+![В Cascade выбраны Telegram, ChatGPT и Discord. На глобусе видны пути через VPN и напрямую](media/services.png)
 
-**Впервые здесь?** На Windows можно [попробовать демо без роутера](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip). Оно показывает весь путь на примере и не меняет сеть.
+<p align="center"><sub>Выбор сервисов · демонстрация Cascade</sub></p>
+
+## Telegram через VPN, остальное напрямую
+
+Отметьте Telegram в списке. Cascade сопоставит его адреса с маршрутами на роутере и покажет, какие сети можно добавить. Если часть адресов уже занята другими правилами, вы увидите доступный охват до записи.
+
+Настройка действует на устройствах в домашней сети. После проверки можно закрыть Cascade и выключить компьютер. Соединение держит роутер.
+
+<p align="center">
+  <img src="media/wireguard.png" width="49%" alt="Демонстрация установки WireGuard после проверки резервной копии">
+  <img src="media/tunnel.png" width="49%" alt="Демонстрация настройки VPN и проверки соединения">
+</p>
+<p align="center"><sub>Демонстрация · подготовка WireGuard и настройка подключения</sub></p>
+
+Уже установленный WireGuard Cascade пропустит. Если потребуется перезапуск, предупредит заранее. Для готового подключения можно добавить сервисы, заменить профиль или проверить DNS и маршруты.
 
 ## Скачать
 
-| Система | Архив | Что открыть после распаковки |
+| Система | Загрузка | После распаковки |
 | --- | --- | --- |
-| macOS · Apple Silicon | [ZIP](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.zip) | `Cascade.app` |
-| Windows · x64 | [ZIP](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.zip) | `Cascade/Cascade.exe` |
-| Linux · x64 | [tar.gz](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.tar.gz) | В каталоге Cascade запустите `./Cascade` |
-| Linux · ARM64 | [tar.gz](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.tar.gz) | В каталоге Cascade запустите `./Cascade` |
+| macOS · Apple Silicon | [Cascade для Mac](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.zip) | Откройте `Cascade.app` |
+| Windows · x64 | [Cascade для Windows](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.zip) | Откройте `Cascade.exe` |
+| Linux · x64 | [Cascade для Linux](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.tar.gz) | В папке Cascade запустите `./Cascade` |
+| Linux · ARM64 | [Cascade для Linux ARM64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.tar.gz) | В папке Cascade запустите `./Cascade` |
 
-Распакуйте архив целиком в доступную для записи папку. Сохраните исходные имена и файлы рядом с приложением. В демо откройте `Cascade-Demo/Cascade-Demo.exe`. [Версия, ограничения и контрольные суммы](https://github.com/rshagiev/cascade-router-releases/releases/latest).
+**[Windows Demo](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip)** работает без роутера и без доступа к сети. Распакуйте ZIP и откройте `Cascade-Demo.exe`. Все данные и действия в демо условные.
 
-## Перед подключением
+## Первое подключение
 
-Для первого подключения подготовьте файл `.conf` от своего VPN-провайдера и доступ администратора роутера. Работайте в доверенной домашней сети. Вход по локальному IP использует HTTP. Сохраните резервную копию настроек роутера. Рабочее приложение может менять маршруты и прерывать доступ в интернет.
+1. Распакуйте архив целиком в папку, куда можно записывать файлы. Подключитесь к домашней сети и нажмите **«Найти роутер»**.
+2. Войдите с правами администратора. Для нового подключения выберите файл `.conf` от своего VPN-провайдера.
+3. Отметьте сервисы или выберите весь интернет. Нажмите **«Настроить VPN»** и дождитесь проверки связи.
 
-Найдите роутер, войдите и выберите профиль и сервисы. В режиме «Весь интернет» при обрыве VPN доступ для выбранной сети остановится. Старые правила автоматически не объединяются.
+Сначала сохраните резервную копию настроек роутера. Вход по локальному IP использует HTTP, поэтому работайте только в доверенной сети. В режиме «Весь интернет» при обрыве VPN доступ в интернет для этой сети остановится.
 
-## Статус беты
+## О бета-версии
 
-Проверяли автономный интерфейс на Mac и операции на симуляторе. На физическом роутере этот выпуск не проверяли. Сборки Windows и Linux пока не запускали на целевых системах. macOS использует локальную подпись ad hoc без нотариализации, Windows без Authenticode. Система может заблокировать запуск. Не отключайте защиту.
+Проверили автономный интерфейс на Mac и операции на симуляторе. Этот выпуск не испытывали на физическом роутере. Windows и Linux собраны без проверки запуска. На macOS используется подпись ad hoc без нотариализации, на Windows нет подписи Authenticode. Если система блокирует запуск, не отключайте защиту.
 
-Обычная версия проверяет наличие обновления при запуске. Когда доступен новый подписанный выпуск, в шапке появляется «Обновить». Демо не обновляется. Этот репозиторий содержит только выпуски и описание. Для установки выбирайте архив вашей системы в разделе Releases.
+Когда появится новая версия, Cascade предложит обновление в окне приложения. Перед установкой он проверит подпись манифеста и контрольную сумму пакета. В демо обновлений нет.
 
-В [сообщении об ошибке](https://github.com/rshagiev/cascade-router-releases/issues) укажите версию Cascade, систему и шаг, на котором возникла проблема. Обсуждение публичное. Не прикладывайте пароли, ключи, конфигурации, адреса или резервные копии.
+[Что вошло в выпуск и контрольные суммы](https://github.com/rshagiev/cascade-router-releases/releases/latest) · [Сообщить об ошибке](https://github.com/rshagiev/cascade-router-releases/issues)
+
+Вопросы видны всем. Укажите версию Cascade, систему и шаг, на котором возникла проблема. Не прикладывайте пароли, ключи, адреса, файлы конфигурации и резервные копии.
