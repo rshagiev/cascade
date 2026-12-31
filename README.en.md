@@ -12,7 +12,7 @@
   <strong>Download · 0.1.0 BETA</strong><br>
   <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS</strong></a>
+  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
   &nbsp; · &nbsp;
   <strong>Linux</strong> <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.run">x64</a> / <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.run">ARM64</a>
 </p>
