@@ -3,6 +3,7 @@
   <img src="media/impulse.png" width="148" height="148" alt="Cascade icon">
 </p>
 <h1 align="center">Cascade</h1>
+<p align="center"><em>“Where wolves once shat, we’ll build highways.”</em></p>
 <p align="center"><strong>A VPN for your home. One connection for all your devices.</strong></p>
 <p align="center">
   A native <a href="https://blood-lang.org/">Blood</a> app for WireGuard and AmneziaWG on Keenetic and Netcraze routers.<br>

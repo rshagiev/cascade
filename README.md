@@ -3,6 +3,7 @@
   <img src="media/impulse.png" width="148" height="148" alt="Знак Cascade — Импульс">
 </p>
 <h1 align="center">Cascade</h1>
+<p align="center"><em>«Там, где раньше волки срали, мы проложим магистрали.»</em></p>
 <p align="center"><strong>VPN для всего дома. Одно подключение. Все устройства.</strong></p>
 <p align="center">
   Нативное приложение на <a href="https://blood-lang.org/">Blood</a> для WireGuard и AmneziaWG на Keenetic и Netcraze.<br>
