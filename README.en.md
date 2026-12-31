@@ -1,4 +1,4 @@
-<p align="right"><a href="https://github.com/rshagiev/cascade-router-releases/tree/source-v0.1.0">Source code</a> · <a href="BUILDING.md">Build</a> · <a href="README.md">Русский</a></p>
+<p align="right"><a href="https://github.com/rshagiev/cascade/tree/source-v0.1.0">Source code</a> · <a href="BUILDING.md">Build</a> · <a href="README.md">Русский</a></p>
 <p align="center">
   <img src="media/impulse.png" width="148" height="148" alt="Cascade icon">
 </p>
@@ -10,13 +10,13 @@
 </p>
 <p align="center">
   <strong>Download · 0.1.0 BETA</strong><br>
-  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
+  <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
+  <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS · Apple Silicon</strong></a>
   &nbsp; · &nbsp;
-  <strong>Linux</strong> <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.run">x64</a> / <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.run">ARM64</a>
+  <strong>Linux</strong> <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-x64.run">x64</a> / <a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-arm64.run">ARM64</a>
 </p>
-<p align="center"><a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.exe">Try without a router · Windows Demo</a></p>
+<p align="center"><a href="https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Demo-Windows-x64.exe">Try without a router · Windows Demo</a></p>
 
 ![Telegram, ChatGPT and Discord selected for VPN routing](media/services.png)
 
@@ -24,12 +24,12 @@
 
 ## Download
 
-The app and demo use **Russian**. [Cascade source code](https://github.com/rshagiev/cascade-router-releases/tree/source-v0.1.0) is available under the [MIT license](LICENSE). Third-party components, data and artwork retain [their own terms](NOTICE.md). Notices are also included in the packaged `assets` folder.
+The app and demo use **Russian**. [Cascade source code](https://github.com/rshagiev/cascade/tree/source-v0.1.0) is available under the [MIT license](LICENSE). Third-party components, data and artwork retain [their own terms](NOTICE.md). Notices are also included in the packaged `assets` folder.
 
-- **[Windows x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.exe)** — run the EXE. Cascade installs for your account and opens. Use the Start menu next time.
-- **[macOS · Apple Silicon](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg)** — open the DMG, drag Cascade to Applications and open it there.
-- **Linux · [x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.run) / [ARM64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.run)** — in your download folder, run `sh Cascade-Linux-x64.run` or `sh Cascade-Linux-arm64.run` without sudo. Cascade will appear in the applications menu.
-- **[Windows Demo](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.exe)** — open the EXE without installing it.
+- **[Windows x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.exe)** — run the EXE. Cascade installs for your account and opens. Use the Start menu next time.
+- **[macOS · Apple Silicon](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.dmg)** — open the DMG, drag Cascade to Applications and open it there.
+- **Linux · [x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-x64.run) / [ARM64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-arm64.run)** — in your download folder, run `sh Cascade-Linux-x64.run` or `sh Cascade-Linux-arm64.run` without sudo. Cascade will appear in the applications menu.
+- **[Windows Demo](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Demo-Windows-x64.exe)** — open the EXE without installing it.
 
 ## First connection
 
@@ -59,18 +59,18 @@ We tested the offline interface on Mac and used a simulator for router operation
 
 Cascade offers updates in the app and checks the signed manifest and package checksum before installation. The demo has no updater.
 
-[Release notes and checksums](https://github.com/rshagiev/cascade-router-releases/releases/latest) · [Report an issue](https://github.com/rshagiev/cascade-router-releases/issues)
+[Release notes and checksums](https://github.com/rshagiev/cascade/releases/latest) · [Report an issue](https://github.com/rshagiev/cascade/issues)
 
 Issues are public. Include your Cascade version, OS and the step that failed. Omit credentials, keys, addresses, configuration files and backups.
 
 <details>
 <summary>Manual downloads and verification</summary>
 
-[Windows ZIP](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.zip) · [Mac ZIP](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.zip) · [Linux x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.tar.gz) · [Linux ARM64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.tar.gz) · [Demo ZIP](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip)
+[Windows ZIP](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Windows-x64.zip) · [Mac ZIP](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-macOS-arm64.zip) · [Linux x64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-x64.tar.gz) · [Linux ARM64](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Linux-arm64.tar.gz) · [Demo ZIP](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-Demo-Windows-x64.zip)
 
 Extract the complete archive and keep the original folder layout.
 
-[Installer checksums](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/INSTALLER-SHA256SUMS) · [Ed25519 signature](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/INSTALLER-SHA256SUMS.sig) · [Archive checksums](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/SHA256SUMS) · [Update manifest](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-stable.json)
+[Installer checksums](https://github.com/rshagiev/cascade/releases/latest/download/INSTALLER-SHA256SUMS) · [Ed25519 signature](https://github.com/rshagiev/cascade/releases/latest/download/INSTALLER-SHA256SUMS.sig) · [Archive checksums](https://github.com/rshagiev/cascade/releases/latest/download/SHA256SUMS) · [Update manifest](https://github.com/rshagiev/cascade/releases/latest/download/Cascade-stable.json)
 
 Windows installers use [NSIS 3.13](https://nsis.sourceforge.io/Download). [NSIS and LZMA source](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/).
 
