@@ -8,10 +8,14 @@
   Выберите, что пойдёт через VPN, а что останется на прямом соединении.
 </p>
 <p align="center">
-  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest"><strong>Скачать Cascade · 0.1.0 BETA</strong></a>
-  &nbsp;&nbsp;·&nbsp;&nbsp;
-  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip"><strong>Попробовать без роутера · Windows Demo</strong></a>
+  <strong>Скачать · 0.1.0 BETA</strong><br>
+  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.exe"><strong>Windows</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg"><strong>macOS</strong></a>
+  &nbsp; · &nbsp;
+  <strong>Linux</strong> <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.run">x64</a> / <a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.run">ARM64</a>
 </p>
+<p align="center"><a href="https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.exe">Попробовать без роутера · Windows Demo</a></p>
 
 ![В Cascade выбраны Telegram, ChatGPT и Discord. На глобусе видны пути через VPN и напрямую](media/services.png)
 
@@ -33,18 +37,15 @@
 
 ## Скачать
 
-| Система | Загрузка | После распаковки |
-| --- | --- | --- |
-| macOS · Apple Silicon | [Cascade для Mac](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.zip) | Откройте `Cascade.app` |
-| Windows · x64 | [Cascade для Windows](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.zip) | Откройте `Cascade.exe` |
-| Linux · x64 | [Cascade для Linux](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.tar.gz) | В папке Cascade запустите `./Cascade` |
-| Linux · ARM64 | [Cascade для Linux ARM64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.tar.gz) | В папке Cascade запустите `./Cascade` |
+- **[Windows x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.exe)** — откройте EXE. Cascade установится для вашего пользователя и запустится. В следующий раз откройте его из меню «Пуск».
+- **[macOS · Apple Silicon](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.dmg)** — откройте DMG, перетащите Cascade в Applications и запустите оттуда.
+- **Linux · [x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.run) / [ARM64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.run)** — откройте терминал в папке загрузки и выполните `sh Cascade-Linux-x64.run` или `sh Cascade-Linux-arm64.run`. Запускайте без sudo. После установки Cascade появится в меню приложений.
 
-**[Windows Demo](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip)** работает без роутера и без доступа к сети. Распакуйте ZIP и откройте `Cascade-Demo.exe`. Все данные и действия в демо условные.
+**[Windows Demo](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.exe)** открывается одним файлом без установки. Роутер и подключение к сети не нужны. Все действия в демо условные.
 
 ## Первое подключение
 
-1. Распакуйте архив целиком в папку, куда можно записывать файлы. Подключитесь к домашней сети и нажмите **«Найти роутер»**.
+1. Подключитесь к домашней сети и нажмите **«Найти роутер»**.
 2. Войдите с правами администратора. Для нового подключения выберите файл `.conf` от своего VPN-провайдера.
 3. Отметьте сервисы или выберите весь интернет. Нажмите **«Настроить VPN»** и дождитесь проверки связи.
 
@@ -59,3 +60,16 @@
 [Что вошло в выпуск и контрольные суммы](https://github.com/rshagiev/cascade-router-releases/releases/latest) · [Сообщить об ошибке](https://github.com/rshagiev/cascade-router-releases/issues)
 
 Вопросы видны всем. Укажите версию Cascade, систему и шаг, на котором возникла проблема. Не прикладывайте пароли, ключи, адреса, файлы конфигурации и резервные копии.
+
+<details>
+<summary>Архивы для ручной установки и проверка файлов</summary>
+
+[ZIP для Windows](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Windows-x64.zip) · [ZIP для Mac](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-macOS-arm64.zip) · [Linux x64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-x64.tar.gz) · [Linux ARM64](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Linux-arm64.tar.gz) · [ZIP демо](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-Demo-Windows-x64.zip)
+
+Распакуйте архив целиком. Сохраните имена папок и файлы рядом с приложением. Для обычной установки достаточно одной ссылки вверху страницы.
+
+[Суммы установщиков](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/INSTALLER-SHA256SUMS) · [Подпись Ed25519](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/INSTALLER-SHA256SUMS.sig) · [Суммы архивов](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/SHA256SUMS) · [Манифест обновлений](https://github.com/rshagiev/cascade-router-releases/releases/latest/download/Cascade-stable.json)
+
+Установщики Windows собраны с помощью [NSIS 3.13](https://nsis.sourceforge.io/Download). [Исходники NSIS и модуля LZMA](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/).
+
+</details>
