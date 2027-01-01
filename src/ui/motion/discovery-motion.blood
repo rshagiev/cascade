@@ -98,12 +98,17 @@ fn decode_plate(data:[u8]) -> Vec<u8> {
 fn discovery_sample(age:f32,prior:u64) -> f32 {
     if age<0.0 || prior>=303u64 {return age}
     let frame=router_frame(age)
-    if frame>prior+7u64 {return age}
+    if age<1720.0 && frame>prior+7u64 {return age}
     if age<1050.0 && prior<56u64 {
         return std.num.min<u64>(frame,prior+1u64).to_f32()*1000.0/60.0
     }
-    if prior>=57u64 && age>=1720.0 && age<5920.0 && frame>prior+1u64 {
-        return 1720.0+(prior+1u64-57u64).to_f32()*1000.0/60.0
+    if prior>=57u64 && age>=1720.0 && age<6100.0 && frame>prior+1u64 {
+        // Several small delays must not turn into one large jump. Allow
+        // 200 ms of drift, then recover gradually. A long seek is absolute.
+        let behind=frame-prior-1u64
+        if behind>=30u64 {return age}
+        let next=prior+1u64+behind/12u64
+        return 1720.0+(next-57u64).to_f32()*1000.0/60.0
     }
     age
 }
@@ -146,7 +151,7 @@ fn prepare_plate(s:State,path:str,mut buf:ArtCache,end:u64) needs {FrameCodec,st
     if !router_screen(s) || at_home(s) || m.found==0u64 || m.plate>=303u64 || buf.name!=path || end<m.found {return}
     let age=discovery_sample((end-m.found).to_f32()/1000000.0,m.plate)
     let next=plate_source(router_frame(age))
-    if next<=plate_source(m.plate) || (next==46u64 && !m.edge.is_none()) || std.sys.Clock.now()+7000000u64>end {return}
+    if next==buf.prepared || next<=plate_source(m.plate) || (next==46u64 && !m.edge.is_none()) || std.sys.Clock.now()+7000000u64>end {return}
     if decode_art(path,next,864u64,556u64,mut buf) {buf.prepared=next}
 }
 

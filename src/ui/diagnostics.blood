@@ -156,6 +156,11 @@ fn draw_diagnostic_scene(s:State,description:str,transit:f32,mut v:ui.View<Msg>)
                     v.text_box("support",preparation_help(prep),.Fill,.Hug,small)
                 }
             }
+            // The first outline is stationary. Leave room for the closed
+            // inspector and build its contents once the shutter moves.
+            if verified && cut>=298.0 {
+                v.rect("closed-inspector",ui.Box {w:.Fixed(298.0),h:.Fill})
+            } else {
             v.stack("inspector-reveal",ui.Box {w:.Fixed(298.0),h:.Fill,style:clip}) {mut v=>
                 let shift=18.0*(1.0-opacity)
                 v.col("rail-slot",ui.Box {pad:ui.Insets {left:12.0+shift,specified:true}}) {mut v=>
@@ -228,6 +233,7 @@ fn draw_diagnostic_scene(s:State,description:str,transit:f32,mut v:ui.View<Msg>)
                     let black=v.style(ui.Style {bg:.Some(ui.Color.srgb(0u8,0u8,0u8,1.0))})
                     v.rect("shutter",ui.Box {w:.Fixed(cut),h:.Fill,style:black})
                 }
+            }
             }
         }
     }

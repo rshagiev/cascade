@@ -123,3 +123,17 @@ test "lid samples survive alternating late wakes at the rounding boundary" {
     assert discovery_sample(6150.0,300u64)==6150.0
     assert discovery_sample(2800.0,167u64)==2800.0
 }
+
+test "accumulated late presentations never snap the lid to the next keyframe" {
+    // Measured wake on a loaded Mac. The preceding pose was 139,
+    // although the wall clock had already advanced to 147.
+    assert router_frame(discovery_sample(3213.6946,139u64))==140u64
+    for debt in 1u64..30u64 {
+        let age=1720.0+(140u64+debt-57u64).to_f32()*1000.0/60.0
+        let plate=router_frame(discovery_sample(age,139u64))
+        assert plate>=140u64 && plate<=142u64
+        if debt<12u64 {assert plate==140u64}
+    }
+    assert router_frame(discovery_sample(5970.3,302u64))==303u64
+    assert discovery_sample(4500.0,139u64)==4500.0
+}
