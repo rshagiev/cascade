@@ -388,7 +388,7 @@ def stage_loopback(temp,port):
     src.mkdir()
     for p in [ROOT/'package.blood', *(ROOT/'src').rglob('*.blood'),ROOT/'package.lock']: shutil.copyfile(p,src/p.name)
     (src/'packaging').mkdir()
-    for p in (ROOT/'packaging').glob('documents*'): shutil.copyfile(p,src/'packaging'/p.name)
+    for p in [*(ROOT/'packaging').glob('documents*'), ROOT/'packaging/codec.c']: shutil.copyfile(p,src/'packaging'/p.name)
     (src/'assets').mkdir()
     shutil.copyfile(ROOT/'assets/cascade.ico',src/'assets/cascade.ico')
     def replace(file, first, last, content):

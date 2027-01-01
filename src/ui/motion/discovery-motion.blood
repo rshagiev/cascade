@@ -87,15 +87,19 @@ fn decode_plate(data:[u8]) -> Vec<u8> {
     }
     move pixels
 }
-fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.Bytes,mut buf:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     router_clock(mut m,d,now)
     router_plate(mut m,path,mut index,mut buf,mut sh)
 }
-fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     let frame=router_frame(m.age)
     if frame==m.plate {return}
-    let pixels=read_plate(path,frame,mut index,mut buf)
-    if pixels.len()>0u64 { m.image=sh.replace_image(m.image,pixels.view_of(),864u64,556u64) }
+    if std.text.ends_with(path,".frm") {
+        m.image=upload_frame(path,frame,864u64,556u64,mut buf,m.image,mut sh)
+    } else {
+        let pixels=read_plate(path,frame,mut index,mut buf.data)
+        if pixels.len()>0u64 {m.image=sh.replace_image(m.image,pixels.view_of(),864u64,556u64)}
+    }
     m.plate=frame
 }
 

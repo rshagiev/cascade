@@ -49,7 +49,7 @@ fn meter_offset(s:State)->f32 {
     if delta>= -48.0 && delta<=48.0 {return 0.0}
     delta*(if s.earth.reduced {1.0} else {ramp_key(s.earth.idle-s.first.located,0.0,980.0)})
 }
-fn welcome_host(mut s:State,now:u64,raw:[u8],platePath:str,mut plates:std.bytes.Bytes,mut buf:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+fn welcome_host(mut s:State,now:u64,raw:[u8],platePath:str,mut plates:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     welcome_clock(mut s.earth,now)
     if s.first.returning && !s.earth.active && s.first.meterStart<0.0 {s.first.meterStart=s.earth.idle}
     let m=s.earth

@@ -1,0 +1,9 @@
+namespace cascade.candidate
+
+// Finder always opens the interactive offline demo. Only explicit CLI
+// requests can enter the agent. Unknown preview names must fail closed.
+pub fn main() -> u8 {
+    provide { cascade.FrameCodec, cascade.Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+        cascade.launch(true,true)
+    }
+}

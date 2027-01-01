@@ -743,19 +743,20 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
 }
 
 pub fn main() -> u8 {
-    provide { Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {launch(false)}
+    provide { FrameCodec, Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {launch(false)}
 }
-pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Process,std.sys.Random,std.sys.Stdio,std.os.Libc,std.tasks.Tasks} {
+pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,ui.WindowHost,ui.desktop.Host,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Process,std.sys.Random,std.sys.Stdio,std.os.Libc,std.tasks.Tasks} {
         let headless = (std.sys.Env.var_non_empty("CASCADE_OFFSCREEN_SMOKE") ?? "") == "1"
-        let args:Vec<str> = if demo {[]} else {std.os.args()}
+        let args:Vec<str> = if demo && !candidate {[]} else {std.os.args()}
         if args.len()>0u64 && args[0]=="--agent" {return agent_main(args)}
+        let previewChoice = args.len() == 1u64 && (std.text.starts_with(args[0],"--preview-prep") || std.text.starts_with(args[0],"--preview-setup") || args[0]=="--preview-welcome" || args[0] == "--preview-discovery" || args[0] == "--preview-choice" || args[0]=="--preview-profile" || args[0]=="--preview-profile-selected" || args[0] == "--preview-routes" || args[0]=="--preview-routes-telegram" || args[0] == "--preview-update" || args[0] == "--preview-zoom" || args[0]=="--preview-audit" || args[0]=="--preview-audit-slow")
+        if candidate && args.len()>0u64 && !previewChoice {return 2u8}
         if args.len()==1u64 && args[0]=="--diagnose" {return diagnose_router()}
         if args.len() > 0u64 && args[0] == "--status" {
             if args.len() < 2u64 || args.len() > 3u64 { return 2u8 }
             let pid = std.num.parse_u32(args[1]) ?? return 2u8
             return read_status(pid,if args.len() == 3u64 { args[2].clone() } else { "" })
         }
-        let previewChoice = args.len() == 1u64 && (std.text.starts_with(args[0],"--preview-prep") || std.text.starts_with(args[0],"--preview-setup") || args[0]=="--preview-welcome" || args[0] == "--preview-discovery" || args[0] == "--preview-choice" || args[0]=="--preview-profile" || args[0]=="--preview-profile-selected" || args[0] == "--preview-routes" || args[0]=="--preview-routes-telegram" || args[0] == "--preview-update" || args[0] == "--preview-zoom" || args[0]=="--preview-audit" || args[0]=="--preview-audit-slow")
         let connectionCheck=!demo && !headless && args.len()==1u64 && args[0]=="--check-network"
         let shareStatus = args.len() == 1u64 && args[0] == "--enable-status"
         let started = std.sys.Clock.now()
@@ -770,7 +771,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         }
         let documents = !demo && !previewChoice && !headless && !connectionCheck
         if documents && std.os.macos() {let _=document_event(1i32)}
-        let sh = ui.Window.open(840.0, 620.0, if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
+        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · FRM3 + Agent · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if documents && std.os.macos() {let _=document_event(2i32)}
@@ -780,7 +781,8 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         if demo && art=="" {return 2u8}
         let path = if !connectionCheck && !previewChoice && !shareStatus && !headless && args.len() > 0 && !is_conf(args[0]) { args[0].clone() } else { "$art/network-hardware-black.rgba" }
         let world=std.sys.Fs.read("$art/welcome.ink") ?? []
-        let image=if world.len()!=EARTH_BYTES {still_image(path,1320u64,440u64,mut sh)} else {ui.ImageId.none()}
+        let strips=if frame_file_size("$art/discovery.frm")>0u64 {".frm"} else if frame_file_size("$art/menu-turn.spans")>0u64 {".spans"} else {".rgba"}
+        let image=if world.len()!=EARTH_BYTES && path=="$art/network-hardware-black.rgba" {art_still("$art/network-hardware-black",strips,mut sh)} else if world.len()!=EARTH_BYTES {still_image(path,1320u64,440u64,mut sh)} else {ui.ImageId.none()}
         let cleanGlobeRgba = std.sys.Fs.read("$art/routes-globe-clean.rgba") ?? []
         let globeClean = cleanGlobeRgba.len() == 2331600u64
         let ownerGlobeRgba=if globeClean {[]} else {std.sys.Fs.read("$art/routes-globe-owner.rgba") ?? []}
@@ -807,12 +809,11 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         let etchVertical = if etchVerticalRaw.len() == 7680u64 { sh.upload_image(etchVerticalRaw.view_of(),2u64,960u64) } else { ui.ImageId.none() }
         let etchRed = if etchRedRaw.len() == 1280u64 { sh.upload_image(etchRedRaw.view_of(),160u64,2u64) } else { ui.ImageId.none() }
         let etchSearch = if etchSearchRaw.len() == 186048u64 { sh.upload_image(etchSearchRaw.view_of(),684u64,68u64) } else { ui.ImageId.none() }
-        let strips=if frame_file_size("$art/menu-turn.spans")>0u64 {".spans"} else {".rgba"}
         let flashRoot="$art/firmware"
         let cylinder=CylinderFrames {}
-        let frames=std.bytes.Bytes.new()
+        let frames=ArtCache {}
         let plates=std.bytes.Bytes.new()
-        let platePath="$art/discovery-giga.ink"
+        let platePath=if strips==".frm" {"$art/discovery.frm"} else {"$art/discovery-giga.ink"}
         let configDir=if demo {""} else {std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""}
         let state = State { etchLong,etchShort,etchVertical,etchRed,etchSearch,routeCatalog,globe,globeOwner,globeClean,image, profile: ProfilePicker { home:userHome.clone(),configDir:if std.path.is_abs(configDir) {configDir.clone()} else {std.path.join(userHome,".config")} } }
 
@@ -837,7 +838,8 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         // Offline review. Only an explicit file request may access local profiles. No worker,
         // discovery, connection, status endpoint or router operation starts.
         if demo || previewChoice {
-            if demo {demo_start(mut state)} else {
+            if demo && !previewChoice {demo_start(mut state)} else {
+            state.demo.active=demo
             state.visualPreview = true
             state.stage = .Choice
             if args[0]=="--preview-choice" || args[0]=="--preview-profile" || args[0]=="--preview-profile-selected" {
@@ -904,7 +906,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
                     replacement_tick(mut state,frameNow)
                     let frame=key_sample(state.work)
                     if prior!=frame {
-                        state.profileSolid=cylinder_host(art,frame,mut cylinder,mut frames,state.profileSolid,mut sh)
+                        state.profileSolid=cylinder_host(art,strips,frame,mut cylinder,mut frames,state.profileSolid,mut sh)
                     }
                     scene.invalidate()
                 }
@@ -1042,7 +1044,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
                     }
                     let sample=key_sample(state.work)
                     if sample!=lastKey {
-                        state.profileSolid=cylinder_host(art,sample,mut cylinder,mut frames,state.profileSolid,mut sh)
+                        state.profileSolid=cylinder_host(art,strips,sample,mut cylinder,mut frames,state.profileSolid,mut sh)
                         lastKey=sample
                     }
                     if state.work.keyTurn<48u64 {scene.invalidate()}

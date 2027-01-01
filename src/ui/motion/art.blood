@@ -1,0 +1,65 @@
+namespace cascade
+pub extern service FrameCodec {
+    fn models(w:u64,h:u64,size:u64,data:[u8],mut tables:[u8]) -> u64 = "cascade_models"
+    fn packet(w:u64,h:u64,channels:u64,key:u64,data:[u8],tables:[u8],anchor:[u8],mut dst:[u8]) -> u64 = "cascade_packet"
+    fn present(src:[u8],mut dst:[u8]) -> u64 = "cascade_expand"
+}
+// One session per animation host. Only the indexed header, one anchor and
+// one requested frame remain resident. A seek never walks earlier frames.
+struct ArtCache {
+    name:str="", anchorId:u64=999u64,
+    head:std.bytes.Bytes=std.bytes.Bytes.new(), tables:std.bytes.Bytes=std.bytes.Bytes.new(),
+    data:std.bytes.Bytes=std.bytes.Bytes.new(), anchor:std.bytes.Bytes=std.bytes.Bytes.new(),
+    gray:std.bytes.Bytes=std.bytes.Bytes.new(), output:std.bytes.Bytes=std.bytes.Bytes.new()
+}
+fn art_read(path:str,i:u64,head:[u8],mut dst:std.bytes.Bytes) -> bool needs {std.sys.Fs} {
+    let a=plate_word(head,24u64+i*4u64)
+    let b=plate_word(head,28u64+i*4u64)
+    b>a && b-a<=524288u64 && frame_read(path,a,b-a,mut dst)
+}
+fn decode_art(path:str,i:u64,w:u64,h:u64,mut a:ArtCache) -> bool needs {FrameCodec,std.sys.Fs} {
+    if path=="" || w==0u64 || h==0u64 || w>1320u64 || h>700u64 || i>=304u64 {return false}
+    let n=w*h*4u64
+    if a.name!=path {
+        a=ArtCache {}
+        let size=frame_file_size(path)
+        if size<36u64 || size>50000000u64 || !frame_read(path,0u64,28u64,mut a.data) {return false}
+        let k=plate_word(a.data.view_of(),24u64)
+        if k<36u64 || k>262144u64 || k>size || !frame_read(path,0u64,k,mut a.head) {return false}
+        let channels=plate_word(a.head.view_of(),12u64)
+        let m=if channels==1u64 {218u64*5120u64} else {440u64*5120u64}
+        a.tables.resize(m,0u8)
+        if FrameCodec.models(w,h,size,a.head.view_of(),mut a.tables.slice_mut(0u64,m))!=1u64 {return false}
+        a.anchor.resize(w*h*channels,0u8)
+        if channels==1u64 {a.gray.resize(w*h,0u8)}
+        a.output.resize(n,0u8)
+        a.name=path.clone()
+    }
+    let count=plate_word(a.head.view_of(),16u64)
+    if i>=count || w!=plate_word(a.head.view_of(),4u64) || h!=plate_word(a.head.view_of(),8u64) {return false}
+    let c=plate_word(a.head.view_of(),12u64)
+    let g=plate_word(a.head.view_of(),20u64)
+    let key=std.num.min<u64>(i/g*g+g/2u64,count-1u64)
+    if a.anchorId!=key {
+        a.anchorId=999u64
+        if !art_read(path,key,a.head.view_of(),mut a.data) {return false}
+        if FrameCodec.packet(w,h,c,1u64,a.data.view_of(),a.tables.view_of(),a.head.view_of(),mut a.anchor.slice_mut(0u64,w*h*c))!=1u64 {return false}
+        a.anchorId=key
+    }
+    if i==key {return FrameCodec.present(a.anchor.view_of(),mut a.output.slice_mut(0u64,n))==1u64}
+    if !art_read(path,i,a.head.view_of(),mut a.data) {return false}
+    if c==1u64 {
+        if FrameCodec.packet(w,h,c,0u64,a.data.view_of(),a.tables.view_of(),a.anchor.view_of(),mut a.gray.slice_mut(0u64,w*h))!=1u64 {return false}
+        return FrameCodec.present(a.gray.view_of(),mut a.output.slice_mut(0u64,n))==1u64
+    }
+    FrameCodec.packet(w,h,c,0u64,a.data.view_of(),a.tables.view_of(),a.anchor.view_of(),mut a.output.slice_mut(0u64,n))==1u64
+}
+fn still_packed(path:str,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,std.sys.Fs,ui.WindowHost} {
+    let cache=ArtCache {}
+    if !decode_art(path,0u64,1320u64,440u64,mut cache) {return ui.ImageId.none()}
+    sh.upload_image(cache.output.view_of(),1320u64,440u64)
+}
+fn art_still(base:str,strips:str,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,std.sys.Fs,ui.WindowHost} {
+    if strips==".frm" {return still_packed("$base.frm",mut sh)}
+    still_image("$base.rgba",1320u64,440u64,mut sh)
+}

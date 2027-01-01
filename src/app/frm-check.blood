@@ -1,0 +1,96 @@
+namespace cascade.frmcheck
+
+// Compare the native decoder with the original indexed plates and raw RGBA.
+// 256 signals a size or alpha mismatch. The only other permitted error is RGB.
+fn difference(a:[u8],b:[u8]) -> u64 {
+    if a.len()!=b.len() || a.len()==0u64 {return 256u64}
+    let largest=0u64
+    for i in 0u64..a.len() {
+        let x=a[i].to_u64()
+        let y=b[i].to_u64()
+        if x==y {continue}
+        if i%4u64==3u64 {return 256u64}
+        let delta=if x>y {x-y} else {y-x}
+        if delta>largest {largest=delta}
+    }
+    largest
+}
+fn tolerance(name:str,i:u64,n:u64) -> u64 {
+    if i==0u64 || i+1u64==n || (name=="discovery" && i==57u64) || (name=="cylinder" && i==176u64) {return 0u64}
+    3u64
+}
+
+fn check_one(a:str,b:str,name:str,w:u64,h:u64,n:u64) -> bool needs {cascade.FrameCodec,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let cache=cascade.ArtCache {}
+    let index=std.bytes.Bytes.new()
+    let buf=std.bytes.Bytes.new()
+    let size=w*h*4u64
+    for j in 0u64..n*2u64 {
+        let i=if j<n {j} else {n*2u64-j-1u64}
+        let plate=if name=="discovery" {cascade.read_plate("$a/discovery-giga.ink",i,mut index,mut buf)} else {[]}
+        if name!="discovery" {
+            let k=i/15u64
+            let raw=if name=="cylinder" {"$a/profile-cylinder-$k.rgba"} else {"$a/$name.rgba"}
+            let offset=if name=="cylinder" {i%15u64} else {i}
+            if !cascade.frame_read(raw,offset*size,size,mut buf) {return false}
+        }
+        let mid=std.sys.Clock.now()
+        if !cascade.decode_art("$b/$name.frm",i,w,h,mut cache) {return false}
+        let finish=std.sys.Clock.now()
+        let error=if name=="discovery" {difference(plate.view_of(),cache.output.view_of())} else {difference(buf.view_of(),cache.output.view_of())}
+        let _=std.sys.Stdio.write_out("$name $j $i ${finish-mid} $error\n") ?? ()
+        if error>tolerance(name,i,n) {return false}
+    }
+    true
+}
+pub fn main() -> u8 {
+    provide {cascade.FrameCodec,std.sys.Host,std.os.Libc} {
+        let args=std.os.args()
+        if args.len()!=2u64 {return 1u8}
+        if !check_one(args[0],args[1],"discovery",864u64,556u64,304u64) {return 2u8}
+        if !check_one(args[0],args[1],"menu-turn",490u64,284u64,91u64) {return 3u8}
+        if !check_one(args[0],args[1],"firmware-orbit",427u64,338u64,84u64) {return 4u8}
+        if !check_one(args[0],args[1],"firmware-merge",642u64,330u64,44u64) {return 5u8}
+        if !check_one(args[0],args[1],"cylinder",594u64,384u64,225u64) {return 6u8}
+        if check_return(args[0],args[1]) {0u8} else {7u8}
+    }
+}
+
+fn check_return(a:str,b:str) -> bool needs {cascade.FrameCodec,std.sys.Fs,std.sys.Clock,std.sys.Stdio} {
+    let cache=cascade.ArtCache {}
+    let index=std.bytes.Bytes.new()
+    let buf=std.bytes.Bytes.new()
+    let s=cascade.State {visualPreview:true,stage:.Router,device:cascade.preview_device()}
+    s.earth.ready=true
+    s.routerMotion.age=5820.0
+    let _=cascade.preview_reduce(mut s,.Back,ui.Cmds.new<cascade.Msg>())
+    if !s.earth.reverse || !s.earth.active || s.earth.fold!=5820.0 {return false}
+    let prior=999u64
+    for j in 0u64..700u64 {
+        cascade.welcome_clock(mut s.earth,1000000000u64+j*16666667u64)
+        if !s.earth.active {break}
+        let i=cascade.router_frame(s.earth.fold)
+        if i==prior {continue}
+        if i>prior {return false}
+        prior=i
+        let expected=cascade.read_plate("$a/discovery-giga.ink",i,mut index,mut buf)
+        let begin=std.sys.Clock.now()
+        if !cascade.decode_art("$b/discovery.frm",i,864u64,556u64,mut cache) {return false}
+        let finish=std.sys.Clock.now()
+        let error=difference(expected.view_of(),cache.output.view_of())
+        if error>tolerance("discovery",i,304u64) {return false}
+        let _=std.sys.Stdio.write_out("return $j $i ${finish-begin} $error\n") ?? ()
+    }
+    if prior!=0u64 || s.earth.active || s.earth.reverse {return false}
+    if cascade.decode_art("$b/discovery.frm",304u64,864u64,556u64,mut cache) {return false}
+    if cascade.decode_art("$b/discovery.frm",0u64,556u64,864u64,mut cache) {return false}
+    for name in ["network-hardware-black","discovery-hardware","discovery-choice-vector","discovery-outline"] {
+        let expected=std.sys.Fs.read("$a/$name.rgba") ?? return false
+        if !cascade.decode_art("$b/$name.frm",0u64,1320u64,440u64,mut cache) {return false}
+        if !(std.bytes.cmp(expected.view_of(),cache.output.view_of()) is .Equal) {return false}
+    }
+    // Re-enter after switching to four different headers and table sets.
+    let again=cascade.read_plate("$a/discovery-giga.ink",57u64,mut index,mut buf)
+    if !cascade.decode_art("$b/discovery.frm",57u64,864u64,556u64,mut cache) {return false}
+    difference(again.view_of(),cache.output.view_of())==0u64
+}

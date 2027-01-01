@@ -12,6 +12,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+ENTRY = 'cascade.candidate.main' if os.environ.get('CASCADE_TEST_CANDIDATE') == '1' else 'cascade.main'
 FIXTURE = runpy.run_path(str(ROOT / 'scripts/test-rci-loopback.py'))
 SWAP = runpy.run_path(str(ROOT / 'scripts/test-swap-rci.py'))
 PACK = dict(id='Fixture/Boundary', name='Boundary', scope='Global', popular=False,
@@ -42,10 +43,15 @@ def stage(root, port):
             return if remember_router(job) {0u8} else {1u8}
         }
         if args.len()>0u64 && args[0]=="--agent"'''.replace('@HOME@', str(root)).replace('@SECRET@', SECRET))
+    if ENTRY == 'cascade.candidate.main':
+        # The legacy benchmark lives behind a separate production entry.
+        # Enable only that comparator in the staged fixture, never in the app.
+        patch('cascade.blood', 'if candidate && args.len()>0u64 && !previewChoice',
+              'if candidate && args.len()>0u64 && !previewChoice && !(args.len()==1u64 && args[0]=="--diagnose")')
     (src / 'assets/route-catalog.json').write_text(json.dumps(CATALOG))
     exe = src / 'Cascade'
     subprocess.run([os.environ.get('BLOOD', str(Path.home() / '.blood/bin/blood')),
-                    '--db', str(root / 'db'), 'build', 'cascade.main', '-o', str(exe)], cwd=src, check=True, timeout=300)
+                    '--db', str(root / 'db'), 'build', ENTRY, '-o', str(exe)], cwd=src, check=True, timeout=300)
     return exe
 
 

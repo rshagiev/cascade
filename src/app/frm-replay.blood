@@ -1,0 +1,73 @@
+namespace cascade.frmreplay
+
+// Test-only entry. Exercise the real preview reducer and image hosts against
+// one offscreen surface. Synthetic times are for seeking, never FPS estimates.
+pub fn main() -> u8 {
+    provide {cascade.FrameCodec,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live,std.sys.Host,std.os.Libc} {
+        let args=std.os.args()
+        if args.len()!=1u64 {return 1u8}
+        let art=args[0].clone()
+        let world=std.sys.Fs.read("$art/welcome.ink") ?? return 2u8
+        if world.len()!=cascade.EARTH_BYTES {return 3u8}
+        let sh=ui.Window.open(840.0,620.0,"Replay",ui.tokens.Theme.Dark,.Headless)
+        if !sh.is_open() {return 4u8}
+        defer sh.close()
+        let cache=cascade.ArtCache {}
+        let index=std.bytes.Bytes.new()
+        let cylinder=cascade.CylinderFrames {}
+        let s=cascade.State {}
+        s.earth.ready=true
+        cascade.demo_start(mut s)
+        let path="$art/discovery.frm"
+        let now=10000000000u64
+        let menu=cascade.State {stage:.Choice}
+        let f=cascade.FlashUI {approach:true,component:true,phase:.Backup}
+        for pass in 0u64..10u64 {
+            let _=cascade.preview_reduce(mut s,.Next,ui.Cmds.new<cascade.Msg>())
+            if !s.earth.active || s.stage!=.Router {return 5u8}
+            for ms in [0u64,5500u64,8890u64] {
+                cascade.welcome_host(mut s,now+ms*1000000u64,world.view_of(),path,mut index,mut cache,mut sh)
+            }
+            now+=9000000000u64
+            for ms in [0u64,940u64,1720u64,3500u64,5820u64] {
+                let prior=s.routerMotion.plate
+                cascade.router_tick(mut s.routerMotion,s.device,now+ms*1000000u64,path,mut index,mut cache,mut sh)
+                // On re-entry frame zero can still be uploaded from the return.
+                // Only a new plate should evict the previous scene's tables.
+                if s.routerMotion.image.is_none() || (prior!=s.routerMotion.plate && cache.name!=path) {return 6u8}
+            }
+            if s.routerMotion.plate!=303u64 {return 7u8}
+            now+=6000000000u64
+            let _=cascade.preview_reduce(mut s,.Back,ui.Cmds.new<cascade.Msg>())
+            if s.stage!=.Welcome || !s.earth.reverse {return 8u8}
+            for ms in [0u64,1000u64,2000u64,7000u64,11000u64] {
+                cascade.welcome_host(mut s,now+ms*1000000u64,world.view_of(),path,mut index,mut cache,mut sh)
+            }
+            if s.earth.active || s.earth.disk.is_none() || s.routerMotion.plate!=0u64 {return 9u8}
+            now+=12000000000u64
+
+            menu.stage=.Choice;menu.menu.time=0u64
+            for step in 0u64..5u64 {
+                if step==3u64 {menu.stage=.Router}
+                cascade.menu_host(mut menu,now+step*750000000u64,art,".frm",mut cache,mut sh)
+                if menu.menu.image.is_none() || (step>0u64 && cache.name!="$art/menu-turn.frm") {return 10u8}
+            }
+            if menu.menu.frame!=0u64 {return 11u8}
+            for i in [0u64,176u64,224u64,176u64,0u64] {
+                s.profileSolid=cascade.cylinder_host(art,".frm",i,mut cylinder,mut cache,s.profileSolid,mut sh)
+                if s.profileSolid.is_none() || cache.name!="$art/cylinder.frm" {return 12u8}
+            }
+            f.opened=0u64;f.epoch=0u64;f.phase=.Backup;f.elapsed=0.0
+            for ms in [0u64,790u64,1390u64,14605u64,15120u64,15690u64] {
+                cascade.flash_host(mut f,s.device.snapshot,true,now+ms*1000000u64,"$art/firmware",".frm",mut cache,mut sh)
+                if ms==14605u64 && (f.contact.is_none() || f.frame!=0u64) {return 15u8}
+                if ms==15120u64 && f.frame!=20u64 {return 16u8}
+                if f.focus.is_none() || (ms<1400u64 && cache.name!="$art/firmware-orbit.frm") {return 13u8}
+            }
+            if f.contact.is_none() || f.frame!=43u64 || cache.name!="$art/firmware-merge.frm" {return 14u8}
+            now+=16000000000u64
+            let _=std.sys.Stdio.write_out("pass $pass welcome router return menu cylinder orbit merge OK\n") ?? ()
+        }
+        0u8
+    }
+}

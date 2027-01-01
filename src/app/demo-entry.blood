@@ -2,5 +2,5 @@ namespace cascade.demo
 
 // Separate build target. No command-line switch can turn Demo into Cascade.
 pub fn main() -> u8 {
-    provide { cascade.Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {cascade.launch(true)}
+    provide { cascade.FrameCodec, cascade.Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {cascade.launch(true)}
 }
