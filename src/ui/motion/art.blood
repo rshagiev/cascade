@@ -7,6 +7,7 @@ pub extern service FrameCodec {
 // One session per animation host. Only the indexed header, one anchor and
 // one requested frame remain resident. A seek never walks earlier frames.
 struct ArtCache {
+    prepared:u64=999u64,
     name:str="", anchorId:u64=999u64,
     head:std.bytes.Bytes=std.bytes.Bytes.new(), tables:std.bytes.Bytes=std.bytes.Bytes.new(),
     data:std.bytes.Bytes=std.bytes.Bytes.new(), anchor:std.bytes.Bytes=std.bytes.Bytes.new(),
@@ -18,6 +19,7 @@ fn art_read(path:str,i:u64,head:[u8],mut dst:std.bytes.Bytes) -> bool needs {std
     b>a && b-a<=524288u64 && frame_read(path,a,b-a,mut dst)
 }
 fn decode_art(path:str,i:u64,w:u64,h:u64,mut a:ArtCache) -> bool needs {FrameCodec,std.sys.Fs} {
+    a.prepared=999u64
     if path=="" || w==0u64 || h==0u64 || w>1320u64 || h>700u64 || i>=304u64 {return false}
     let n=w*h*4u64
     if a.name!=path {

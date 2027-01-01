@@ -15,6 +15,7 @@ fn ramp_key(p:f32,a:f32,b:f32) -> f32 {smooth_unit((p-a)/(b-a))}
 fn pick_branch(mut s:State,intent:Intent) {
     if s.stage!=.Choice {return}
     choose_task(mut s,intent)
+    if s.stage==.Optimize && s.earth.reduced {return}
     if planet_available(s) || s.stage==.Connection && intent==.Replace && !s.profileKey.is_none() && !s.profileLock.is_none() {
         s.flight=KeyFlight {active:true,p:0.0}
     }

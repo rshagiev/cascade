@@ -7,6 +7,7 @@ fn planet_available(s:State) -> bool {
     (s.stage==.Optimize && s.work.intent==.Optimize && !s.menu.knobs.is_none())
 }
 fn reverse_planet(mut s:State) -> bool {
+    if s.stage==.Optimize && s.earth.reduced {return false}
     if !planet_available(s) || previous(s)!=.Choice || (s.stage==.Optimize && s.auditUi.applying) {return false}
     s.flight.active=true;s.flight.back=true
     true
@@ -136,7 +137,7 @@ fn planet_flight(s:State,mut v:ui.View<Msg>) {
     } else {
         let open=ramp_key(p,0.16,0.84)
         let x=flight_mix(469.73,643.4,open)
-        let y=flight_mix(313.5,if audit_ready(s) {221.0} else {284.0},open)
+        let y=flight_mix(313.5,65.0+AUDIT_CY,open)
         let r=flight_mix(18.58,50.0*329.2/220.0,open)
         let mat=v.style(ui.Style {opacity:ramp_key(p,0.34,0.88)})
         if p>0.34 {

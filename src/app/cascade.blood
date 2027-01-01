@@ -771,7 +771,7 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
         }
         let documents = !demo && !previewChoice && !headless && !connectionCheck
         if documents && std.os.macos() {let _=document_event(1i32)}
-        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · FRM3 + Agent · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
+        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · Candidate · Astra Motion · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if documents && std.os.macos() {let _=document_event(2i32)}
@@ -939,6 +939,7 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                 let frame = scene.step_host_with(state,mut sh,draw)
                 let _ = sh.present(mut scene,frame,scene.wants_frame())
                 if headless { break }
+                prepare_plate(state,platePath,mut frames,frameEnd)
                 let count = sh.poll_window(poll_budget(frameEnd,std.sys.Clock.now()),mut events,mut scene,metrics)
                 finish_frame(frameEnd)
                 if frameClock.presented<2u64 {settle_launch(mut frameClock,mut state,frameEnd,std.sys.Clock.now())}
@@ -1107,6 +1108,7 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                 }
                 // Handle a password paste in the same native event turn, before routing the
                 // generic text-field clipboard action. No queued request or stale focus snapshot.
+                prepare_plate(state,platePath,mut frames,frameEnd)
                 let count = sh.poll_window(poll_budget(frameEnd,std.sys.Clock.now()), mut events, mut scene, metrics)
                 finish_frame(frameEnd)
                 if frameClock.presented<2u64 {settle_launch(mut frameClock,mut state,frameEnd,std.sys.Clock.now())}

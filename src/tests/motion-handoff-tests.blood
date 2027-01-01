@@ -1,0 +1,112 @@
+namespace cascade
+
+test "router slide starts and stops at rest without losing the 600 ms landing" {
+    let last=0.0f32
+    for i in 0u64..37u64 {
+        let age=i.to_f32()*600.0/36.0
+        let travel=149.0*router_slide(age)
+        assert travel>=last && travel-last<7.5
+        if i==1u64 || i==36u64 {assert travel-last<1.0}
+        assert router_frame(age)==i
+        last=travel
+    }
+    assert last==149.0 && router_slide(-1.0)==0.0
+    assert router_frame(940.0)==57u64 && router_frame(1720.0)==57u64
+}
+
+test "WAN approaches from behind the lid and finishes at the first trace in either direction" {
+    let last=wan_pose(0u64)
+    for i in 1u64..304u64 {
+        let p=wan_pose(i)
+        assert p.height<=last.height+0.001 && last.height-p.height<2.5
+        assert p.x>=last.x && p.x-last.x<0.5
+        if i<=150u64 || i>=199u64 {assert p.transmission==0.0}
+        if i>=150u64 && i<=198u64 {
+            assert p.elbow>p.height && p.end>p.elbow && p.bendX==p.x
+            assert p.transmission>=last.transmission
+        }
+        let reverse=wan_pose(router_frame(if i<57u64 {i.to_f32()*1000.0/60.0} else {1720.0+(i-57u64).to_f32()*1000.0/60.0}))
+        assert reverse.x==p.x && reverse.end==p.end && reverse.transmission==p.transmission
+        last=p
+    }
+    assert std.f32.abs(last.x-584.754)<0.001 && std.f32.abs(last.end-142.264)<0.001
+}
+
+test "return signal leaves the city on camera without spilling a canvas or teleporting on Escape" {
+    let nodes=earth_nodes();let lead=earth_arcs()[0]
+    for idle in [0.0f32,2100.0,4100.0] {
+        for turn in [1.0f32,0.665,0.621,0.575,0.56] {
+            let from=std.num.min<f32>(turn,0.65)
+            let prev=1.0f32
+            for i in 0u64..121u64 {
+                let t=flight_mix(from,0.49,i.to_f32()/120.0)
+                let l=earth_lens(idle,t)
+                let u=return_packet(l.packet,t,turn,city_departure(idle,turn))
+                let point=e_route(nodes,lead,u)
+                let q=e_screen(l,point)
+                assert e_depth(l,point)>0.018 && q.y>0.0 && q.y<575.0 && q.x>0.0 && q.x<838.0
+                assert u<=prev+0.00001
+                if i==0u64 {
+                    let center=e_screen(l,nodes[0])
+                    assert u==1.0 && std.f32.abs(q.y-center.y)<1.0
+                }
+                if i==120u64 {assert std.f32.abs(u-l.packet)<0.00001}
+                prev=u
+            }
+        }
+        for i in 0u64..130u64 {
+            let t=i.to_f32()/200.0
+            let l=earth_lens(idle,t)
+            if t<0.55 {assert return_packet(l.packet,t,t,city_departure(idle,t))==l.packet}
+            for layer in 0u64..3u64 {
+                let c=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:838.0,h:575.0},0u64)
+                earth_main_arc(mut c,l,t,true,layer,1.0,true)
+                assert c.dropped()==0u64
+            }
+        }
+    }
+}
+
+test "optimization reserves the caption across pending failure retry resize and reduced motion" {
+    let right=ui.Id.root().child("window-frame").child("root").child("body").child("network").child("audit-surface").child("audit-columns").child("right")
+    let empty=ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    for reduced in [false,true] {
+        let s=State {stage:.Optimize,visualPreview:true,auditPending:true}
+        s.earth.reduced=reduced
+        for width in [840.0f32,1040.0] {
+            let scene=ui.Scene.new<Msg>(width,width-220.0)
+            let shell=ui.FakeShell {}
+            audit_reset_ui(mut s);s.auditPending=true
+            for i in 0u64..6u64 {
+                if i==1u64 {s.auditPending=false;s.auditUi.reveal.failed=true}
+                if i==2u64 {audit_reset_ui(mut s)}
+                if i==3u64 {
+                    for j in 0u64..87u64 {audit_tick(mut s,1000000000u64+j*50000000u64)}
+                    assert audit_ready(s)
+                    assert audit_caption_alpha(s)==(if reduced {1.0} else {0.0})
+                }
+                if i==4u64 {audit_tick(mut s,5600000000u64);assert audit_caption_alpha(s)==1.0}
+                if i==5u64 {let _=preview_reduce(mut s,.AuditRepeat,ui.Cmds.new<Msg>())}
+                scene.invalidate()
+                let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+                let orb=scene.rect_of(right.child("orb")) ?? empty
+                let caption=scene.rect_of(right.child("caption")) ?? empty
+                assert orb.y+AUDIT_CY==221.0 && caption.y==orb.y && caption.h==432.0
+                assert (scene.rect_of(right.child("caption").child("main")) is .Some(_)) == (i==3u64 || i==4u64)
+                if i<3u64 || i==5u64 {assert audit_caption_alpha(s)==0.0}
+            }
+        }
+    }
+}
+
+test "reveal spends short scheduling slips in the hold without slowing the next scene" {
+    let prior=0u64
+    for i in 1u64..57u64 {
+        let age=i.to_f32()*1000.0/60.0+if i==14u64 {12.0} else {0.0}
+        prior=router_frame(reveal_age(age,prior))
+        assert prior==i
+        if i>=47u64 {assert plate_source(i)==57u64}
+    }
+    assert reveal_age(-1.0,0u64)==-1.0 && reveal_age(500.0,3u64)==500.0
+    assert reveal_age(1720.0,56u64)==1720.0 && reveal_age(5820.0,201u64)==5820.0
+}

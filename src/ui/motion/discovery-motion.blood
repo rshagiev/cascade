@@ -5,7 +5,7 @@ namespace cascade
 @derive(Copy) struct RouterMotion {
     failedAt:u64=0u64, failedAge:f32=0.0, generation:u64=0u64, start:u64=0u64, found:u64=0u64, verified:u64=0u64,
     age:f32=6000.0, facts:f32=3000.0, scan:f32=0.0, pulse:f32=0.0,
-    plate:u64=304u64, image:ui.ImageId=ui.ImageId.none()
+    edge:ui.ImageId=ui.ImageId.none(), plate:u64=304u64, image:ui.ImageId=ui.ImageId.none()
 }
 fn router_screen(s:State) -> bool {
     !s.updateOpen && (s.stage==.Router || s.stage==.Searching || s.stage==.NotFound)
@@ -23,7 +23,12 @@ fn timing(x:f32,a:f32,b:f32,d:f32) -> f32 {
     bezier_value((lo+hi)*0.5,b,1.0)
 }
 fn css_ease(x:f32) -> f32 { timing(x,0.25,0.1,0.25) }
-fn router_slide(age:f32) -> f32 { timing(age/600.0,0.22,0.68,0.26) }
+// Pick up the stationary outline without a velocity cut. Keep the early
+// clearance for the inspector and the original 600 ms landing.
+fn router_slide(age:f32) -> f32 {
+    let t=unit(age/600.0)
+    t*t*(6.0-8.0*t+3.0*t*t)
+}
 fn router_frame(age:f32) -> u64 {
     if age<940.0 {return (unit(age/940.0)*56.4+0.5).to_u64()}
     57u64+(unit((age-1720.0)/4100.0)*246.0+0.5).to_u64()
@@ -87,20 +92,56 @@ fn decode_plate(data:[u8]) -> Vec<u8> {
     }
     move pixels
 }
+// During the short reveal a late wake followed by a short frame used
+// to skip a plate, then repeat one. Spend up to six ticks of the authored
+// hold on catching up. Do not slow a seek, the lid, or any device clock.
+fn reveal_age(age:f32,prior:u64) -> f32 {
+    if age<0.0 || age>=1050.0 || prior>=56u64 {return age}
+    let frame=router_frame(age)
+    if frame>prior+7u64 {return age}
+    std.num.min<u64>(frame,prior+1u64).to_f32()*1000.0/60.0
+}
 fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     router_clock(mut m,d,now)
+    m.age=reveal_age(m.age,m.plate)
     router_plate(mut m,path,mut index,mut buf,mut sh)
 }
+fn load_plate(path:str,frame:u64,id:ui.ImageId,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
+    if std.text.ends_with(path,".frm") {
+        if buf.name==path && buf.prepared==frame {
+            buf.prepared=999u64
+            return sh.replace_image(id,buf.output.view_of(),864u64,556u64)
+        }
+        return upload_frame(path,frame,864u64,556u64,mut buf,id,mut sh)
+    }
+    let pixels=read_plate(path,frame,mut index,mut buf.data)
+    if pixels.len()==0u64 {return id}
+    sh.replace_image(id,pixels.view_of(),864u64,556u64)
+}
+// 46..56 are identical. The closed plate (57) loses the outline in
+// one cut. Keep just the last outlined pose and dissolve it over 57.
+fn plate_source(frame:u64) -> u64 {if frame>46u64 && frame<57u64 {57u64} else {frame}}
 fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     let frame=router_frame(m.age)
     if frame==m.plate {return}
-    if std.text.ends_with(path,".frm") {
-        m.image=upload_frame(path,frame,864u64,556u64,mut buf,m.image,mut sh)
-    } else {
-        let pixels=read_plate(path,frame,mut index,mut buf.data)
-        if pixels.len()>0u64 {m.image=sh.replace_image(m.image,pixels.view_of(),864u64,556u64)}
+    if frame>=46u64 && frame<57u64 && m.edge.is_none() {
+        m.edge=load_plate(path,46u64,m.edge,mut index,mut buf,mut sh)
+    }
+    if frame!=46u64 && plate_source(frame)!=plate_source(m.plate) {
+        m.image=load_plate(path,plate_source(frame),m.image,mut index,mut buf,mut sh)
     }
     m.plate=frame
+}
+
+// Decode into the existing scratch buffer after submission. A missed
+// deadline, a seek or a scene change simply falls back to load_plate.
+fn prepare_plate(s:State,path:str,mut buf:ArtCache,end:u64) needs {FrameCodec,std.sys.Fs,std.sys.Clock} {
+    let m=s.routerMotion
+    if !router_screen(s) || at_home(s) || m.found==0u64 || m.plate>=303u64 || buf.name!=path || end<m.found {return}
+    let age=reveal_age((end-m.found).to_f32()/1000000.0,m.plate)
+    let next=plate_source(router_frame(age))
+    if next<=plate_source(m.plate) || (next==46u64 && !m.edge.is_none()) || std.sys.Clock.now()+7000000u64>end {return}
+    if decode_art(path,next,864u64,556u64,mut buf) {buf.prepared=next}
 }
 
 @derive(Copy) struct BoardSignal { distance:f32, opacity:f32 }
@@ -131,13 +172,34 @@ fn board_tip(mut c:ui.canvas.Ctx,s:BoardSignal,x:f32,y:f32,end:f32) {
     }
 }
 
+// The lid dissolves into black in the engraving, but its matte stays
+// opaque through plate 198. Approach the jack vertically during the lift.
+// Coordinates of both lips measured in the 864 x 556 discovery strip.
+@derive(Copy) struct WanPose {
+    x:f32, height:f32, bendX:f32, bendY:f32, elbow:f32, end:f32, transmission:f32
+}
+fn wan_pose(plate:u64) -> WanPose {
+    let f=std.num.min<u64>(plate,303u64).to_f32()
+    let q=smooth_unit(((f-57.0)/246.0-0.075)/0.86)
+    let x=535.8+48.954*q
+    let py=338.954+(142.264-338.954)*q
+    let lift=ramp_key(f,93.0,150.0)*(1.0-ramp_key(f,200.0,264.0))
+    let t=f-180.0
+    let lip=(165.0-2.16*t+0.006*t*t)*580.0/556.0
+    let jack=(235.8-1.54*t)*580.0/556.0
+    let height=306.0-256.0*ramp_key(f,76.0,238.0)
+    let y=377.0+(py-377.0)*q
+    let elbow=flight_mix(y,std.num.max<f32>(lip-6.0,height+18.0),lift)
+    WanPose {x,height,bendX:x-28.0*(1.0-lift),
+        bendY:flight_mix(266.0+(py-389.0)*q,height-38.0,lift),elbow,
+        end:flight_mix(y,jack+6.0,lift),transmission:if plate<199u64 {ramp_key(f,150.0,194.0)} else {0.0}}
+}
 fn wan_path(mut c:ui.canvas.Ctx,m:RouterMotion,scanning:bool,center:f32,top:f32,travel:f32,glow:f32) {
     let k=278.0/580.0
     let x=center-450.0*k
-    let q=smooth_unit(((m.age-1720.0)/4100.0-0.075)/0.86)
-    let cy=top+(306.0-256.0*q)*k
-    let px=x+(535.8+48.954*q)*k
-    let py=338.954+(142.264-338.954)*q
+    let pose=wan_pose(if m.plate>303u64 {0u64} else {m.plate})
+    let cy=top+pose.height*k
+    let px=x+pose.x*k
     let red=ui.Color.srgb(255u8,48u8,78u8,1.0)
     let style=ui.canvas.StrokeStyle {width:2.4*k,ink:if m.age>=0.0 || scanning {red} else {ui.Color.srgb(87u8,83u8,79u8,1.0)}}
     for i in 0u64..2u64 {
@@ -162,7 +224,10 @@ fn wan_path(mut c:ui.canvas.Ctx,m:RouterMotion,scanning:bool,center:f32,top:f32,
         if i==0u64 {st.s1=if scanning {1.0} else {unit((n-449.0)/554.0)}}
         if i==1u64 {st.s0=unit((n-544.0)/554.0);st.s1=unit((n-449.0)/554.0)}
         if st.s1>st.s0 {
-            c.cubic_bezier(joint,ui.canvas.Pt.new(x+188.0*k,cy-26.0*k),ui.canvas.Pt.new(px-28.0*k,top+(266.0+(py-389.0)*q)*k),ui.canvas.Pt.new(px,top+(377.0+(py-377.0)*q)*k),st)
+            c.cubic_bezier(joint,ui.canvas.Pt.new(x+188.0*k,cy-26.0*k),ui.canvas.Pt.new(x+pose.bendX*k,top+pose.bendY*k),ui.canvas.Pt.new(px,top+pose.elbow*k),st)
+            if pose.end>pose.elbow {
+                glyph_line(mut c,px,top+(pose.elbow-0.5)*k,px,top+pose.end*k,st)
+            }
         }
     }
 }
@@ -181,7 +246,23 @@ fn draw_giga(s:State,mut v:ui.View<Msg>) {
     v.canvas("wan",ui.Size {w:v.width(),h:v.height()}) {mut c,_=>wan_path(mut c,m,s.stage==.Searching && m.age<0.0,center,top,1.0,0.0)}
     v.col("giga",ui.Box {w:.Fixed(w+center-w*0.5),pad:ui.Insets {left:center-w*0.5,top,specified:true}}) {mut v=>
         v.stack("mechanism",ui.Box {w:.Fixed(w),h:.Fixed(278.0)}) {mut v=>
-            if !m.image.is_none() {v.image("plate",size,m.image)}
+            if m.plate!=46u64 && !m.image.is_none() {v.image("plate",size,m.image)}
+            if m.plate>=46u64 && m.plate<57u64 {
+                let fade=1.0-ramp_key(m.plate.to_f32(),46.0,57.0)
+                flash_image(mut v,"last-outline",m.edge,0.0,0.0,w,278.0,fade)
+            }
+            // Restore only the part seen through the fading lid. Stop at
+            // the back edge of the socket. Antennas and board stay opaque.
+            let pose=wan_pose(m.plate)
+            if pose.transmission>0.0 && !m.image.is_none() {
+                let k=278.0/580.0
+                v.canvas("wan-through-lid",size) {mut c,_=>
+                    let start=pose.elbow+3.0
+                    let tip=flight_mix(start,pose.end-6.0,ramp_key(m.plate.to_f32(),150.0,170.0))
+                    glyph_line(mut c,pose.x*k,start*k,pose.x*k,tip*k,
+                        ui.canvas.StrokeStyle {width:2.4*k,ink:ui.Color.srgb(255u8,48u8,78u8,pose.transmission)})
+                }
+            }
             if m.age>5320.0 && !m.image.is_none() {
                 let k=278.0/580.0
                 flash_footprint(mut v,s.flash.footprint,447.72*k,253.89*k,k,smooth_unit((m.age-5320.0)/450.0))

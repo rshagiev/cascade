@@ -1,6 +1,12 @@
 namespace cascade
 
 priv fn diagnostic_row(mut v:ui.View<Msg>,key:str,index:str,label:str,value:str,reveal:f32,complete:bool) {
+    // Keep the row's footprint, but don't shape six fully clipped lines
+    // on the first frame where the inspector replaces the welcome scene.
+    if reveal<=0.0 {
+        v.rect(key,ui.Box {w:.Fixed(266.0),h:.Fixed(35.0)})
+        return
+    }
     status_row(mut v,key,index,label,value,reveal,complete,266.0)
 }
 
@@ -213,7 +219,9 @@ fn draw_diagnostic_scene(s:State,description:str,transit:f32,mut v:ui.View<Msg>)
 
                 } else if s.device.access==.Active { credentials(s,mut v) }
                 }
-                if verified && ms>=0.0 && ms<300.0 {
+                // A scan already verified on arrival never showed a login
+                // form. Do not construct and fade one under the shutter.
+                if verified && s.routerMotion.verified>s.routerMotion.found && ms>=0.0 && ms<300.0 {
                     v.col("leaving",ui.Box {w:.Fixed(298.0),pad:ui.Insets {left:32.0+shift,top:diagnostic_form_top(),specified:true}}) {mut v=>credentials(s,mut v)}
                 }
                 if cut>0.0 {

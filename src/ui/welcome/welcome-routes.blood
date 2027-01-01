@@ -94,7 +94,22 @@ fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:
         }
     }
 }
-fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64) {
+// The outgoing camera overtakes the packet. On return, launch from the
+// city instead of waiting for that packet to cross the near plane again.
+// Back before the overtake retains the packet already in view.
+fn city_departure(idle:f32,t:f32) -> bool {
+    if t>=0.65 {return true}
+    if t<=0.49 {return false}
+    let l=earth_lens(idle,t)
+    let p=e_route(earth_nodes(),earth_arcs()[0],l.packet)
+    return e_depth(l,p)<=0.018 || e_screen(l,p).y>600.0
+}
+fn return_packet(packet:f32,t:f32,turn:f32,fromCity:bool) -> f32 {
+    if !fromCity {return packet}
+    let start=std.num.min<f32>(turn,0.65)
+    flight_mix(1.0,packet,ramp_key(start-t,0.0,start-0.49))
+}
+fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64,turn:f32,fromCity:bool) {
     let nodes=earth_nodes();let lead=earth_arcs()[0]
     let center=e_screen(l,nodes[0])
     let r=flight_mix(2.25,std.num.max<f32>(3.0,l.zoom*0.0028),ramp_key(t,0.36,0.6))
@@ -102,8 +117,11 @@ fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64) 
     audit_dot(mut c,center.x,center.y,r,ui.Color.srgb(0u8,0u8,0u8,1.0))
     c.arc(center,r,0.0,6.2831853,earth_stroke(0.85+ramp_key(t,0.58,0.65)*0.4,if reverse {0.72} else {0.53}))
     }
-    if t>=0.645 {return}
-    let packet=e_route(nodes,lead,l.packet)
+    let returning=reverse && t>0.0
+    if !returning && t>=0.645 {return}
+    let uHead=if returning {return_packet(l.packet,t,turn,fromCity)} else {l.packet}
+    let direction=if returning {ramp_key(t,0.0,0.16)*if fromCity {1.0} else {ramp_key(turn-t,0.0,0.014)}} else {0.0}
+    let packet=e_route(nodes,lead,uHead)
     let d=e_depth(l,packet);let head=e_screen(l,packet)
     let ink=ramp_key(t,0.18,0.42)
     let feather=ramp_key(t,0.49,0.556)
@@ -112,9 +130,9 @@ fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64) 
     let last=head
     if layer<2u64 {
         let front=layer==0u64
-        if !front && t>=0.62 {return}
-        let start=if front {l.packet} else {0.0}
-        let end=if front {1.0} else {l.packet}
+        if !front && !returning && t>=0.62 {return}
+        let start=if front {uHead} else {0.0}
+        let end=if front {1.0} else {uHead}
         let seen=false
         let steps=if front && feather>0.0 {80u64} else {200u64}
         for i in 0u64..(steps+1u64) {
@@ -128,33 +146,39 @@ fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64) 
                     // so the thin end reads like the sRGB reference on black.
                     let wash=fade*flight_mix(1.0,0.095+0.905*std.f32.pow(v,0.9),feather)
                     let a=wash*wash*0.88
-                    earth_segment(mut c,last,q,earth_stroke(0.88-0.2*feather,a*(1.0-0.42*feather)))
-                    if feather>0.0 {
+                    let line=earth_stroke(0.88-0.2*feather,a*(1.0-0.42*feather))
+                    if direction>0.0 {
+                        line.width=flight_mix(line.width,1.49,direction*ink)
+                        line.ink=ui.Color.mix_srgb(line.ink,earth_red(1.0),direction*ink)
+                    }
+                    earth_segment(mut c,last,q,line)
+                    if feather>0.0 && !returning {
                         earth_segment(mut c,last,q,earth_stroke(1.55,0.045*a*feather))
                         earth_segment(mut c,last,q,earth_stroke(3.0,0.016*a*feather))
                     }
                 } else {
-                    let line=earth_stroke(0.88+ink*0.61,1.0)
-                    line.ink=ui.Color.mix_srgb(line.ink,earth_red(1.0),ink)
+                    let line=earth_stroke(0.88+ink*0.61*(1.0-direction),1.0-0.64*direction)
+                    line.ink=ui.Color.mix_srgb(line.ink,earth_red(1.0),ink*(1.0-direction))
                     earth_segment(mut c,last,q,line)
                 }
             }
             seen=true;last=q
         }
     }
-    if layer<2u64 || d<=0.018 || t>=0.62 {return}
-    let radius=std.num.min<f32>(25.0,1.8+1.6*l.fly+std.num.max<f32>(0.0,l.zoom/d-1800.0)*0.00083)
+    if layer<2u64 || d<=0.018 || (!returning && t>=0.62) {return}
+    let radius=std.num.min<f32>(flight_mix(25.0,8.0,direction),1.8+1.6*l.fly+std.num.max<f32>(0.0,l.zoom/d-1800.0)*0.00083)
     let tail=flight_mix(18.0,86.0,l.fly)+radius*4.0
     let dist=0.0
     last=head
     for i in 1u64..241u64 {
         let u=i.to_f32()/240.0
-        if dist>=tail || u*u>=l.packet {break}
-        let p=e_route(nodes,lead,l.packet-u*u)
+        let along=if direction>=0.5 {uHead+u*u} else {uHead-u*u}
+        if dist>=tail || along<=0.0 || along>1.0 {break}
+        let p=e_route(nodes,lead,along)
         if e_depth(l,p)<0.016 {break}
         let z=e_screen(l,p)
         let w=1.85+1.25*l.fly+std.num.max<f32>(0.0,radius-4.0)*0.37
-        earth_segment(mut c,last,z,ui.canvas.StrokeStyle {width:w,ink:earth_red((1.0-dist/tail)*0.96),caps:ui.CAP_ROUND})
+        earth_segment(mut c,last,z,ui.canvas.StrokeStyle {width:w,ink:earth_red((1.0-dist/tail)*0.96*std.f32.abs(2.0*direction-1.0)),caps:ui.CAP_ROUND})
         let dx=z.x-last.x;let dy=z.y-last.y
         dist+=std.f32.sqrt(dx*dx+dy*dy);last=z
     }

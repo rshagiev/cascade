@@ -4,7 +4,7 @@ namespace cascade
 // may be waiting in Device while the camera is still above the Earth.
 @derive(Copy) struct WelcomeMotion { celebrate:bool=false,
     ready:bool=false, reduced:bool=false, active:bool=false, reverse:bool=false,
-    stamp:u64=0u64, idle:f32=0.0, elapsed:u64=0u64, p:f32=0.0, fold:f32=0.0,
+    turn:f32=1.0, fromCity:bool=true, stamp:u64=0u64, idle:f32=0.0, elapsed:u64=0u64, p:f32=0.0, fold:f32=0.0,
     meridian:u64=999u64,disk:ui.ImageId=ui.ImageId.none(),cloud:ui.ImageId=ui.ImageId.none()
 }
 fn at_home(s:State) -> bool {s.first.returning || (s.earth.ready && (s.stage==.Welcome || s.earth.active))}
@@ -21,6 +21,8 @@ fn return_home(mut s:State) {
         s.earth.elapsed=8890000000u64;s.earth.p=1.0
         s.earth.fold=std.num.clamp<f32>(s.routerMotion.age,0.0,5820.0)
     }
+    s.earth.turn=s.earth.p
+    s.earth.fromCity=city_departure(s.earth.idle,s.earth.p)
     s.earth.stamp=0u64;s.earth.active=true;s.earth.reverse=true
 }
 fn welcome_clock(mut m:WelcomeMotion,now:u64) {
@@ -89,7 +91,7 @@ fn draw_earth(s:State,mut v:ui.View<Msg>) {
             }
         }
         for i in 0u64..3u64 {
-            v.canvas("journey-$i",size) {mut c,_=>earth_main_arc(mut c,lens,t,m.reverse,i)}
+            v.canvas("journey-$i",size) {mut c,_=>earth_main_arc(mut c,lens,t,m.reverse,i,m.turn,m.fromCity)}
         }
         let ms=meter_time(s)
         if meter_screen(s) && ms>0.0 {
