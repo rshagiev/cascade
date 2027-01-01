@@ -99,8 +99,10 @@ fn decode_plate(data:[u8]) -> Vec<u8> {
 fn discovery_sample(age:f32,prior:u64) -> f32 {
     if age<0.0 || prior>=303u64 {return age}
     let frame=router_frame(age)
-    if age<1720.0 && frame>prior+7u64 {return age}
-    if age<1050.0 && prior<56u64 {
+    // The closed plate holds from 940 to 1720 ms. Spend up to about
+    // half of that hold on late poses. Compare elapsed time with the
+    // last presented pose, since the source index stops at 57.
+    if prior<56u64 && age<=prior.to_f32()*1000.0/60.0+400.0 {
         return std.num.min<u64>(frame,prior+1u64).to_f32()*1000.0/60.0
     }
     if prior>=57u64 && age>=1720.0 && age<6100.0 && frame>prior+1u64 {

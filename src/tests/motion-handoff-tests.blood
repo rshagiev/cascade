@@ -206,3 +206,21 @@ test "the first action is legible on arrival and fully visible with reduced moti
     s.earth.reduced=true;s.routerMotion.age=0.0
     assert arrival_action_ink(s)==1.0
 }
+
+test "two measured Metal stalls consume the closed hold without skipping outline poses" {
+    // Measured frame starts, in ms from landing. This used to jump
+    // twice by eight poses. The 1050 ms cutoff also broke late holds.
+    let starts=[318.893f32,402.023,465.773,483.629,499.370,515.955,532.471,
+        549.302,566.095,593.155,599.149,620.736,708.092,759.702,830.831,
+        869.690,888.448,903.461,919.746,936.448,953.670,969.910,986.481,
+        1004.495,1019.740,1037.194,1053.415,1070.116,1086.809,1103.786,1119.898,
+        1137.141,1153.871,1170.094,1186.429,1203.583,1220.338,1237.091,1253.258]
+    let prior=18u64
+    for age in starts {
+        let next=router_frame(discovery_sample(age,prior))
+        assert next==prior+1u64
+        prior=next
+    }
+    assert prior==57u64 && discovery_sample(1720.0,prior)==1720.0
+    assert discovery_sample(1450.0,40u64)==1450.0
+}
