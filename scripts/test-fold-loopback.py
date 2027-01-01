@@ -64,7 +64,7 @@ with HTTPServer(('127.0.0.1',0),Local) as server,tempfile.TemporaryDirectory() a
     (dst/'assets').mkdir()
     shutil.copyfile(ROOT/'assets/cascade.ico',dst/'assets/cascade.ico')
     (dst/'packaging').mkdir()
-    for f in (ROOT/'packaging').glob('documents*'):shutil.copyfile(f,dst/'packaging'/f.name)
+    for f in [*(ROOT/'packaging').glob('documents*'), ROOT/'packaging/codec.c']:shutil.copyfile(f,dst/'packaging'/f.name)
     for file,name,binding in [('bootstrap-web-lan.blood','web_source','fn web_source(t:WebTarget) -> str { if t.address=="192.168.44.1" {"127.0.0.1"} else {""}'),('rci-login.blood','gateway_pin','fn gateway_pin(address:str) -> str { if address=="192.168.44.1" {"fixture"} else {""}')]:
         p=dst/file
         t=p.read_text();i=t.index('fn '+name+'(')

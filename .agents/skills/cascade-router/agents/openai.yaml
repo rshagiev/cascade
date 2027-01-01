@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cascade Router"
+  short_description: "Проверить VPN и составить план маршрутов в Cascade"
+  default_prompt: "Используй $cascade-router и проверь покрытие YouTube без изменений."

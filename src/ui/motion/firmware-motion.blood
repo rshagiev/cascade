@@ -77,7 +77,7 @@ fn flash_descent(mut f:FlashUI,now:u64) {
     let scale=if f.phase==.Verify || f.phase==.Backup {4200.0} else if f.phase==.Check {7000.0} else {15500.0}
     f.elapsed=pos+std.num.min<f32>(dt*0.68,remaining*dt/scale)
 }
-fn flash_tick(mut f:FlashUI,preview:bool,now:u64,root:str,strips:str,mut frames:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+fn flash_tick(mut f:FlashUI,preview:bool,now:u64,root:str,strips:str,mut frames:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     if f.opened==0u64 || now<f.opened {f.opened=now}
     f.age=(if f.approach {0.0} else {2400.0})+(now-f.opened).to_f32()/1000000.0
     f.seconds=(now-f.opened).to_f32()*0.00000000046
@@ -244,7 +244,7 @@ fn draw_install_percent(mut v:ui.View<Msg>,value:u64,height:f32,opacity:f32) {
     }
 }
 
-fn flash_host(mut f:FlashUI,snap:Snapshot,preview:bool,now:u64,flashRoot:str,strips:str,mut frames:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs,std.sys.Clock} {
+fn flash_host(mut f:FlashUI,snap:Snapshot,preview:bool,now:u64,flashRoot:str,strips:str,mut frames:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs,std.sys.Clock} {
     if f.opened==0u64 {
         let glyphs=std.sys.Fs.read("$flashRoot-digit.rgba") ?? []
         f.oldStamp=flash_stamp(snap.version,glyphs,f.oldStamp,mut sh)

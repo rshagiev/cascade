@@ -1,0 +1,147 @@
+namespace cascade
+
+// Keep full ordered deltas in memory. Persist only intent and evidence hashes.
+struct AgentPlan {
+    target:str="", items:Vec<str>=[], delta:Vec<str>=[], draft:SetupDraft=SetupDraft {},
+    repairs:Vec<Repair>=[], dns:bool=false, routes:bool=false, effect:str="", block:str=""
+}
+fn agent_hash(value:str) -> str {std.enc.hex_str(std.crypto.sha256(value))}
+fn agent_target(s:Snapshot,q:AgentRequest) -> str {
+    if !inventory_known(s.inventory) {return ""}
+    if q.target=="" {return repair_target(s)}
+    if swap_contains(s.inventory.targets,q.target) {return q.target.clone()}
+    ""
+}
+fn agent_tunnel(s:Snapshot,target:str) -> str {
+    for d in s.inventory.details {
+        if d.id==target {return if d.active {"online"} else if d.linkKnown {"offline"} else {"unknown"}}
+    }
+    "unknown"
+}
+// Reuse the catalog overlap rules on the main forwarding table as well as
+// the configuration. Neither table proves reachability of a web service.
+fn agent_active(s:Snapshot) -> Option<Snapshot> {
+    if !s.auditRuntime.defaultKnown || !s.proof.hasGateway {return .None}
+    let a=Snapshot {routeState:.Counted,routeMappingKnown:true}
+    for line in s.proof.fold.active {
+        let p=std.text.split_whitespace(line)
+        if p.len()!=5u64 {return .None}
+        if p[0]=="default" || p[0]=="0.0.0.0/0" || !std.text.starts_with(p[3],"U") {continue}
+        let net=address_range(p[0]) ?? continue
+        a.routeRecords.push(RouteRecord {range:net,target:std.text.ascii_lower_str(p[2]),mode:.Manual})
+    }
+    a.routes=a.routeRecords.len()
+    .Some(move a)
+}
+fn agent_state(s:Snapshot,q:AgentRequest,pin:str,saved:str) -> AgentState {
+    let a=s.auditRuntime
+    let known=inventory_known(s.inventory)
+    let policy=audit_policy_summary(s.auditConfig)
+    let v=AgentState {router:agent_hash(pin),firmware:status_version(s.version),offer:status_version(s.offer),
+        update:match s.update {.Idle=>"idle",.Running=>"running",_=>"unknown"},
+        component:match s.wireguard {.Listed=>"installed",.Absent=>"absent",.Unknown=>"unknown"},
+        inventory:known,mapped:s.routeMappingKnown,saved:saved.clone(),
+        ipv4:if !a.defaultKnown {"unknown"} else if a.defaultVpn {"vpn_default"} else {"other_default"},
+        ipv6:if !a.ipv6Known {"unknown"} else if a.ipv6Default {"default"} else if s.proof.emptyV6 {"empty"} else if s.proof.localV6 {"lan_only"} else {"no_default"},
+        configKnown:s.auditConfig.known,policies:policy.assigned,uncertainPolicies:policy.uncertain,configuredDns:s.auditConfig.manualGuide.len(),
+        dnsKnown:a.dnsKnown,guideDns:a.dnsGuide,otherDns:a.dnsOther,viaVpn:dns_vpn_coverage(s),doh:s.auditConfig.doh,dot:s.auditConfig.dot}
+    if s.routeState==.Counted {v.routes=.Some(s.routes)}
+    if policy.uncertain>0u64 {v.blockers.push("policy_uncertain")}
+    if !known {v.blockers.push("inventory_unknown")}
+    if !s.routeMappingKnown {v.blockers.push("routes_unknown")}
+    if s.unknownEndpoint {v.blockers.push("endpoint_unknown")}
+    if s.update!=.Idle {v.blockers.push("update_not_idle")}
+    if saved!="matched" {v.blockers.push(if saved=="not_saved_by_operation" {"running_only"} else {"saved_$saved"})}
+    if !a.defaultKnown || !a.dnsKnown || !a.ipv6Known {v.blockers.push("runtime_incomplete")}
+    if known {
+        for t in s.inventory.targets {
+            if v.tunnels.len()==16u64 {v.blockers.push("tunnels_truncated");break}
+            v.tunnels.push(AgentTunnel {id:t.clone(),link:agent_tunnel(s,t)})
+        }
+    }
+    let target=agent_target(s,q)
+    v.selected=target.clone()
+    if known && s.inventory.targets.len()>1u64 && target=="" {
+        v.blockers.push(if q.op=="optimize" {"single_tunnel_required"} else {"select_target"})
+    }
+    if target!="" && agent_tunnel(s,target)!="online" {v.blockers.push("tunnel_not_online")}
+    if complete_read(s) && saved=="matched" {
+        if s.inventory.targets.len()==0u64 {v.actions.push("plan_setup")}
+        else {
+            if !s.unknownEndpoint && (target=="" || agent_tunnel(s,target)=="online") {v.actions.push("plan_routes")}
+            if target!="" && agent_tunnel(s,target)=="online" && safe_scan(s) && audit_candidate(s) {v.actions.push("plan_optimize")}
+            v.actions.push("plan_replace")
+        }
+        if update_catalog_complete(s.updateCatalog) {v.actions.push("plan_update")}
+    }
+    if q.catalog.packs.len()>0u64 && target!="" && s.routeMappingKnown {
+        let w=Work {target:target.clone()}
+        seed_existing_packs(mut w,q.catalog,s)
+        let active=Work {target:target.clone()}
+        if agent_active(s) is .Some(table) {seed_existing_packs(mut active,q.catalog,table)}
+        for i in 0u64..q.catalog.packs.len() {
+            let p=q.catalog.packs[i]
+            w.selectedPacks=[i];active.selectedPacks=[i]
+            let aligned=active.coverageKnown && agent_same_ranges(missing_ranges(q.catalog,w),missing_ranges(q.catalog,active))
+            let conflict=contains_pack(w.conflicts,i) || contains_pack(active.conflicts,i)
+            if conflict && !swap_contains(v.blockers,"route_conflict") {v.blockers.push("route_conflict")}
+            if !aligned && active.coverageKnown && !swap_contains(v.blockers,"active_diverged") {v.blockers.push("active_diverged")}
+            v.coverage.push(AgentCoverage {id:p.id.clone(),ranges:p.ranges.len(),configured:w.coveredCounts[i],
+                active:if active.coverageKnown {.Some(active.coveredCounts[i])} else {.None},
+                aligned,conflict})
+        }
+    }
+    move v
+}
+fn agent_same_ranges(a:Vec<AddressRange>,b:Vec<AddressRange>) -> bool {
+    if a.len()!=b.len() {return false}
+    for i in 0u64..a.len() {if a[i].first!=b[i].first || a[i].last!=b[i].last {return false}}
+    true
+}
+fn agent_plan(s:Snapshot,q:AgentRequest,v:AgentState,b:RouteScan) -> AgentPlan {
+    if !complete_read(s) {return AgentPlan {block:"snapshot_incomplete"}}
+    if v.saved!="matched" {return AgentPlan {block:"saved_diverged"}}
+    let target=agent_target(s,q)
+    if q.op=="optimize" && s.inventory.targets.len()!=1u64 {return AgentPlan {block:"single_tunnel_required"}}
+    if target=="" {return AgentPlan {block:if s.inventory.targets.len()>1u64 && q.target=="" {"select_target"} else {"target_unavailable"}}}
+    if agent_tunnel(s,target)!="online" {return AgentPlan {block:"tunnel_not_online"}}
+    let p=AgentPlan {target:target.clone()}
+    if q.op=="routes" {
+        if s.unknownEndpoint {return AgentPlan {block:"endpoint_unknown"}}
+        if v.coverage.len()==0u64 {return AgentPlan {block:"invalid_service"}}
+        for row in v.coverage {
+            if row.conflict {return AgentPlan {block:"route_conflict"}}
+            let active=row.active ?? return AgentPlan {block:"active_unknown"}
+            if !row.aligned || active!=row.configured {return AgentPlan {block:"active_diverged"}}
+        }
+        p.effect="add_ipv4_auto_reject_and_save"
+        p.draft=SetupDraft {base:s.stamp,commit:q.catalog.commit.clone(),packs:q.catalog.packs.clone()}
+        p.delta=route_delta(p.draft,target,b) ?? return AgentPlan {block:"route_conflict"}
+        for item in p.delta {
+            let net=fold_range(item) ?? return AgentPlan {block:"invalid_delta"}
+            p.items.push(fold_cidr(net))
+        }
+    } else if q.op=="optimize" {
+        if !safe_scan(s) {return AgentPlan {block:"unsafe_audit"}}
+        let choice=if q.names.len()==1u64 {q.names[0].clone()} else {"both"}
+        p.dns=choice!="routes" && resolver_bits(s.auditConfig)!=31u64
+        p.routes=choice!="dns" && s.proof.via!=31u64
+        p.effect="add_running_only_with_inverse"
+        p.repairs=repair_plan(s,p.dns,p.routes)
+        if (p.dns || p.routes) && p.repairs.len()==0u64 {return AgentPlan {block:"dns_requires_routes"}}
+        for op in p.repairs {
+            let kind=if op.kind==.Resolver {"resolver"} else {"host_route"}
+            p.items.push("$kind:${guide_dns()[op.index]}")
+        }
+    } else {return AgentPlan {block:"unsupported"}}
+    move p
+}
+fn agent_change(p:AgentPlan,q:AgentRequest) -> AgentChange {
+    let d=AgentChange {target:p.target.clone(),effect:p.effect.clone(),count:p.items.len(),offset:q.offset,
+        digest:agent_hash(std.json.encode(p.items))}
+    if q.details || q.op=="optimize" {
+        let end=std.num.min<u64>(p.items.len(),q.offset+32u64)
+        if q.offset<end {for i in q.offset..end {d.items.push(p.items[i].clone())}}
+    }
+    move d
+}

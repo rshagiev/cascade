@@ -1,7 +1,7 @@
 namespace cascade
 
 struct AuditRevealClock {
-    previous:u64=0u64, elapsed:u64=0u64, stalled:bool=false, started:bool=false,
+    readyAt:f32=0.0, previous:u64=0u64, elapsed:u64=0u64, stalled:bool=false, started:bool=false,
     finished:bool=false, failed:bool=false, repeat:bool=false, blink:u64=0u64
 }
 fn audit_begin(i:u64) -> u64 {
@@ -30,7 +30,7 @@ fn audit_reveal(mut s:State,now:u64) {
             }
         } else if r.elapsed>=audit_begin(i) {r.blink=r.elapsed-audit_begin(i)}
     }
-    if r.elapsed>=4280000000u64 && s.auditStep==9u8 {r.finished=true;audit_seed(mut s)}
+    if r.elapsed>=4280000000u64 && s.auditStep==9u8 {r.finished=true;r.readyAt=s.auditUi.clock;audit_seed(mut s)}
     s.auditUi.reveal=move r
 }
 fn begin_live_audit(mut s:State,controls:std.sync.Channel<AuthControl>) {

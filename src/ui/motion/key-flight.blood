@@ -15,6 +15,7 @@ fn ramp_key(p:f32,a:f32,b:f32) -> f32 {smooth_unit((p-a)/(b-a))}
 fn pick_branch(mut s:State,intent:Intent) {
     if s.stage!=.Choice {return}
     choose_task(mut s,intent)
+    if s.stage==.Optimize && s.earth.reduced {return}
     if planet_available(s) || s.stage==.Connection && intent==.Replace && !s.profileKey.is_none() && !s.profileLock.is_none() {
         s.flight=KeyFlight {active:true,p:0.0}
     }
@@ -39,7 +40,7 @@ fn menu_needs_frame(mut s:State) -> bool {
     if s.stage==.Welcome || s.stage==.Searching {s.menu.turn=0.0;s.menu.frame=99u64}
     false
 }
-fn menu_host(mut s:State,now:u64,art:str,strips:str,mut data:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+fn menu_host(mut s:State,now:u64,art:str,strips:str,mut data:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     if s.menu.landing<1.0 {landing_tick(mut s,now)}
     if s.flight.active {key_tick(mut s,now)}
     let m=s.menu
@@ -53,9 +54,9 @@ fn menu_host(mut s:State,now:u64,art:str,strips:str,mut data:std.bytes.Bytes,mut
     s.menu.image=upload_frame("$art/menu-turn$strips",i,490u64,284u64,mut data,m.image,mut sh)
     // The older static menu is used only if the moving plate is missing.
     if s.menu.image.is_none() && s.discovery.is_none() {
-        s.discovery=still_image("$art/discovery-hardware.rgba",1320u64,440u64,mut sh)
-        s.discoveryChoice=still_image("$art/discovery-choice-vector.rgba",1320u64,440u64,mut sh)
-        s.discoveryOutline=still_image("$art/discovery-outline.rgba",1320u64,440u64,mut sh)
+        s.discovery=art_still("$art/discovery-hardware",strips,mut sh)
+        s.discoveryChoice=art_still("$art/discovery-choice-vector",strips,mut sh)
+        s.discoveryOutline=art_still("$art/discovery-outline",strips,mut sh)
         s.choiceGrain=still_image("$art/choice-grain.rgba",768u64,216u64,mut sh)
         s.choiceGrainMiddle=still_image("$art/choice-grain-middle.rgba",768u64,216u64,mut sh)
         s.choiceGrainBottom=still_image("$art/choice-grain-bottom.rgba",768u64,216u64,mut sh)

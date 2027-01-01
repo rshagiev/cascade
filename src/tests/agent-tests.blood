@@ -1,0 +1,67 @@
+namespace cascade
+
+test "agent refuses ambiguous names, unknown scope and unconfirmed writes" {
+    let a=ServicePack {id:"Global/A",name:"alpha",scope:"",popular:false,ranges:["93.185.0.0/25"]}
+    let b=a.clone();b.id="Other/A"
+    let cat=RouteCatalog {commit:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",packs:[a.clone(),b.clone()]}
+    let q=agent_args(["--agent","plan","routes","ALPHA"]) ?? fail std.NotFound {}
+    assert agent_select(mut q,cat)=="ambiguous_service"
+    q.names=["global/a","Global/A"]
+    assert agent_select(mut q,cat)=="" && q.catalog.packs.len()==1u64
+    q.names=["Global/A","missing"]
+    assert agent_select(mut q,cat)=="unknown_service"
+    assert agent_args(["--agent","plan","routes"]) is .None
+    assert agent_args(["--agent","apply",agent_hash("id")]) is .None
+    assert agent_args(["--agent","apply",agent_hash("id"),"--confirm","extra"]) is .None
+    assert agent_args(["--agent","status","--confirm"]) is .None
+    assert agent_args(["--agent","plan","optimize","all"]) is .None
+    assert agent_args(["--agent","plan","setup","--profile","relative.conf"]) is .None
+}
+
+test "equal coverage counts do not prove equal ranges and unknown is not absent" {
+    let a=address_range("93.185.0.0/25") ?? fail std.NotFound {}
+    let b=address_range("93.185.0.128/25") ?? fail std.NotFound {}
+    assert !agent_same_ranges([a],[b])
+    let unknown=agent_state(Snapshot {},AgentRequest {verb:"status"},"fixture","unknown")
+    assert !unknown.inventory && unknown.routes is .None && unknown.actions.len()==0u64
+    assert unknown.ipv6=="unknown" && unknown.ipv4=="unknown" && !unknown.dnsKnown
+    let s=Snapshot {routeState:.Counted,routeMappingKnown:true,routes:1u64,update:.Idle,
+        routeRecords:[RouteRecord {range:a,target:"wireguard1",mode:.Auto}]}
+    s.inventory=Inventory {records:1u64,typed:1u64,targets:["Wireguard1"]}
+    s.auditRuntime.defaultKnown=true;s.proof.hasGateway=true
+    s.proof.fold.active=["93.185.0.128/25 0.0.0.0 Wireguard1 U 20"]
+    let q=AgentRequest {verb:"status",catalog:RouteCatalog {packs:[ServicePack {
+        id:"test",name:"test",scope:"",popular:false,ranges:["93.185.0.0/24"]}]}}
+    let v=agent_state(s,q,"fixture","matched")
+    assert v.coverage[0].configured==0u64 && v.coverage[0].active is .Some(0u64)
+    assert !v.coverage[0].aligned && swap_contains(v.blockers,"active_diverged")
+}
+
+test "agent ticket expiry, edit, device and generation guards" {
+    provide {std.sys.Host} {
+        let home=std.test.TempDir.new()?
+        defer home.close_quiet()
+        let path=home.join("ticket")?
+        let t=AgentTicket {issued:agent_time()-301i64,generation:"fixture",op:"routes",target:"Wireguard1",names:["Telegram"],fingerprint:"state",delta:"diff"}
+        let data=std.json.encode(t)
+        assert private_write(path,std.bytes.of_str(data).view_of()) && agent_load(path,agent_hash(data)) is .None
+        t.issued=agent_time()
+        data=std.json.encode(t)
+        assert private_write(path,std.bytes.of_str(data).view_of()) && agent_load(path,agent_hash(data)) is .Some(_)
+        assert private_write(path,"consumed") && agent_load(path,agent_hash(data)) is .None
+        let q=AgentRequest {verb:"plan",op:"routes"}
+        let s=Snapshot {}
+        let v=agent_state(s,q,"fixture","unknown")
+        let term=RciSession {target:WebTarget {address:"192.168.44.1",realm:"Keenetic Alpha",generation:7u64,port:80u16},pin:"one"}
+        let prior=agent_fingerprint(term,s,q,v)
+        term.pin="two"
+        assert agent_fingerprint(term,s,q,v)!=prior
+        let replies=std.sync.Channel.new<AuthResult>(1u64)
+        let controls=std.sync.Channel.new<AuthControl>(1u64)
+        let result=agent_session(mut term,s,q,home.path(),8u64,.Remembered,replies,controls)
+        assert result.code=="device_changed"
+        std.sync.Channel.release(move replies)
+        std.sync.Channel.release(move controls)
+        rci_close(move term)
+    }
+}

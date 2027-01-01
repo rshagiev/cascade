@@ -16,6 +16,14 @@ fn fixture_audit_rows() -> Vec<AuditRow> {
     ]
 }
 fn presented_audit_rows(s:State) -> Vec<AuditRow> { if s.visualPreview { fixture_audit_rows() } else { audit_rows(s.device.snapshot) } }
+// Same centre for the incoming flight, diagnostic scan and apply wave.
+// The caption owns the band below the orbit even before a result exists.
+const AUDIT_CY:f32=156.0
+fn audit_caption_alpha(s:State) -> f32 {
+    if !audit_ready(s) {return 0.0}
+    if s.earth.reduced || !s.auditUi.reveal.started {return 1.0}
+    smooth_unit((s.auditUi.clock-s.auditUi.reveal.readyAt)/0.22)
+}
 fn audit_ready(s:State) -> bool { s.stage==.Optimize && !s.auditPending && s.auditStep>=9u8 && (!s.auditUi.reveal.started || s.auditUi.reveal.finished) && !s.auditUi.reveal.failed }
 fn audit_seed(mut s:State) {
     s.auditUi.selected=[]
@@ -394,16 +402,15 @@ fn draw_audit(s:State,mut v:ui.View<Msg>) {
                     v.text_box("explanation",row.note,.Fill,.Hug,mono)
                 }
             } else {
-                let shift=v.spring("planet-lift",if ready {1.0} else {0.0},motion.Token {enter:motion.Spring {duration:0.85,bounce:0.0},exit:motion.Spring {duration:0.40,bounce:0.0}})
-                let cy=219.0-63.0*shift
                 v.stack("orb",ui.Box {w:.Fixed(right),h:.Fixed(398.0)}) {mut v=>
                     for layer in 0u64..9u64 {
-                        v.canvas("layer-$layer",ui.Size {w:right,h:398.0}) {mut c,_=>audit_globe(mut c,right,cy,s.auditUi.clock,ready,if s.auditUi.applying {s.auditUi.clock-s.auditUi.applyStart} else {-1.0},layer)}
+                        v.canvas("layer-$layer",ui.Size {w:right,h:398.0}) {mut c,_=>audit_globe(mut c,right,AUDIT_CY,if s.earth.reduced {0.0} else {s.auditUi.clock},ready && !s.earth.reduced,if s.auditUi.applying && !s.earth.reduced {s.auditUi.clock-s.auditUi.applyStart} else {-1.0},layer)}
                     }
                 }
-                if ready {
-                    v.col("caption",ui.Box {w:.Fixed(right),h:.Fixed(432.0),gap:7.0}) {mut v=>
-                        v.rect("clear",ui.Box {h:.Fixed(285.0)})
+                let caption=v.style(ui.Style {opacity:audit_caption_alpha(s)})
+                v.col("caption",ui.Box {w:.Fixed(right),h:.Fixed(432.0),gap:7.0,style:caption}) {mut v=>
+                    v.rect("clear",ui.Box {h:.Fixed(285.0)})
+                    if ready {
                         v.row("main",ui.Box {h:.Fixed(26.0),justify:.Center,align:.Center}) {mut v=>v.text("title",if !s.visualPreview && s.auditUi.step!=.None && !s.auditUi.applying && !s.auditUi.done {"Проверка остановлена"} else if s.auditUi.done {"Готово"} else if s.auditUi.applying {"Применяем изменения"} else if s.auditUi.selected.len()>0u64 {"Рекомендуем оптимизацию"} else {"Проверка завершена"},label)}
                         v.row("note",ui.Box {h:.Fixed(32.0),justify:.Center,align:.Center}) {mut v=>
                             v.text("description",if !s.visualPreview && s.auditUi.step!=.None {if s.auditUi.done && contains_pack(s.auditUi.completed,8u64) {"Сохранено на роутере"} else {apply_detail(s.auditUi)}} else if s.auditUi.done {let possible=0u64;for row in rows {if row.target!="" {possible=possible+1u64}};"Применено ${s.auditUi.completed.len()} из $possible · демо"} else if s.auditUi.applying {"Ожидаем подтверждения · демо"} else if s.visualPreview {"1 блокер · 1 критичное замечание"} else if s.auditUi.selected.len()>0u64 {if contains_pack(s.auditUi.selected,8u64) {"С сохранением на роутере"} else if live_selection(s) {"Без сохранения при перезагрузке"} else {"Отметьте маршруты DNS"}} else {"Подтверждённых исправлений нет"},mono)
@@ -413,8 +420,8 @@ fn draw_audit(s:State,mut v:ui.View<Msg>) {
             }
         }
     }
-        if s.auditUi.applying {
-            for layer in 0u64..3u64 {v.canvas("breath-wave-$layer",ui.Size {w:width,h:445.0}) {mut c,_=>audit_wave(mut c,width,445.0,left+20.0+right*0.5,156.0,s.auditUi.clock-s.auditUi.applyStart,layer)}}
+        if s.auditUi.applying && !s.earth.reduced {
+            for layer in 0u64..3u64 {v.canvas("breath-wave-$layer",ui.Size {w:width,h:445.0}) {mut c,_=>audit_wave(mut c,width,445.0,left+20.0+right*0.5,AUDIT_CY,s.auditUi.clock-s.auditUi.applyStart,layer)}}
         }
     }
 

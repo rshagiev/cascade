@@ -1,0 +1,363 @@
+namespace cascade
+
+test "router slide starts and stops at rest without losing the 600 ms landing" {
+    let last=0.0f32
+    for i in 0u64..37u64 {
+        let age=i.to_f32()*600.0/36.0
+        let travel=149.0*router_slide(age)
+        assert travel>=last && travel-last<7.5
+        if i==1u64 || i==36u64 {assert travel-last<1.0}
+        assert router_frame(age)==i
+        last=travel
+    }
+    assert last==149.0 && router_slide(-1.0)==0.0
+    assert router_frame(940.0)==57u64 && router_frame(1720.0)==57u64
+}
+
+test "WAN approaches from behind the lid and finishes at the first trace in either direction" {
+    let last=wan_pose(0u64)
+    for i in 1u64..304u64 {
+        let p=wan_pose(i)
+        assert p.height<=last.height+0.001 && last.height-p.height<2.5
+        assert p.x>=last.x && p.x-last.x<0.5
+        if i<=150u64 || i>=199u64 {assert lid_transmission(i,0.0)==0.0}
+        if i>=150u64 && i<=198u64 {
+            assert p.end>p.height && p.bendY<p.height && p.bendX>=p.x && p.bendX<=p.x+40.0
+            assert p.end*556.0/580.0>p.jack && p.jack>p.lip
+            for depth in [0.0f32,0.5,1.0] {
+                assert lid_transmission(i,depth)>=lid_transmission(i-1u64,depth)
+            }
+            assert lid_transmission(i,0.0)>=lid_transmission(i,1.0)
+        }
+        let reverse=wan_pose(router_frame(if i<57u64 {i.to_f32()*1000.0/60.0} else {1720.0+(i-57u64).to_f32()*1000.0/60.0}))
+        assert reverse.x==p.x && reverse.end==p.end && reverse.jack==p.jack && reverse.lip==p.lip
+        last=p
+    }
+    assert std.f32.abs(last.x-584.754)<0.001 && std.f32.abs(last.end-142.264)<0.001
+}
+
+test "return signal leaves the city on camera without spilling a canvas or teleporting on Escape" {
+    let nodes=earth_nodes();let lead=earth_arcs()[0]
+    for idle in [0.0f32,2100.0,4100.0] {
+        for turn in [1.0f32,0.665,0.621,0.575,0.56] {
+            let from=std.num.min<f32>(turn,0.65)
+            let prev=1.0f32
+            for i in 0u64..121u64 {
+                let t=flight_mix(from,0.49,i.to_f32()/120.0)
+                let l=earth_lens(idle,t)
+                let u=return_packet(l.packet,t,turn,city_departure(idle,turn))
+                let point=e_route(nodes,lead,u)
+                let q=e_screen(l,point)
+                assert e_depth(l,point)>0.018 && q.y>0.0 && q.y<575.0 && q.x>0.0 && q.x<838.0
+                assert u<=prev+0.00001
+                if i==0u64 {
+                    let center=e_screen(l,nodes[0])
+                    assert u==1.0 && std.f32.abs(q.y-center.y)<1.0
+                }
+                if i==120u64 {assert std.f32.abs(u-l.packet)<0.00001}
+                prev=u
+            }
+        }
+        for i in 0u64..130u64 {
+            let t=i.to_f32()/200.0
+            let l=earth_lens(idle,t)
+            if t<0.55 {assert return_packet(l.packet,t,t,city_departure(idle,t))==l.packet}
+            for layer in 0u64..3u64 {
+                let c=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:838.0,h:575.0},0u64)
+                earth_main_arc(mut c,l,t,true,layer,1.0,true)
+                assert c.dropped()==0u64
+            }
+        }
+    }
+}
+
+test "optimization reserves the caption across pending failure retry resize and reduced motion" {
+    let right=ui.Id.root().child("window-frame").child("root").child("body").child("network").child("audit-surface").child("audit-columns").child("right")
+    let empty=ui.Rect {x:0.0,y:0.0,w:0.0,h:0.0}
+    for reduced in [false,true] {
+        let s=State {stage:.Optimize,visualPreview:true,auditPending:true}
+        s.earth.reduced=reduced
+        for width in [840.0f32,1040.0] {
+            let scene=ui.Scene.new<Msg>(width,width-220.0)
+            let shell=ui.FakeShell {}
+            audit_reset_ui(mut s);s.auditPending=true
+            for i in 0u64..6u64 {
+                if i==1u64 {s.auditPending=false;s.auditUi.reveal.failed=true}
+                if i==2u64 {audit_reset_ui(mut s)}
+                if i==3u64 {
+                    for j in 0u64..87u64 {audit_tick(mut s,1000000000u64+j*50000000u64)}
+                    assert audit_ready(s)
+                    assert audit_caption_alpha(s)==(if reduced {1.0} else {0.0})
+                }
+                if i==4u64 {audit_tick(mut s,5600000000u64);assert audit_caption_alpha(s)==1.0}
+                if i==5u64 {let _=preview_reduce(mut s,.AuditRepeat,ui.Cmds.new<Msg>())}
+                scene.invalidate()
+                let _=scene.step_with(s,mut shell,ui.OutlineText {},draw)
+                let orb=scene.rect_of(right.child("orb")) ?? empty
+                let caption=scene.rect_of(right.child("caption")) ?? empty
+                assert orb.y+AUDIT_CY==221.0 && caption.y==orb.y && caption.h==432.0
+                assert (scene.rect_of(right.child("caption").child("main")) is .Some(_)) == (i==3u64 || i==4u64)
+                if i<3u64 || i==5u64 {assert audit_caption_alpha(s)==0.0}
+            }
+        }
+    }
+}
+
+test "reveal spends short scheduling slips in the hold without slowing the next scene" {
+    let prior=0u64
+    for i in 1u64..57u64 {
+        let age=i.to_f32()*1000.0/60.0+if i==14u64 {12.0} else {0.0}
+        prior=router_frame(discovery_sample(age,prior))
+        assert prior==i
+        if i>=47u64 {assert plate_source(i)==57u64}
+    }
+    assert discovery_sample(-1.0,0u64)==-1.0 && discovery_sample(500.0,3u64)==500.0
+    assert discovery_sample(1720.0,56u64)==1720.0 && discovery_sample(5820.0,201u64)==5820.0
+}
+
+test "lid samples survive alternating late wakes at the rounding boundary" {
+    let last=57u64
+    for i in 1u64..247u64 {
+        let age=1720.0+i.to_f32()*1000.0/60.0+if i%2u64==0u64 {7.4} else {9.0}
+        let frame=router_frame(discovery_sample(age,last))
+        assert frame==57u64+i
+        last=frame
+    }
+    assert discovery_sample(4000.0,66u64)==4000.0
+    assert discovery_sample(6150.0,300u64)==6150.0
+    assert discovery_sample(2800.0,167u64)==2800.0
+}
+
+test "accumulated late presentations never snap the lid to the next keyframe" {
+    // Measured wake on a loaded Mac. The preceding pose was 139,
+    // although the wall clock had already advanced to 147.
+    assert router_frame(discovery_sample(3213.6946,139u64))==140u64
+    for debt in 1u64..30u64 {
+        let age=1720.0+(140u64+debt-57u64).to_f32()*1000.0/60.0
+        let plate=router_frame(discovery_sample(age,139u64))
+        assert plate>=140u64 && plate<=142u64
+        if debt<12u64 {assert plate==140u64}
+    }
+    assert router_frame(discovery_sample(5970.3,302u64))==303u64
+    assert discovery_sample(4500.0,139u64)==4500.0
+}
+
+test "only a confirmed forward arrival may replace search labels" {
+    let s=State {earth:WelcomeMotion {ready:true,active:true,p:0.99},stage:.Searching,device:preview_device()}
+    assert !arriving_at_router(s) && arrival_mix(s)==0.0
+    s.stage=.Router
+    assert arriving_at_router(s) && arrival_mix(s)>0.5
+    s.earth.reverse=true
+    assert arrival_mix(s)==0.0
+    s.earth.reverse=false;s.earth.p=0.75
+    assert arriving_at_router(s) && arrival_mix(s)==0.0
+    s.earth.p=1.0
+    assert arrival_mix(s)==1.0 && arrival_ink(0.5)==0.0 && arrival_ink(1.0)==1.0
+    s.device.access=.Unavailable
+    assert !arriving_at_router(s)
+    s.device.access=.Active;s.device.routerAddress=""
+    assert !arriving_at_router(s)
+}
+
+test "partial discovery cannot start the reveal and a late retry starts from the outline" {
+    let requests=std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results=std.sync.Channel.new<DiscoveryResult>(4u64)
+    let jobs=std.sync.Channel.new<ProfileJob>(1u64)
+    let returns=std.sync.Channel.new<ProfileJob>(1u64)
+    let authjobs=std.sync.Channel.new<AuthJob>(1u64)
+    let replies=std.sync.Channel.new<AuthResult>(1u64)
+    let controls=std.sync.Channel.new<AuthControl>(1u64)
+    let s=State {earth:WelcomeMotion {ready:true}}
+    let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    assert requests.try_recv() is .Ok(.Scan {id:1u64})
+    let _=results.try_send(DiscoveryResult {id:1u64,name:"Incomplete",access:.Active})
+    let _=on(mut s,.SearchPoll {id:1u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    welcome_clock(mut s.earth,1u64)
+    welcome_clock(mut s.earth,8890000001u64)
+    router_clock(mut s.routerMotion,s.device,8890000001u64)
+    assert s.stage==.NotFound && s.device.routerName=="" && s.routerMotion.found==0u64
+    let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    assert requests.try_recv() is .Ok(.Scan {id:2u64})
+    let _=results.try_send(DiscoveryResult {id:1u64,name:"Previous",address:"192.0.2.2",access:.Active})
+    let _=on(mut s,.SearchPoll {id:2u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    router_clock(mut s.routerMotion,s.device,12000000000u64)
+    assert s.stage==.Searching && s.device.routerName=="" && s.routerMotion.age<0.0 && router_frame(s.routerMotion.age)==0u64
+    let _=results.try_send(DiscoveryResult {id:2u64,name:"Current",address:"192.0.2.1",access:.Active})
+    let _=on(mut s,.SearchPoll {id:2u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    router_clock(mut s.routerMotion,s.device,13000000000u64)
+    assert s.stage==.Router && s.device.routerName=="Current" && s.routerMotion.age==0.0
+    router_clock(mut s.routerMotion,s.device,13016666667u64)
+    assert router_frame(s.routerMotion.age)==1u64
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move controls)
+}
+
+test "the first action is legible on arrival and fully visible with reduced motion" {
+    let s=State {}
+    demo_start(mut s)
+    s.stage=.Router
+    s.routerMotion.found=1u64;s.routerMotion.age=0.0
+    assert can_continue(s) && arrival_action_ink(s)==0.4
+    s.routerMotion.age=60.0
+    assert arrival_action_ink(s)>0.4 && arrival_action_ink(s)<1.0
+    s.routerMotion.age=117.0
+    assert arrival_action_ink(s)==1.0
+    s.earth.reduced=true;s.routerMotion.age=0.0
+    assert arrival_action_ink(s)==1.0
+}
+
+test "two measured Metal stalls consume the closed hold without skipping outline poses" {
+    // Measured frame starts, in ms from landing. This used to jump
+    // twice by eight poses. The 1050 ms cutoff also broke late holds.
+    let starts=[318.893f32,402.023,465.773,483.629,499.370,515.955,532.471,
+        549.302,566.095,593.155,599.149,620.736,708.092,759.702,830.831,
+        869.690,888.448,903.461,919.746,936.448,953.670,969.910,986.481,
+        1004.495,1019.740,1037.194,1053.415,1070.116,1086.809,1103.786,1119.898,
+        1137.141,1153.871,1170.094,1186.429,1203.583,1220.338,1237.091,1253.258]
+    let prior=18u64
+    for age in starts {
+        let next=router_frame(discovery_sample(age,prior))
+        assert next==prior+1u64
+        prior=next
+    }
+    assert prior==57u64 && discovery_sample(1720.0,prior)==1720.0
+    assert discovery_sample(1450.0,40u64)==1450.0
+}
+
+test "the lid matte reveals the wire while the antennas and port remain solid" {
+    let image:Vec<u8>=[]
+    image.resize_u8(1921536u64,0u8)
+    let cover=(175u64*864u64+531u64)*4u64
+    let near=(225u64*864u64+538u64)*4u64
+    let port=(230u64*864u64+538u64)*4u64
+    let antenna=(175u64*864u64+559u64)*4u64
+    let left=(175u64*864u64+300u64)*4u64
+    for i in [cover,near,port,antenna,left] {
+        image[i+1u64]=15u8;image[i+3u64]=255u8
+    }
+    for frame in [150u64,199u64,204u64] {
+        lid_matte(frame,mut image.slice_mut(0u64,1921536u64))
+        assert image[cover+1u64]==15u8 && image[cover+3u64]==255u8
+    }
+    lid_matte(184u64,mut image.slice_mut(0u64,1921536u64))
+    assert image[cover+3u64]>0u8 && image[cover+3u64]<image[near+3u64] && image[near+3u64]<255u8
+    assert image[cover+1u64]>15u8 && image[cover+7u64]==0u8
+    for i in [port,antenna,left] {
+        assert image[i+3u64]==255u8 && image[i+1u64]==15u8
+    }
+}
+
+test "socket tracks the port in the two owner captures and across the lid cut" {
+    for frame in [184u64,198u64,199u64,204u64] {
+        let p=wan_pose(frame)
+        let edge=if frame==184u64 {230.0f32} else if frame==198u64 {209.0} else if frame==199u64 {207.0} else {200.0}
+        assert std.f32.abs(p.jack-edge)<1.0
+        let tip=p.end*556.0/580.0
+        assert tip>edge && tip<edge+8.0
+    }
+    assert lid_transmission(184u64,0.0)==1.0 && lid_transmission(198u64,1.0)==1.0
+}
+
+test "welcome meteors travel on existing links and drain their wakes before changing course" {
+    let last=earth_meteor(0.0,0u64)
+    for i in 0u64..6u64 {
+        for j in 0u64..801u64 {
+            let m=earth_meteor(j.to_f32()*16.667,i)
+            assert m.link>0u64 && m.link<=EARTH_LINKS
+            let head=meteor_position(m,0.0);let tail=meteor_position(m,240.0)
+            assert head>=0.0 && head<=1.0
+            assert if m.backward {head<=tail} else {head>=tail}
+            if j>0u64 {
+                if m.age<last.age {
+                    assert last.age>last.span+480.0
+                } else {
+                    assert last.link==m.link && last.backward==m.backward
+                    assert std.f32.abs(head-meteor_position(last,0.0))<0.024
+                }
+            }
+            last=m
+        }
+    }
+}
+
+test "welcome traffic continues forward on interrupted flights and fits each canvas" {
+    let m=WelcomeMotion {ready:true,active:true,stamp:1u64}
+    welcome_clock(mut m,500000001u64)
+    let p=m.p
+    m.reverse=true
+    welcome_clock(mut m,750000001u64)
+    assert m.p<p && m.traffic==750.0 && m.idle==0.0
+    welcome_clock(mut m,1000000001u64)
+    assert !m.active && m.traffic==1000.0
+    m.reduced=true
+    welcome_clock(mut m,1200000001u64)
+    welcome_clock(mut m,1300000001u64)
+    assert m.traffic==1000.0
+    for j in 0u64..180u64 {
+        let ms=j.to_f32()*73.0
+        for t in [0.0f32,0.08,0.19] {
+            let l=earth_lens(ms,t)
+            for i in 0u64..3u64 {
+                let c=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:838.0,h:575.0},0u64)
+                earth_meteors(mut c,l,ms,t,i)
+                assert c.dropped()==0u64
+                let lead=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:838.0,h:575.0},0u64)
+                earth_main_arc(mut lead,l,t,true,i,1.0,true,true)
+                assert lead.dropped()==0u64
+            }
+        }
+    }
+}
+
+test "only a committed first setup carries forward the welcome traffic on return" {
+    let s=State {stage:.Connection,earth:WelcomeMotion {ready:true,traffic:420.0}}
+    s.work.intent=.Initial
+    s.work.swap=.Verifying
+    assert !setup_globe(s)
+    s.work.swap=.Applied
+    assert !setup_globe(s)
+    celebrate_vpn(mut s)
+    assert setup_globe(s)
+    welcome_clock(mut s.earth,1u64,true)
+    welcome_clock(mut s.earth,6000000001u64,true)
+    assert !s.earth.active && s.earth.traffic==420.0
+    welcome_clock(mut s.earth,6100000001u64,true)
+    assert s.earth.traffic==520.0
+    s.earth.reduced=true
+    welcome_clock(mut s.earth,6200000001u64,true)
+    assert s.earth.traffic==520.0
+    s.work.swap=.Restored
+    assert !setup_globe(s)
+    s.work.swap=.Applied;s.work.intent=.Replace
+    assert !setup_globe(s)
+    s.work.intent=.Initial;s.first.standalone=true
+    assert !setup_globe(s)
+    s.first.networkOnly=true
+    assert !setup_globe(s)
+}
+
+test "completed globe keeps only the crown white without moving a single packet" {
+    for step in 0u64..160u64 {
+        let ms=step.to_f32()*83.0
+        let home=0u64;let done=0u64
+        for i in 0u64..6u64 {
+            let a=earth_meteor(ms,i);let b=earth_meteor(ms,i,true)
+            assert a.link==b.link && a.age==b.age && a.span==b.span && a.backward==b.backward
+            if a.red {home+=1u64;assert b.red}
+            assert b.red==(i!=3u64)
+            if b.red {done+=1u64}
+        }
+        assert home==2u64 && done==5u64
+        let l=earth_lens(ms,0.0,true)
+        for i in 0u64..3u64 {
+            let c=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:838.0,h:575.0},0u64)
+            earth_meteors(mut c,l,ms,0.0,i,true)
+            assert c.dropped()==0u64
+        }
+    }
+}

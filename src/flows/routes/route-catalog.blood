@@ -7,6 +7,16 @@ namespace cascade
 @derive(Copy, Eq) enum CatalogSort { Default, Name, Coverage, Missing }
 @derive(Copy) struct AddressRange { first: u64, last: u64 }
 
+fn service_catalog(art:str,catalogPath:str,demo:bool) -> RouteCatalog needs {std.sys.Fs} {
+    let catalogData = std.sys.Fs.read("$art/route-catalog.json") ?? []
+    let bundledCatalog = std.json.decode_bytes<RouteCatalog>(catalogData.view_of()) ?? RouteCatalog {}
+    let cachedData = if demo {[]} else {std.sys.Fs.read(catalogPath) ?? []}
+    let cachedCatalog = std.json.decode_bytes<RouteCatalog>(cachedData.view_of()) ?? RouteCatalog {}
+    let routeCatalog = if cachedCatalog.packs.len()>0u64 && cachedCatalog.scopeVersion==2u64 && public_sha(cachedCatalog.commit) { cachedCatalog } else { bundledCatalog }
+    apply_service_sources(mut routeCatalog)
+    move routeCatalog
+}
+
 // Pinned IPv4 subset of https://core.telegram.org/resources/cidr.txt.
 // Apply to the chosen source before computing coverage, not to the cache on disk.
 // Shared hosting ranges from the community pack are not Telegram-specific.

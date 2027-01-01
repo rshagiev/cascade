@@ -15,15 +15,19 @@ fn frame_read(path:str,offset:u64,count:u64,mut buf:std.bytes.Bytes) -> bool nee
     buf.len()==count
 }
 
-fn upload_frame(path:str,i:u64,w:u64,h:u64,mut buf:std.bytes.Bytes,id:ui.ImageId,mut sh:ui.Window) -> ui.ImageId needs {std.sys.Fs,ui.WindowHost} {
+fn upload_frame(path:str,i:u64,w:u64,h:u64,mut buf:ArtCache,id:ui.ImageId,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,std.sys.Fs,ui.WindowHost} {
+    if std.text.ends_with(path,".frm") {
+        if !decode_art(path,i,w,h,mut buf) {return id}
+        return sh.replace_image(id,buf.output.view_of(),w,h)
+    }
     let n=w*h*4u64
     if std.text.ends_with(path,".spans") {
-        let rgba=sparse_frame(path,i,n,mut buf)
+        let rgba=sparse_frame(path,i,n,mut buf.data)
         if rgba.len()!=n {return id}
         return sh.replace_image(id,rgba.view_of(),w,h)
     }
-    if !frame_read(path,i*n,n,mut buf) {return id}
-    sh.replace_image(id,buf.view_of(),w,h)
+    if !frame_read(path,i*n,n,mut buf.data) {return id}
+    sh.replace_image(id,buf.data.view_of(),w,h)
 }
 fn frame_file_size(path:str) -> u64 needs {std.sys.Fs} {
     let info=std.sys.Fs.stat(path) ?? return 0u64
@@ -49,8 +53,9 @@ fn cylinder_decode(mut c:CylinderFrames,i:u64) -> bool {
     }
     true
 }
-fn cylinder_host(root:str,sample:u64,mut c:CylinderFrames,mut buf:std.bytes.Bytes,id:ui.ImageId,mut sh:ui.Window) -> ui.ImageId needs {std.sys.Fs,ui.WindowHost} {
+fn cylinder_host(root:str,strips:str,sample:u64,mut c:CylinderFrames,mut buf:ArtCache,id:ui.ImageId,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,std.sys.Fs,ui.WindowHost} {
     if sample>=225u64 {return id}
+    if strips==".frm" {return upload_frame("$root/cylinder.frm",sample,594u64,384u64,mut buf,id,mut sh)}
     let bank=sample/15u64
     let i=sample%15u64
     let path="$root/profile-cylinder-$bank"

@@ -110,7 +110,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(surface), border: .Some(border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(18.0) })
     let line = v.style(ui.Style { bg: .Some(border) })
     let accent = v.style(ui.Style { bg: .Some(red), radius: 3.0 })
-    let primary = v.style(ui.Style { bg: .Some(red), color: .Some(bg), radius: 5.0, pad: ui.Insets.xy(18.0, 12.0), hover_bg: .Some(ui.Color.srgb(255u8, 92u8, 110u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(205u8, 43u8, 65u8, 1.0)) })
+    let primary = v.style(ui.Style { opacity:arrival_action_ink(s), bg: .Some(red), color: .Some(bg), radius: 5.0, pad: ui.Insets.xy(18.0, 12.0), hover_bg: .Some(ui.Color.srgb(255u8, 92u8, 110u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(205u8, 43u8, 65u8, 1.0)) })
     let secondary = v.style(ui.Style { bg: .Some(surface), color: .Some(ink), border: .Some(border), border_w: 1.0, radius: 5.0, hover_bg: .Some(ui.Color.srgb(36u8, 35u8, 34u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(18u8, 17u8, 16u8, 1.0)) })
     let secondaryText = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
     let auditPrimary=v.style(ui.Style {bg:.Some(ui.Color.srgb(232u8,229u8,222u8,1.0)),radius:5.0,hover_bg:.Some(ui.Color.srgb(255u8,255u8,255u8,1.0))})
@@ -157,7 +157,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         if !s.etchLong.is_none() { v.image("divider",ui.Size { w:vw,h:1.0 },s.etchLong) } else { v.rect("divider", ui.Box { h: .Fixed(1.0), style: line }) }
-        if at_home(s) {draw_welcome(s,mut v)} else {
+        if at_home(s) {
+            // Use the last part of the flight to populate the host width
+            // cache. Measurements declare no labels or input targets.
+            if arriving_at_router(s) {
+                let _=v.measure_text(headline,ui.Font.sized(30.0,ui.FACE_SEMIBOLD))
+                let _=v.measure_text(desc,ui.Font.sized(15.0,ui.FACE_MONO))
+                let _=v.measure_text(s.device.routerName,ui.Font.sized(12.0,ui.FACE_MONO))
+                if can_continue(s) {let _=v.measure_text(action,ui.Font.sized(15.0,ui.FACE_SEMIBOLD))}
+            }
+            draw_welcome(s,mut v)
+        } else {
         v.col("body", ui.Box { h: .Fill, gap: 12.0, style: body }) { mut v =>
         if s.stage!=.Optimize { let headFade=v.style(ui.Style {opacity:exposure});v.col("heading", ui.Box { style:headFade,h: .Fixed(if routeScene || s.updateOpen || replacement || menu { 18.0 } else if router_screen(s) { 61.0 } else if diagStage { 62.0 } else { 92.0 }), gap: 8.0,pad:routeInset }) { mut v =>
             v.row("section-slot", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
@@ -241,7 +251,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.row("notice-slot", ui.Box { align: .Center, justify: .Center }) { mut v =>
                 if (replacement || setup_screen(s)) && s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {v.on_click(.RevealBackup)}
-                v.text("notice", if s.recovery.note!="" {s.recovery.note.clone()} else if loginVisible {if s.visualPreview {"Предпросмотр · без сети"} else {"Вход на роутер"}} else if route_review(s) || s.stage==.Routes && !first {if s.visualPreview {"Предпросмотр · без сети"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if swap_busy(s.work.swap) {route_message(s)} else if route_retry(s) {"Нужна проверка"} else {"Добавление маршрутов"}} else if prep_needed(s) {"Для AmneziaWG нужна ОС 5.2+"} else if s.preparation.open && !s.visualPreview {if flash_busy(s.flash) {"Не отключайте питание"} else {"Обновление роутера"}} else if first_router(s) {if s.visualPreview {"Макет · без записи на роутер"} else if !s.device.snapshot.wgComponent && !setup_component(s.device.snapshot) {"Проверьте компонент WireGuard"} else {"Настройки не изменены"}} else if first {first_notice(s)} else if replacement {if s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {"Показать копию в Finder ↗"} else if s.visualPreview {"Предпросмотр · без записи на роутер"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if s.work.swap==.Undoing {"Возврат настроек"} else if s.work.swap==.Attention {"Связь требует проверки"} else if !s.work.backup {"Без копии на диске"} else {"Копия привязок на диске"}} else if s.stage==.Connection && !s.profile.opened {if std.os.macos() {"⌘ O  ·  Выбрать файл"} else {"Ctrl + O  ·  Выбрать файл"}} else if s.updateOpen {if s.visualPreview {"Демонстрация · без записи на роутер"} else if s.updateDraft.review {"Роутер перезапустится"} else {"Настройки не изменены"}} else if s.stage==.Optimize && !s.visualPreview {if s.auditUi.applying {"Проверяем на роутере"} else if s.auditUi.done {"Текущая конфигурация"} else if s.auditUi.selected.len()>0u64 {"Изменения до перезагрузки"} else {"Только чтение"}} else {"Прототип · настройки не изменяются"}, small)
+                v.text("notice", if s.recovery.note!="" {s.recovery.note.clone()} else if loginVisible {if s.visualPreview {"Предпросмотр · без сети"} else {"Вход на роутер"}} else if route_review(s) || s.stage==.Routes && !first {if s.visualPreview {"Предпросмотр · без сети"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if swap_busy(s.work.swap) {route_message(s)} else if route_retry(s) {"Нужна проверка"} else {"Добавление маршрутов"}} else if prep_needed(s) {"Для AmneziaWG нужна ОС 5.2+"} else if s.preparation.open && !s.visualPreview {if flash_busy(s.flash) {"Не отключайте питание"} else {"Обновление роутера"}} else if first_router(s) {first_router_notice(s)} else if first {first_notice(s)} else if replacement {if s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {"Показать копию в Finder ↗"} else if s.visualPreview {"Предпросмотр · без записи на роутер"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if s.work.swap==.Undoing {"Возврат настроек"} else if s.work.swap==.Attention {"Связь требует проверки"} else if !s.work.backup {"Без копии на диске"} else {"Копия привязок на диске"}} else if s.stage==.Connection && !s.profile.opened {if std.os.macos() {"⌘ O  ·  Выбрать файл"} else {"Ctrl + O  ·  Выбрать файл"}} else if s.updateOpen {if s.visualPreview {"Демонстрация · без записи на роутер"} else if s.updateDraft.review {"Роутер перезапустится"} else {"Настройки не изменены"}} else if s.stage==.Optimize && !s.visualPreview {if s.auditUi.applying {"Проверяем на роутере"} else if s.auditUi.done {"Текущая конфигурация"} else if s.auditUi.selected.len()>0u64 {"Изменения до перезагрузки"} else {"Только чтение"}} else {"Прототип · настройки не изменяются"}, small)
             }
             v.row("action", ui.Box { w: .Fixed(208.0), h: .Fixed(48.0), style: if offer || savedRoutes {secondary} else if flying {planetAction} else if s.recovery.blocked {if canNext {primary} else {secondary}} else if menu || s.flight.active || loginVisible {actionFade} else if canNext { if s.stage==.Optimize {auditPrimary} else {primary} } else { secondary }, align: .Center, justify: .Center }) { mut v =>
                 if offer {v.on_click(.MeasureExit)} else if canNext { v.on_click(if s.recovery.blocked {.RepeatInspection} else if pickFile {.BrowseProfile} else if s.stage==.Optimize {.AuditApply} else if prep_retry(s) || route_retry(s) {.RepeatInspection} else if s.updateOpen {if s.updateDraft.review {.ApplyUpdate} else {.ReviewUpdate}} else if s.stage==.Routes && s.work.intent==.AddRoutes && !s.visualPreview {.ApplyRoutes} else if s.stage == .Done { .Restart } else { .Next }) }
@@ -711,13 +721,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
                     match results.try_recv() {
                         .Ok(result) => {
                             if result.id == id {
-                                s.device.routerName = result.name.clone()
-                                s.device.routerAddress = result.address.clone()
                                 s.device.access = result.access
                                 if result.name=="" || result.address=="" || result.access!=.Active {
                                     s.stage=.NotFound
                                     s.diagnosticStep=1u8
                                 } else {
+                                    s.device.routerName = result.name.clone()
+                                    s.device.routerAddress = result.address.clone()
                                     s.stage=.Router
                                     s.diagnosticStep=3u8
                                     if !s.visualPreview && result.savedPin!="" {
@@ -743,18 +753,20 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
 }
 
 pub fn main() -> u8 {
-    provide { Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {launch(false)}
+    provide { FrameCodec, Documents, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {launch(false)}
 }
-pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Process,std.sys.Random,std.sys.Stdio,std.os.Libc,std.tasks.Tasks} {
+pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,ui.WindowHost,ui.desktop.Host,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Process,std.sys.Random,std.sys.Stdio,std.os.Libc,std.tasks.Tasks} {
         let headless = (std.sys.Env.var_non_empty("CASCADE_OFFSCREEN_SMOKE") ?? "") == "1"
-        let args:Vec<str> = if demo {[]} else {std.os.args()}
+        let args:Vec<str> = if demo && !candidate {[]} else {std.os.args()}
+        if args.len()>0u64 && args[0]=="--agent" {return agent_main(args)}
+        let previewChoice = args.len() == 1u64 && (std.text.starts_with(args[0],"--preview-prep") || std.text.starts_with(args[0],"--preview-setup") || args[0]=="--preview-welcome" || args[0] == "--preview-discovery" || args[0] == "--preview-choice" || args[0]=="--preview-profile" || args[0]=="--preview-profile-selected" || args[0] == "--preview-routes" || args[0]=="--preview-routes-telegram" || args[0] == "--preview-update" || args[0] == "--preview-zoom" || args[0]=="--preview-audit" || args[0]=="--preview-audit-slow")
+        if candidate && args.len()>0u64 && !previewChoice {return 2u8}
         if args.len()==1u64 && args[0]=="--diagnose" {return diagnose_router()}
         if args.len() > 0u64 && args[0] == "--status" {
             if args.len() < 2u64 || args.len() > 3u64 { return 2u8 }
             let pid = std.num.parse_u32(args[1]) ?? return 2u8
             return read_status(pid,if args.len() == 3u64 { args[2].clone() } else { "" })
         }
-        let previewChoice = args.len() == 1u64 && (std.text.starts_with(args[0],"--preview-prep") || std.text.starts_with(args[0],"--preview-setup") || args[0]=="--preview-welcome" || args[0] == "--preview-discovery" || args[0] == "--preview-choice" || args[0]=="--preview-profile" || args[0]=="--preview-profile-selected" || args[0] == "--preview-routes" || args[0]=="--preview-routes-telegram" || args[0] == "--preview-update" || args[0] == "--preview-zoom" || args[0]=="--preview-audit" || args[0]=="--preview-audit-slow")
         let connectionCheck=!demo && !headless && args.len()==1u64 && args[0]=="--check-network"
         let shareStatus = args.len() == 1u64 && args[0] == "--enable-status"
         let started = std.sys.Clock.now()
@@ -769,7 +781,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         }
         let documents = !demo && !previewChoice && !headless && !connectionCheck
         if documents && std.os.macos() {let _=document_event(1i32)}
-        let sh = ui.Window.open(840.0, 620.0, if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
+        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · Candidate · Astra Arc · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if documents && std.os.macos() {let _=document_event(2i32)}
@@ -779,7 +791,8 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         if demo && art=="" {return 2u8}
         let path = if !connectionCheck && !previewChoice && !shareStatus && !headless && args.len() > 0 && !is_conf(args[0]) { args[0].clone() } else { "$art/network-hardware-black.rgba" }
         let world=std.sys.Fs.read("$art/welcome.ink") ?? []
-        let image=if world.len()!=EARTH_BYTES {still_image(path,1320u64,440u64,mut sh)} else {ui.ImageId.none()}
+        let strips=if frame_file_size("$art/discovery.frm")>0u64 {".frm"} else if frame_file_size("$art/menu-turn.spans")>0u64 {".spans"} else {".rgba"}
+        let image=if world.len()!=EARTH_BYTES && path=="$art/network-hardware-black.rgba" {art_still("$art/network-hardware-black",strips,mut sh)} else if world.len()!=EARTH_BYTES {still_image(path,1320u64,440u64,mut sh)} else {ui.ImageId.none()}
         let cleanGlobeRgba = std.sys.Fs.read("$art/routes-globe-clean.rgba") ?? []
         let globeClean = cleanGlobeRgba.len() == 2331600u64
         let ownerGlobeRgba=if globeClean {[]} else {std.sys.Fs.read("$art/routes-globe-owner.rgba") ?? []}
@@ -787,12 +800,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         let globeRgba = if globeClean { cleanGlobeRgba } else if globeOwner { ownerGlobeRgba } else { std.sys.Fs.read("$art/routes-globe.rgba") ?? [] }
         let globe = if globeClean { sh.upload_image(globeRgba.view_of(),870u64,670u64) } else if globeRgba.len() == 2304800u64 { sh.upload_image(globeRgba.view_of(),860u64,670u64) } else { ui.ImageId.none() }
         let catalogPath=if demo {""} else {std.path.join(userHome,".cascade-route-catalog.json")}
-        let catalogData = std.sys.Fs.read("$art/route-catalog.json") ?? []
-        let bundledCatalog = std.json.decode_bytes<RouteCatalog>(catalogData.view_of()) ?? RouteCatalog {}
-        let cachedData = if demo {[]} else {std.sys.Fs.read(catalogPath) ?? []}
-        let cachedCatalog = std.json.decode_bytes<RouteCatalog>(cachedData.view_of()) ?? RouteCatalog {}
-        let routeCatalog = if cachedCatalog.packs.len()>0u64 && cachedCatalog.scopeVersion==2u64 && public_sha(cachedCatalog.commit) { cachedCatalog } else { bundledCatalog }
-        apply_service_sources(mut routeCatalog)
+        let routeCatalog=service_catalog(art,catalogPath,demo)
         let catalogTemp=if std.os.windows() { std.sys.Env.var_non_empty("TEMP") ?? home.clone() } else { std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp" }
         let catalogLicense = std.sys.Fs.read_text("$art/rockblack-license.txt") ?? ""
         if args.len()==1u64 && args[0]=="--catalog-verify-refresh" {
@@ -811,12 +819,11 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         let etchVertical = if etchVerticalRaw.len() == 7680u64 { sh.upload_image(etchVerticalRaw.view_of(),2u64,960u64) } else { ui.ImageId.none() }
         let etchRed = if etchRedRaw.len() == 1280u64 { sh.upload_image(etchRedRaw.view_of(),160u64,2u64) } else { ui.ImageId.none() }
         let etchSearch = if etchSearchRaw.len() == 186048u64 { sh.upload_image(etchSearchRaw.view_of(),684u64,68u64) } else { ui.ImageId.none() }
-        let strips=if frame_file_size("$art/menu-turn.spans")>0u64 {".spans"} else {".rgba"}
         let flashRoot="$art/firmware"
         let cylinder=CylinderFrames {}
-        let frames=std.bytes.Bytes.new()
+        let frames=ArtCache {}
         let plates=std.bytes.Bytes.new()
-        let platePath="$art/discovery-giga.ink"
+        let platePath=if strips==".frm" {"$art/discovery.frm"} else {"$art/discovery-giga.ink"}
         let configDir=if demo {""} else {std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""}
         let state = State { etchLong,etchShort,etchVertical,etchRed,etchSearch,routeCatalog,globe,globeOwner,globeClean,image, profile: ProfilePicker { home:userHome.clone(),configDir:if std.path.is_abs(configDir) {configDir.clone()} else {std.path.join(userHome,".config")} } }
 
@@ -841,7 +848,8 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         // Offline review. Only an explicit file request may access local profiles. No worker,
         // discovery, connection, status endpoint or router operation starts.
         if demo || previewChoice {
-            if demo {demo_start(mut state)} else {
+            if demo && !previewChoice {demo_start(mut state)} else {
+            state.demo.active=demo
             state.visualPreview = true
             state.stage = .Choice
             if args[0]=="--preview-choice" || args[0]=="--preview-profile" || args[0]=="--preview-profile-selected" {
@@ -908,7 +916,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
                     replacement_tick(mut state,frameNow)
                     let frame=key_sample(state.work)
                     if prior!=frame {
-                        state.profileSolid=cylinder_host(art,frame,mut cylinder,mut frames,state.profileSolid,mut sh)
+                        state.profileSolid=cylinder_host(art,strips,frame,mut cylinder,mut frames,state.profileSolid,mut sh)
                     }
                     scene.invalidate()
                 }
@@ -941,6 +949,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
                 let frame = scene.step_host_with(state,mut sh,draw)
                 let _ = sh.present(mut scene,frame,scene.wants_frame())
                 if headless { break }
+                prepare_plate(state,platePath,mut frames,frameEnd)
                 let count = sh.poll_window(poll_budget(frameEnd,std.sys.Clock.now()),mut events,mut scene,metrics)
                 finish_frame(frameEnd)
                 if frameClock.presented<2u64 {settle_launch(mut frameClock,mut state,frameEnd,std.sys.Clock.now())}
@@ -1046,7 +1055,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
                     }
                     let sample=key_sample(state.work)
                     if sample!=lastKey {
-                        state.profileSolid=cylinder_host(art,sample,mut cylinder,mut frames,state.profileSolid,mut sh)
+                        state.profileSolid=cylinder_host(art,strips,sample,mut cylinder,mut frames,state.profileSolid,mut sh)
                         lastKey=sample
                     }
                     if state.work.keyTurn<48u64 {scene.invalidate()}
@@ -1109,6 +1118,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
                 }
                 // Handle a password paste in the same native event turn, before routing the
                 // generic text-field clipboard action. No queued request or stale focus snapshot.
+                prepare_plate(state,platePath,mut frames,frameEnd)
                 let count = sh.poll_window(poll_budget(frameEnd,std.sys.Clock.now()), mut events, mut scene, metrics)
                 finish_frame(frameEnd)
                 if frameClock.presented<2u64 {settle_launch(mut frameClock,mut state,frameEnd,std.sys.Clock.now())}

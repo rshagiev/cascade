@@ -1,7 +1,7 @@
 namespace cascade
 
 @derive(Copy, Eq) enum AuthPhase { Pending, Connecting, Authenticated, Verified, Failed }
-struct AuthJob { diagnose:bool=false, submitted:bool=false, saved:bool=false,lookup:bool=false,pin:str="",resume:Option<AuthControl>=.None,prior:Snapshot=Snapshot {},home:str="", port: u16, realm: str, id: u64, address: str, user: str, secret: std.bytes.Bytes }
+struct AuthJob { agent:Option<AgentRequest>=.None, response:Option<AgentReply>=.None, diagnose:bool=false, submitted:bool=false, saved:bool=false,lookup:bool=false,pin:str="",resume:Option<AuthControl>=.None,prior:Snapshot=Snapshot {},home:str="", port: u16, realm: str, id: u64, address: str, user: str, secret: std.bytes.Bytes }
 struct AuthControl { existingMeter:bool=false,meter:u64=0u64, inspect:u64=0u64,operation:u64=0u64,inspectAudit:u64=0u64,checkSaved:bool=false, updateDraft:Option<UpdateDraft>=.None,routeDraft:Option<SetupDraft>=.None, prepare:bool=false, setup:Option<SetupDraft>=.None, serial:u64=0u64,undo:bool=false,backup:bool=true,target:str="",path:str="",digest:[u8;32]=std.crypto.sha256("none"), apply:bool=false,dns:bool=false,routes:bool=false, id: u64, accept: bool, auditSerial:u64=0u64 }
 struct AuthResult { meter:u64=0u64,sample:ExitSample=ExitSample {}, sessionPin:str="",inspect:u64=0u64,readback:Readback=.None, login:str="",prep:PrepProgress=PrepProgress {}, componentPending:bool=false, swap:SwapState=.Idle,serial:u64=0u64,swapTarget:str="",backupPath:str="", step:ApplyStage=.None,confirmed:u64=0u64,total:u64=0u64, auditSerial:u64=0u64,failedCommand: Option<ReadCommand> = .None, id: u64, phase: AuthPhase, note: str = "", identity: Identity = .Unverified, snapshot: Snapshot = Snapshot {}, fault: Fault = .None }
 

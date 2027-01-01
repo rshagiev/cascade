@@ -5,6 +5,7 @@ namespace cascade
 @derive(Copy) struct RouterMotion {
     failedAt:u64=0u64, failedAge:f32=0.0, generation:u64=0u64, start:u64=0u64, found:u64=0u64, verified:u64=0u64,
     age:f32=6000.0, facts:f32=3000.0, scan:f32=0.0, pulse:f32=0.0,
+    spare:ui.ImageId=ui.ImageId.none(), spareIndex:u64=304u64,
     plate:u64=304u64, image:ui.ImageId=ui.ImageId.none()
 }
 fn router_screen(s:State) -> bool {
@@ -23,7 +24,12 @@ fn timing(x:f32,a:f32,b:f32,d:f32) -> f32 {
     bezier_value((lo+hi)*0.5,b,1.0)
 }
 fn css_ease(x:f32) -> f32 { timing(x,0.25,0.1,0.25) }
-fn router_slide(age:f32) -> f32 { timing(age/600.0,0.22,0.68,0.26) }
+// Pick up the stationary outline without a velocity cut. Keep the early
+// clearance for the inspector and the original 600 ms landing.
+fn router_slide(age:f32) -> f32 {
+    let t=unit(age/600.0)
+    t*t*(6.0-8.0*t+3.0*t*t)
+}
 fn router_frame(age:f32) -> u64 {
     if age<940.0 {return (unit(age/940.0)*56.4+0.5).to_u64()}
     57u64+(unit((age-1720.0)/4100.0)*246.0+0.5).to_u64()
@@ -87,16 +93,93 @@ fn decode_plate(data:[u8]) -> Vec<u8> {
     }
     move pixels
 }
-fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.Bytes,mut buf:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+// A late wake near a half-frame boundary can skip a pose, then repeat
+// the next one. Advance at most one sample on short slips. The hold
+// absorbs reveal drift. Long pauses and reverse seeks stay absolute.
+fn discovery_sample(age:f32,prior:u64) -> f32 {
+    if age<0.0 || prior>=303u64 {return age}
+    let frame=router_frame(age)
+    // The closed plate holds from 940 to 1720 ms. Spend up to about
+    // half of that hold on late poses. Compare elapsed time with the
+    // last presented pose, since the source index stops at 57.
+    if prior<56u64 && age<=prior.to_f32()*1000.0/60.0+400.0 {
+        return std.num.min<u64>(frame,prior+1u64).to_f32()*1000.0/60.0
+    }
+    if prior>=57u64 && age>=1720.0 && age<6100.0 && frame>prior+1u64 {
+        // Several small delays must not turn into one large jump. Allow
+        // 200 ms of drift, then recover gradually. A long seek is absolute.
+        let behind=frame-prior-1u64
+        if behind>=30u64 {return age}
+        let next=prior+1u64+behind/12u64
+        return 1720.0+(next-57u64).to_f32()*1000.0/60.0
+    }
+    age
+}
+fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     router_clock(mut m,d,now)
+    m.age=discovery_sample(m.age,m.plate)
     router_plate(mut m,path,mut index,mut buf,mut sh)
 }
-fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:std.bytes.Bytes,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+fn load_plate(path:str,frame:u64,id:ui.ImageId,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
+    if std.text.ends_with(path,".frm") {
+        if buf.name!=path || buf.prepared!=frame {
+            if !decode_art(path,frame,864u64,556u64,mut buf) {return id}
+        }
+        buf.prepared=999u64
+        lid_matte(frame,mut buf.output.slice_mut(0u64,1921536u64))
+        return sh.replace_image(id,buf.output.view_of(),864u64,556u64)
+    }
+    let pixels=read_plate(path,frame,mut index,mut buf.data)
+    if pixels.len()==0u64 {return id}
+    lid_matte(frame,mut pixels.slice_mut(0u64,1921536u64))
+    sh.replace_image(id,pixels.view_of(),864u64,556u64)
+}
+// 46..56 are identical. The closed plate (57) loses the outline in
+// one cut. Keep just the last outlined pose and dissolve it over 57.
+fn plate_source(frame:u64) -> u64 {if frame>46u64 && frame<57u64 {57u64} else {frame}}
+fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     let frame=router_frame(m.age)
     if frame==m.plate {return}
-    let pixels=read_plate(path,frame,mut index,mut buf)
-    if pixels.len()>0u64 { m.image=sh.replace_image(m.image,pixels.view_of(),864u64,556u64) }
+    if frame==1u64 && m.spareIndex==1u64 {
+        // Swap only after the presentation clock selects this pose.
+        let old=m.image;m.image=m.spare;m.spare=old
+        m.spareIndex=304u64;m.plate=frame
+        return
+    }
+    if frame>=46u64 && frame<57u64 && m.spareIndex!=46u64 {
+        m.spare=load_plate(path,46u64,m.spare,mut index,mut buf,mut sh)
+        m.spareIndex=46u64
+    }
+    if frame!=46u64 && plate_source(frame)!=plate_source(m.plate) {
+        m.image=load_plate(path,plate_source(frame),m.image,mut index,mut buf,mut sh)
+    }
     m.plate=frame
+}
+
+fn arriving_at_router(s:State) -> bool {
+    s.earth.active && !s.earth.reverse && s.earth.p>=0.70 && s.stage==.Router &&
+    !s.updateOpen && s.device.access==.Active && s.device.routerName!="" && s.device.routerAddress!=""
+}
+// Decode into the existing scratch buffer after submission. A missed
+// deadline, a seek or a scene change simply falls back to load_plate.
+fn prepare_plate(s:State,path:str,mut buf:ArtCache,end:u64) needs {FrameCodec,std.sys.Fs,std.sys.Clock} {
+    let m=s.routerMotion
+    if !router_screen(s) || m.plate>=303u64 || buf.name!=path {return}
+    if at_home(s) {
+        // Prepare the next texture independently of discovery. The
+        // outline stays visible until this generation has a valid reply.
+        if m.plate==0u64 && m.spareIndex!=1u64 && buf.prepared!=1u64 &&
+            s.earth.active && !s.earth.reverse && s.earth.p>=0.72 &&
+            std.sys.Clock.now()+7000000u64<=end && decode_art(path,1u64,864u64,556u64,mut buf) {
+            buf.prepared=1u64
+        }
+        return
+    }
+    if m.found==0u64 || end<m.found || (m.plate==0u64 && m.spareIndex==1u64) {return}
+    let age=discovery_sample((end-m.found).to_f32()/1000000.0,m.plate)
+    let next=plate_source(router_frame(age))
+    if next==buf.prepared || next<=plate_source(m.plate) || (next==46u64 && m.spareIndex==46u64) || std.sys.Clock.now()+7000000u64>end {return}
+    if decode_art(path,next,864u64,556u64,mut buf) {buf.prepared=next}
 }
 
 @derive(Copy) struct BoardSignal { distance:f32, opacity:f32 }
@@ -127,13 +210,81 @@ fn board_tip(mut c:ui.canvas.Ctx,s:BoardSignal,x:f32,y:f32,end:f32) {
     }
 }
 
+// The engraved cover fades into black, but the master keeps a binary
+// matte until pose 199. Draw one continuous cable behind the plate.
+@derive(Copy) struct WanPose {
+    x:f32, height:f32, bendX:f32, bendY:f32, end:f32, jack:f32, lip:f32
+}
+fn wan_pose(plate:u64) -> WanPose {
+    let f=std.num.min<u64>(plate,303u64).to_f32()
+    let q=smooth_unit(((f-57.0)/246.0-0.075)/0.86)
+    let x=535.8+48.954*q
+    let py=338.954+(142.264-338.954)*q
+    let lift=ramp_key(f,93.0,150.0)*(1.0-ramp_key(f,200.0,264.0))
+    let t=f-180.0
+    // Rear lip of the cover and leading edge of the socket in the
+    // 864 × 556 strip. The cable ends just behind the socket.
+    let lip=165.0-2.16*t+0.006*t*t
+    let jack=235.5-1.5*t+0.002*t*t
+    let height=306.0-256.0*q-44.0*ramp_key(f,87.0,152.0)*(1.0-ramp_key(f,170.0,246.0))
+    WanPose {x,height,bendX:x-28.0*(1.0-lift)+40.0*lift*(1.0-ramp_key(f,164.0,188.0)),
+        bendY:flight_mix(266.0+(py-389.0)*q,height-54.0,lift),jack,
+        end:flight_mix(377.0+(py-377.0)*q,(jack+6.0)*580.0/556.0,lift),lip}
+}
+
+// The upper edge clears first. The last rows still obscure the cable
+// near the jack. Both directions use the same material at the same pose.
+fn lid_transmission(frame:u64,depth:f32) -> f32 {
+    if frame<=150u64 || frame>=199u64 {return 0.0}
+    let fade=ramp_key(frame.to_f32()-21.0*unit(depth),150.0,176.0)
+    fade*fade
+}
+
+// The ink is already faded against black. Recover straight sRGB for
+// the new alpha so the unlit part of the engraving keeps its tone.
+fn lid_channel(value:u8,gain:f32,scale:f32) -> u8 {
+    let v=value.to_f32()
+    // IEC sRGB transfer coefficients scaled to eight-bit units.
+    let c=if value>10u8 {(v+14.025)*scale-14.025} else if v*gain<=10.315 {v*gain}
+        else {269.025*std.f32.pow(v*gain/3294.6,1.0/2.4)-14.025}
+    std.num.clamp<f32>(c+0.5,0.0,255.0).to_u8()
+}
+
+// Work on the presentation copy only. The swept area of the cable is
+// between the antennas and ends at the sloping top edge of the sockets.
+fn lid_matte(frame:u64,mut pixels:[u8]) {
+    if frame<=150u64 || frame>=199u64 || pixels.len()!=1921536u64 {return}
+    let pose=wan_pose(frame)
+    let port=pose.x*864.0/900.0
+    for y in (pose.jack.to_u64()-96u64)..pose.jack.to_u64() {
+        let depth=(y.to_f32()-pose.lip)/(pose.jack-pose.lip)
+        let transmission=lid_transmission(frame,depth)
+        if transmission==0.0 {continue}
+        for x in 460u64..(port+15.0).to_u64() {
+            let at=(y*864u64+x)*4u64
+            let dx=x.to_f32()-port
+            let socket=(pose.jack+dx*0.06).to_u64()
+            if pixels[at+3u64]==0u8 || y>=socket {continue}
+            // Feather both sides so linear filtering never interpolates
+            // directly from nearly clear to opaque straight-alpha texels.
+            let weight=ramp_key(x.to_f32(),460.0,472.0)*(1.0-ramp_key(dx,3.0,15.0))
+            let alpha=std.num.max<u64>(12u64,((1.0-transmission*weight)*255.0+0.5).to_u64())
+            if alpha==255u64 {continue}
+            let gain=255.0/alpha.to_f32()
+            let scale=std.f32.pow(gain,1.0/2.4)
+            pixels[at]=lid_channel(pixels[at],gain,scale)
+            pixels[at+1u64]=lid_channel(pixels[at+1u64],gain,scale)
+            pixels[at+2u64]=lid_channel(pixels[at+2u64],gain,scale)
+            pixels[at+3u64]=alpha.to_u8()
+        }
+    }
+}
 fn wan_path(mut c:ui.canvas.Ctx,m:RouterMotion,scanning:bool,center:f32,top:f32,travel:f32,glow:f32) {
     let k=278.0/580.0
     let x=center-450.0*k
-    let q=smooth_unit(((m.age-1720.0)/4100.0-0.075)/0.86)
-    let cy=top+(306.0-256.0*q)*k
-    let px=x+(535.8+48.954*q)*k
-    let py=338.954+(142.264-338.954)*q
+    let pose=wan_pose(if m.plate>303u64 {0u64} else {m.plate})
+    let cy=top+pose.height*k
+    let px=x+pose.x*k
     let red=ui.Color.srgb(255u8,48u8,78u8,1.0)
     let style=ui.canvas.StrokeStyle {width:2.4*k,ink:if m.age>=0.0 || scanning {red} else {ui.Color.srgb(87u8,83u8,79u8,1.0)}}
     for i in 0u64..2u64 {
@@ -158,7 +309,7 @@ fn wan_path(mut c:ui.canvas.Ctx,m:RouterMotion,scanning:bool,center:f32,top:f32,
         if i==0u64 {st.s1=if scanning {1.0} else {unit((n-449.0)/554.0)}}
         if i==1u64 {st.s0=unit((n-544.0)/554.0);st.s1=unit((n-449.0)/554.0)}
         if st.s1>st.s0 {
-            c.cubic_bezier(joint,ui.canvas.Pt.new(x+188.0*k,cy-26.0*k),ui.canvas.Pt.new(px-28.0*k,top+(266.0+(py-389.0)*q)*k),ui.canvas.Pt.new(px,top+(377.0+(py-377.0)*q)*k),st)
+            c.cubic_bezier(joint,ui.canvas.Pt.new(x+188.0*k,cy-26.0*k),ui.canvas.Pt.new(x+pose.bendX*k,top+pose.bendY*k),ui.canvas.Pt.new(px,top+pose.end*k),st)
         }
     }
 }
@@ -177,7 +328,11 @@ fn draw_giga(s:State,mut v:ui.View<Msg>) {
     v.canvas("wan",ui.Size {w:v.width(),h:v.height()}) {mut c,_=>wan_path(mut c,m,s.stage==.Searching && m.age<0.0,center,top,1.0,0.0)}
     v.col("giga",ui.Box {w:.Fixed(w+center-w*0.5),pad:ui.Insets {left:center-w*0.5,top,specified:true}}) {mut v=>
         v.stack("mechanism",ui.Box {w:.Fixed(w),h:.Fixed(278.0)}) {mut v=>
-            if !m.image.is_none() {v.image("plate",size,m.image)}
+            if m.plate!=46u64 && !m.image.is_none() {v.image("plate",size,m.image)}
+            if m.plate>=46u64 && m.plate<57u64 {
+                let fade=1.0-ramp_key(m.plate.to_f32(),46.0,57.0)
+                flash_image(mut v,"last-outline",m.spare,0.0,0.0,w,278.0,fade)
+            }
             if m.age>5320.0 && !m.image.is_none() {
                 let k=278.0/580.0
                 flash_footprint(mut v,s.flash.footprint,447.72*k,253.89*k,k,smooth_unit((m.age-5320.0)/450.0))

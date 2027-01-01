@@ -141,7 +141,7 @@ fn first_site(s:State) -> str {
 }
 
 fn celebrate_vpn(mut s:State) {
-    s.first.returning=true;s.earth.celebrate=true;s.earth.fold=0.0
+    s.first.returning=true;s.earth.celebrate=true;s.earth.fold=0.0;s.earth.turn=0.665;s.earth.fromCity=true
     s.earth.stamp=0u64;s.earth.reverse=true;s.earth.active=s.earth.ready && !s.earth.reduced
     s.earth.p=if s.earth.active {0.665} else {0.0}
     s.earth.elapsed=(earth_time(s.earth.p)*1000000.0).to_u64()

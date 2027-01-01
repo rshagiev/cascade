@@ -1,0 +1,64 @@
+namespace cascade
+
+// Operations whose undo or reboot continuation belongs to the interactive
+// session. Run read-only preflight, never stage a component or claim a tunnel.
+fn agent_preview(mut term:RciSession,s:Snapshot,q:AgentRequest,c:AuthControl,controls:std.sync.Channel<AuthControl>,reply:AgentReply) -> AgentReply needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
+    let r=reply.clone()
+    r.code="preview";r.next="review_in_gui"
+    if q.op=="update" {
+        let d=UpdateDraft {changed:q.names.clone(),review:true}
+        let plan=make_update_plan(s,d)
+        if q.names.len()==0u64 && s.availability==.Current && update_catalog_complete(s.updateCatalog) {
+            r.code="noop";r.next="";return move r
+        }
+        if !plan.valid || !rci_set_valid(s,d) {r.code="update_blocked";r.next="check_catalog_and_dependencies";return move r}
+        let items=Vec.new<str>()
+        if s.version!=s.updateCatalog.offered {items.push("firmware:${status_version(s.updateCatalog.offered)}")}
+        for name in plan.install {items.push("install:$name")}
+        for name in plan.remove {items.push("remove:$name")}
+        r.change=.Some(AgentChange {effect:"backup_install_reboot_verify_links",count:items.len(),items:move items})
+        return move r
+    }
+    let setup=q.op=="setup"
+    let target=agent_target(s,q)
+    if setup && s.inventory.targets.len()!=0u64 {r.code="existing_tunnel";r.next="plan_replace";return move r}
+    if !setup && target=="" {r.code="select_target";r.next="check_inventory_and_target";return move r}
+    let v=std.text.split(s.version,".")
+    if v.len()<2u64 || v[0]!="5" || (std.num.parse_u16(v[1]) ?? 0u16)!=2u16 {r.code="requires_firmware_5_2";r.next="review_in_gui";return move r}
+    if setup && !s.wgComponent && !setup_component(s) {r.code="component_required";r.next="plan_update";return move r}
+    if !setup {
+        let check=check_tunnel(s,target,FileEvidence {})
+        r.info.push("routes=${check.routes} policies=${check.policies} bindings=${check.bindings}")
+    }
+    if q.profile=="" {r.code="profile_required";r.next="choose_local_profile";return move r}
+    let buf=std.sys.Fs.read_regular_bounded_nofollow(q.profile,512000u64) ?? return agent_problem("profile_unreadable","choose_local_profile")
+    defer buf.truncate_zeroize(0u64)
+    let text=buf.to_str() ?? return agent_problem("profile_unreadable","choose_local_profile")
+    defer std.text.zeroize(mut text)
+    let f=inspect_replacement_file(text)
+    let dest=unused_tunnel(s)
+    if dest=="" || !profile_shape(text) || profile_commands(text,dest) is .None {r.code="profile_unsupported";return move r}
+    if f.v6Default && !ipv4_only(s) {r.code="ipv6_not_local";return move r}
+    if !setup {
+        if !swap_runtime(s,s) || !swap_eligible(s,target,f) {r.code="replacement_blocked";return move r}
+        let b=SwapRead {old:target.clone(),fresh:dest.clone()}
+        let check=check_tunnel(s,target,f)
+        if swap_read(mut term,mut b,false,c,controls)!=.None {return agent_problem("read_failed","status")}
+        if !swap_layout_valid(b,s,check) || swap_policy(mut term,b,target,c,controls)!=.None {r.code="bindings_unverified";return move r}
+        r.change=.Some(AgentChange {target:target.clone(),effect:"probe_new_then_move_keep_old",count:check.routes,items:["destination:$dest"]})
+        return move r
+    }
+    if q.catalog.packs.len()==0u64 {r.code="services_required";r.next="select_services_or_use_gui";return move r}
+    let server=f.server ?? return agent_problem("profile_unsupported","choose_local_profile")
+    let client=address_range(profile_value(text,"address")) ?? return agent_problem("profile_unsupported","choose_local_profile")
+    let dns=profile_value(text,"dns")
+    if dns!="" {for ip in std.text.split(dns,",") {if dns_index(std.text.trim(ip)) is .None {r.code="profile_dns_unsupported";return move r}}}
+    let b=SwapRead {}
+    if setup_read(mut term,mut b,c,controls)!=.None || !same_stamp(s.stamp,b.stamp) {return agent_problem("snapshot_changed","plan_again")}
+    let draft=SetupDraft {base:s.stamp,install:setup_component(s),commit:q.catalog.commit.clone(),packs:q.catalog.packs.clone()}
+    let p=setup_plan(draft,s,b,server,client) ?? {r.code="setup_blocked";return move r}
+    if setup_check_underlay(mut term,b,p,server,client,c,controls)!=.None {r.code="underlay_unverified";return move r}
+    if draft.install {r.info.push("install_wireguard_and_reboot")}
+    r.change=.Some(AgentChange {target:"Wireguard0",effect:"create_tunnel_route_services_and_dns_save",count:p.routes.len()})
+    move r
+}

@@ -233,7 +233,7 @@ def main():
         temp=Path(name);src=temp/'src';src.mkdir()
         for p in [ROOT/'package.blood', *(ROOT/'src').rglob('*.blood'),ROOT/'package.lock']:shutil.copyfile(p,src/p.name)
         for folder in ['packaging','assets']:(src/folder).mkdir()
-        for p in (ROOT/'packaging').glob('documents*'):shutil.copyfile(p,src/'packaging'/p.name)
+        for p in [*(ROOT/'packaging').glob('documents*'), ROOT/'packaging/codec.c']:shutil.copyfile(p,src/'packaging'/p.name)
         shutil.copyfile(ROOT/'assets/cascade.ico',src/'assets/cascade.ico')
         for file,func,expr in [('bootstrap-web-lan','web_source','"127.0.0.1"'),('rci-login','gateway_pin','"fixture"')]:
             p=src/(file+'.blood');s=p.read_text();a=s.index('{',s.index('}',s.index('fn '+func+'('))+1);b=s.index('\n}',a);p.write_text(s[:a+1]+expr+s[b:])

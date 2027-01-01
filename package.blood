@@ -3,7 +3,7 @@ Package {
     toolchain: "0.0.25"
     entry: "cascade.main"
     windows: Windows { icon: "assets/cascade.ico", product: "Cascade", description: "Cascade Router" }
-    ffi: Ffi { symbols:["cascade_document"],windows: Link { c_sources:["packaging/documents-stub.c"] },linux: Link { c_sources:["packaging/documents-stub.c"] },macos: Link { c_sources:["packaging/documents.m"],frameworks:["Cocoa"] } }
+    ffi: Ffi { symbols:["cascade_packet","cascade_models","cascade_expand","cascade_document"],windows: Link { c_sources:["packaging/codec.c","packaging/documents-stub.c"] },linux: Link { c_sources:["packaging/codec.c","packaging/documents-stub.c"] },macos: Link { c_sources:["packaging/codec.c","packaging/documents.m"],frameworks:["Cocoa"] } }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
