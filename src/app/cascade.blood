@@ -110,7 +110,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(surface), border: .Some(border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(18.0) })
     let line = v.style(ui.Style { bg: .Some(border) })
     let accent = v.style(ui.Style { bg: .Some(red), radius: 3.0 })
-    let primary = v.style(ui.Style { bg: .Some(red), color: .Some(bg), radius: 5.0, pad: ui.Insets.xy(18.0, 12.0), hover_bg: .Some(ui.Color.srgb(255u8, 92u8, 110u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(205u8, 43u8, 65u8, 1.0)) })
+    let primary = v.style(ui.Style { opacity:arrival_action_ink(s), bg: .Some(red), color: .Some(bg), radius: 5.0, pad: ui.Insets.xy(18.0, 12.0), hover_bg: .Some(ui.Color.srgb(255u8, 92u8, 110u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(205u8, 43u8, 65u8, 1.0)) })
     let secondary = v.style(ui.Style { bg: .Some(surface), color: .Some(ink), border: .Some(border), border_w: 1.0, radius: 5.0, hover_bg: .Some(ui.Color.srgb(36u8, 35u8, 34u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(18u8, 17u8, 16u8, 1.0)) })
     let secondaryText = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
     let auditPrimary=v.style(ui.Style {bg:.Some(ui.Color.srgb(232u8,229u8,222u8,1.0)),radius:5.0,hover_bg:.Some(ui.Color.srgb(255u8,255u8,255u8,1.0))})
@@ -157,7 +157,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         if !s.etchLong.is_none() { v.image("divider",ui.Size { w:vw,h:1.0 },s.etchLong) } else { v.rect("divider", ui.Box { h: .Fixed(1.0), style: line }) }
-        if at_home(s) {draw_welcome(s,mut v)} else {
+        if at_home(s) {
+            // Use the last part of the flight to populate the host width
+            // cache. Measurements declare no labels or input targets.
+            if arriving_at_router(s) {
+                let _=v.measure_text(headline,ui.Font.sized(30.0,ui.FACE_SEMIBOLD))
+                let _=v.measure_text(desc,ui.Font.sized(15.0,ui.FACE_MONO))
+                let _=v.measure_text(s.device.routerName,ui.Font.sized(12.0,ui.FACE_MONO))
+                if can_continue(s) {let _=v.measure_text(action,ui.Font.sized(15.0,ui.FACE_SEMIBOLD))}
+            }
+            draw_welcome(s,mut v)
+        } else {
         v.col("body", ui.Box { h: .Fill, gap: 12.0, style: body }) { mut v =>
         if s.stage!=.Optimize { let headFade=v.style(ui.Style {opacity:exposure});v.col("heading", ui.Box { style:headFade,h: .Fixed(if routeScene || s.updateOpen || replacement || menu { 18.0 } else if router_screen(s) { 61.0 } else if diagStage { 62.0 } else { 92.0 }), gap: 8.0,pad:routeInset }) { mut v =>
             v.row("section-slot", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
@@ -241,7 +251,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.row("notice-slot", ui.Box { align: .Center, justify: .Center }) { mut v =>
                 if (replacement || setup_screen(s)) && s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {v.on_click(.RevealBackup)}
-                v.text("notice", if s.recovery.note!="" {s.recovery.note.clone()} else if loginVisible {if s.visualPreview {"Предпросмотр · без сети"} else {"Вход на роутер"}} else if route_review(s) || s.stage==.Routes && !first {if s.visualPreview {"Предпросмотр · без сети"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if swap_busy(s.work.swap) {route_message(s)} else if route_retry(s) {"Нужна проверка"} else {"Добавление маршрутов"}} else if prep_needed(s) {"Для AmneziaWG нужна ОС 5.2+"} else if s.preparation.open && !s.visualPreview {if flash_busy(s.flash) {"Не отключайте питание"} else {"Обновление роутера"}} else if first_router(s) {if s.visualPreview {"Макет · без записи на роутер"} else if !s.device.snapshot.wgComponent && !setup_component(s.device.snapshot) {"Проверьте компонент WireGuard"} else {"Настройки не изменены"}} else if first {first_notice(s)} else if replacement {if s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {"Показать копию в Finder ↗"} else if s.visualPreview {"Предпросмотр · без записи на роутер"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if s.work.swap==.Undoing {"Возврат настроек"} else if s.work.swap==.Attention {"Связь требует проверки"} else if !s.work.backup {"Без копии на диске"} else {"Копия привязок на диске"}} else if s.stage==.Connection && !s.profile.opened {if std.os.macos() {"⌘ O  ·  Выбрать файл"} else {"Ctrl + O  ·  Выбрать файл"}} else if s.updateOpen {if s.visualPreview {"Демонстрация · без записи на роутер"} else if s.updateDraft.review {"Роутер перезапустится"} else {"Настройки не изменены"}} else if s.stage==.Optimize && !s.visualPreview {if s.auditUi.applying {"Проверяем на роутере"} else if s.auditUi.done {"Текущая конфигурация"} else if s.auditUi.selected.len()>0u64 {"Изменения до перезагрузки"} else {"Только чтение"}} else {"Прототип · настройки не изменяются"}, small)
+                v.text("notice", if s.recovery.note!="" {s.recovery.note.clone()} else if loginVisible {if s.visualPreview {"Предпросмотр · без сети"} else {"Вход на роутер"}} else if route_review(s) || s.stage==.Routes && !first {if s.visualPreview {"Предпросмотр · без сети"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if swap_busy(s.work.swap) {route_message(s)} else if route_retry(s) {"Нужна проверка"} else {"Добавление маршрутов"}} else if prep_needed(s) {"Для AmneziaWG нужна ОС 5.2+"} else if s.preparation.open && !s.visualPreview {if flash_busy(s.flash) {"Не отключайте питание"} else {"Обновление роутера"}} else if first_router(s) {first_router_notice(s)} else if first {first_notice(s)} else if replacement {if s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {"Показать копию в Finder ↗"} else if s.visualPreview {"Предпросмотр · без записи на роутер"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if s.work.swap==.Undoing {"Возврат настроек"} else if s.work.swap==.Attention {"Связь требует проверки"} else if !s.work.backup {"Без копии на диске"} else {"Копия привязок на диске"}} else if s.stage==.Connection && !s.profile.opened {if std.os.macos() {"⌘ O  ·  Выбрать файл"} else {"Ctrl + O  ·  Выбрать файл"}} else if s.updateOpen {if s.visualPreview {"Демонстрация · без записи на роутер"} else if s.updateDraft.review {"Роутер перезапустится"} else {"Настройки не изменены"}} else if s.stage==.Optimize && !s.visualPreview {if s.auditUi.applying {"Проверяем на роутере"} else if s.auditUi.done {"Текущая конфигурация"} else if s.auditUi.selected.len()>0u64 {"Изменения до перезагрузки"} else {"Только чтение"}} else {"Прототип · настройки не изменяются"}, small)
             }
             v.row("action", ui.Box { w: .Fixed(208.0), h: .Fixed(48.0), style: if offer || savedRoutes {secondary} else if flying {planetAction} else if s.recovery.blocked {if canNext {primary} else {secondary}} else if menu || s.flight.active || loginVisible {actionFade} else if canNext { if s.stage==.Optimize {auditPrimary} else {primary} } else { secondary }, align: .Center, justify: .Center }) { mut v =>
                 if offer {v.on_click(.MeasureExit)} else if canNext { v.on_click(if s.recovery.blocked {.RepeatInspection} else if pickFile {.BrowseProfile} else if s.stage==.Optimize {.AuditApply} else if prep_retry(s) || route_retry(s) {.RepeatInspection} else if s.updateOpen {if s.updateDraft.review {.ApplyUpdate} else {.ReviewUpdate}} else if s.stage==.Routes && s.work.intent==.AddRoutes && !s.visualPreview {.ApplyRoutes} else if s.stage == .Done { .Restart } else { .Next }) }
@@ -711,13 +721,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
                     match results.try_recv() {
                         .Ok(result) => {
                             if result.id == id {
-                                s.device.routerName = result.name.clone()
-                                s.device.routerAddress = result.address.clone()
                                 s.device.access = result.access
                                 if result.name=="" || result.address=="" || result.access!=.Active {
                                     s.stage=.NotFound
                                     s.diagnosticStep=1u8
                                 } else {
+                                    s.device.routerName = result.name.clone()
+                                    s.device.routerAddress = result.address.clone()
                                     s.stage=.Router
                                     s.diagnosticStep=3u8
                                     if !s.visualPreview && result.savedPin!="" {
@@ -771,7 +781,7 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
         }
         let documents = !demo && !previewChoice && !headless && !connectionCheck
         if documents && std.os.macos() {let _=document_event(1i32)}
-        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · Candidate · Astra Motion · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
+        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · Candidate · Astra Flight · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if documents && std.os.macos() {let _=document_event(2i32)}

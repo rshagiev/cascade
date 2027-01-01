@@ -137,3 +137,72 @@ test "accumulated late presentations never snap the lid to the next keyframe" {
     assert router_frame(discovery_sample(5970.3,302u64))==303u64
     assert discovery_sample(4500.0,139u64)==4500.0
 }
+
+test "only a confirmed forward arrival may replace search labels" {
+    let s=State {earth:WelcomeMotion {ready:true,active:true,p:0.99},stage:.Searching,device:preview_device()}
+    assert !arriving_at_router(s) && arrival_mix(s)==0.0
+    s.stage=.Router
+    assert arriving_at_router(s) && arrival_mix(s)>0.5
+    s.earth.reverse=true
+    assert arrival_mix(s)==0.0
+    s.earth.reverse=false;s.earth.p=0.75
+    assert arriving_at_router(s) && arrival_mix(s)==0.0
+    s.earth.p=1.0
+    assert arrival_mix(s)==1.0 && arrival_ink(0.5)==0.0 && arrival_ink(1.0)==1.0
+    s.device.access=.Unavailable
+    assert !arriving_at_router(s)
+    s.device.access=.Active;s.device.routerAddress=""
+    assert !arriving_at_router(s)
+}
+
+test "partial discovery cannot start the reveal and a late retry starts from the outline" {
+    let requests=std.sync.Channel.new<DiscoveryRequest>(4u64)
+    let results=std.sync.Channel.new<DiscoveryResult>(4u64)
+    let jobs=std.sync.Channel.new<ProfileJob>(1u64)
+    let returns=std.sync.Channel.new<ProfileJob>(1u64)
+    let authjobs=std.sync.Channel.new<AuthJob>(1u64)
+    let replies=std.sync.Channel.new<AuthResult>(1u64)
+    let controls=std.sync.Channel.new<AuthControl>(1u64)
+    let s=State {earth:WelcomeMotion {ready:true}}
+    let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    assert requests.try_recv() is .Ok(.Scan {id:1u64})
+    let _=results.try_send(DiscoveryResult {id:1u64,name:"Incomplete",access:.Active})
+    let _=on(mut s,.SearchPoll {id:1u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    welcome_clock(mut s.earth,1u64)
+    welcome_clock(mut s.earth,8890000001u64)
+    router_clock(mut s.routerMotion,s.device,8890000001u64)
+    assert s.stage==.NotFound && s.device.routerName=="" && s.routerMotion.found==0u64
+    let _=on(mut s,.Next,ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    assert requests.try_recv() is .Ok(.Scan {id:2u64})
+    let _=results.try_send(DiscoveryResult {id:1u64,name:"Previous",address:"192.0.2.2",access:.Active})
+    let _=on(mut s,.SearchPoll {id:2u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    router_clock(mut s.routerMotion,s.device,12000000000u64)
+    assert s.stage==.Searching && s.device.routerName=="" && s.routerMotion.age<0.0 && router_frame(s.routerMotion.age)==0u64
+    let _=results.try_send(DiscoveryResult {id:2u64,name:"Current",address:"192.0.2.1",access:.Active})
+    let _=on(mut s,.SearchPoll {id:2u64},ui.Cmds.new<Msg>(),requests,results,jobs,returns,authjobs,replies,controls)
+    router_clock(mut s.routerMotion,s.device,13000000000u64)
+    assert s.stage==.Router && s.device.routerName=="Current" && s.routerMotion.age==0.0
+    router_clock(mut s.routerMotion,s.device,13016666667u64)
+    assert router_frame(s.routerMotion.age)==1u64
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move returns)
+    std.sync.Channel.release(move authjobs)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move controls)
+}
+
+test "the first action is legible on arrival and fully visible with reduced motion" {
+    let s=State {}
+    demo_start(mut s)
+    s.stage=.Router
+    s.routerMotion.found=1u64;s.routerMotion.age=0.0
+    assert can_continue(s) && arrival_action_ink(s)==0.4
+    s.routerMotion.age=60.0
+    assert arrival_action_ink(s)>0.4 && arrival_action_ink(s)<1.0
+    s.routerMotion.age=117.0
+    assert arrival_action_ink(s)==1.0
+    s.earth.reduced=true;s.routerMotion.age=0.0
+    assert arrival_action_ink(s)==1.0
+}

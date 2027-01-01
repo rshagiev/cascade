@@ -5,7 +5,8 @@ namespace cascade
 @derive(Copy) struct RouterMotion {
     failedAt:u64=0u64, failedAge:f32=0.0, generation:u64=0u64, start:u64=0u64, found:u64=0u64, verified:u64=0u64,
     age:f32=6000.0, facts:f32=3000.0, scan:f32=0.0, pulse:f32=0.0,
-    edge:ui.ImageId=ui.ImageId.none(), plate:u64=304u64, image:ui.ImageId=ui.ImageId.none()
+    spare:ui.ImageId=ui.ImageId.none(), spareIndex:u64=304u64,
+    plate:u64=304u64, image:ui.ImageId=ui.ImageId.none()
 }
 fn router_screen(s:State) -> bool {
     !s.updateOpen && (s.stage==.Router || s.stage==.Searching || s.stage==.NotFound)
@@ -135,8 +136,15 @@ fn plate_source(frame:u64) -> u64 {if frame>46u64 && frame<57u64 {57u64} else {f
 fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     let frame=router_frame(m.age)
     if frame==m.plate {return}
-    if frame>=46u64 && frame<57u64 && m.edge.is_none() {
-        m.edge=load_plate(path,46u64,m.edge,mut index,mut buf,mut sh)
+    if frame==1u64 && m.spareIndex==1u64 {
+        // Swap only after the presentation clock selects this pose.
+        let old=m.image;m.image=m.spare;m.spare=old
+        m.spareIndex=304u64;m.plate=frame
+        return
+    }
+    if frame>=46u64 && frame<57u64 && m.spareIndex!=46u64 {
+        m.spare=load_plate(path,46u64,m.spare,mut index,mut buf,mut sh)
+        m.spareIndex=46u64
     }
     if frame!=46u64 && plate_source(frame)!=plate_source(m.plate) {
         m.image=load_plate(path,plate_source(frame),m.image,mut index,mut buf,mut sh)
@@ -144,14 +152,29 @@ fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:Ar
     m.plate=frame
 }
 
+fn arriving_at_router(s:State) -> bool {
+    s.earth.active && !s.earth.reverse && s.earth.p>=0.70 && s.stage==.Router &&
+    !s.updateOpen && s.device.access==.Active && s.device.routerName!="" && s.device.routerAddress!=""
+}
 // Decode into the existing scratch buffer after submission. A missed
 // deadline, a seek or a scene change simply falls back to load_plate.
 fn prepare_plate(s:State,path:str,mut buf:ArtCache,end:u64) needs {FrameCodec,std.sys.Fs,std.sys.Clock} {
     let m=s.routerMotion
-    if !router_screen(s) || at_home(s) || m.found==0u64 || m.plate>=303u64 || buf.name!=path || end<m.found {return}
+    if !router_screen(s) || m.plate>=303u64 || buf.name!=path {return}
+    if at_home(s) {
+        // Prepare the next texture independently of discovery. The
+        // outline stays visible until this generation has a valid reply.
+        if m.plate==0u64 && m.spareIndex!=1u64 && buf.prepared!=1u64 &&
+            s.earth.active && !s.earth.reverse && s.earth.p>=0.72 &&
+            std.sys.Clock.now()+7000000u64<=end && decode_art(path,1u64,864u64,556u64,mut buf) {
+            buf.prepared=1u64
+        }
+        return
+    }
+    if m.found==0u64 || end<m.found || (m.plate==0u64 && m.spareIndex==1u64) {return}
     let age=discovery_sample((end-m.found).to_f32()/1000000.0,m.plate)
     let next=plate_source(router_frame(age))
-    if next==buf.prepared || next<=plate_source(m.plate) || (next==46u64 && !m.edge.is_none()) || std.sys.Clock.now()+7000000u64>end {return}
+    if next==buf.prepared || next<=plate_source(m.plate) || (next==46u64 && m.spareIndex==46u64) || std.sys.Clock.now()+7000000u64>end {return}
     if decode_art(path,next,864u64,556u64,mut buf) {buf.prepared=next}
 }
 
@@ -260,7 +283,7 @@ fn draw_giga(s:State,mut v:ui.View<Msg>) {
             if m.plate!=46u64 && !m.image.is_none() {v.image("plate",size,m.image)}
             if m.plate>=46u64 && m.plate<57u64 {
                 let fade=1.0-ramp_key(m.plate.to_f32(),46.0,57.0)
-                flash_image(mut v,"last-outline",m.edge,0.0,0.0,w,278.0,fade)
+                flash_image(mut v,"last-outline",m.spare,0.0,0.0,w,278.0,fade)
             }
             // Restore only the part seen through the fading lid. Stop at
             // the back edge of the socket. Antennas and board stay opaque.

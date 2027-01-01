@@ -58,6 +58,13 @@ fn welcome_host(mut s:State,now:u64,raw:[u8],platePath:str,mut plates:std.bytes.
     if m.p>=0.65 {
         s.routerMotion.age=m.fold
         router_plate(mut s.routerMotion,platePath,mut plates,mut buf,mut sh)
+        // Reuse the second texture needed for the outline dissolve.
+        // Decoding and uploading take different frames of the flight.
+        if m.active && !m.reverse && s.routerMotion.plate==0u64 && s.routerMotion.spareIndex!=1u64 &&
+            buf.name==platePath && buf.prepared==1u64 {
+            let id=load_plate(platePath,1u64,s.routerMotion.spare,mut plates,mut buf,mut sh)
+            if !id.is_none() {s.routerMotion.spare=id;s.routerMotion.spareIndex=1u64}
+        }
         if !m.active {s.routerMotion.start=0u64}
         return
     }
@@ -71,6 +78,23 @@ fn welcome_host(mut s:State,now:u64,raw:[u8],platePath:str,mut plates:std.bytes.
         let points=earth_cloud(raw,earth_lens(m.idle,m.p,m.celebrate),m.p)
         s.earth.cloud=sh.replace_image(m.cloud,points.view_of(),1257u64,863u64)
     }
+}
+// The outline comes to rest before the texture starts. Use that time
+// to let the confirmed address and name replace the search labels.
+// A pending or interrupted scan never gets a success caption.
+fn arrival_mix(s:State) -> f32 {
+    if !arriving_at_router(s) {return 0.0}
+    ramp_key(s.earth.p,0.958,1.0)
+}
+fn arrival_ink(f:f32) -> f32 {std.f32.abs(2.0*f-1.0)}
+fn first_router_notice(s:State) -> str {
+    if s.visualPreview {"Макет · без записи на роутер"} else if !s.device.snapshot.wgComponent && !setup_component(s.device.snapshot) {"Проверьте компонент WireGuard"} else {"Настройки не изменены"}
+}
+// The action becomes interactive at the usual cut. Ease its contrast
+// over the first seven poses, without creating an invisible target.
+fn arrival_action_ink(s:State) -> f32 {
+    if s.earth.reduced || s.routerMotion.found==0u64 || !first_router(s) {return 1.0}
+    0.4+0.6*ramp_key(s.routerMotion.age,0.0,116.667)
 }
 fn draw_earth(s:State,mut v:ui.View<Msg>) {
     let m=s.earth;let t=m.p
@@ -110,8 +134,9 @@ fn draw_earth(s:State,mut v:ui.View<Msg>) {
         let w=900.0*278.0/580.0
         v.canvas("lead",size) {mut c,_=>wan_path(mut c,RouterMotion {age:0.0},false,center,top,progress,1.0-ramp_key(t,0.91,0.982))}
         flash_image(mut v,"outline",s.routerMotion.image,center-w*0.5,top,w,278.0,ramp_key(t,0.709,0.877))
-        let caption=v.style(ui.Style {opacity:ramp_key(t,0.88,0.986),color:.Some(ui.Color.srgb(152u8,147u8,140u8,1.0)),font:ui.Font.sized(12.0,ui.FACE_MONO)})
-        v.row("scan",ui.Box {w:.Fixed(center*2.0),h:.Fixed(417.5),pad:ui.Insets {top:399.5,specified:true},justify:.Center,align:.Center}) {mut v=>v.text("title","поиск роутера…",caption)}
+        let mix=arrival_mix(s)
+        let caption=v.style(ui.Style {opacity:ramp_key(t,0.88,0.986)*arrival_ink(mix),color:.Some(ui.Color.srgb(152u8,147u8,140u8,1.0)),font:ui.Font.sized(12.0,ui.FACE_MONO)})
+        v.row("scan",ui.Box {w:.Fixed(center*2.0),h:.Fixed(417.5),pad:ui.Insets {top:399.5,specified:true},justify:.Center,align:.Center}) {mut v=>v.text("title",if mix>0.5 {s.device.routerName.clone()} else {"поиск роутера…"},caption)}
     }
 }
 fn draw_welcome(s:State,mut v:ui.View<Msg>) {
@@ -120,8 +145,9 @@ fn draw_welcome(s:State,mut v:ui.View<Msg>) {
     let ink=ui.Color.srgb(237u8,234u8,228u8,1.0)
     let dim=ui.Color.srgb(152u8,147u8,140u8,1.0)
     let red=earth_red(1.0)
-    let title=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(if s.first.returning {28.5} else {30.0},ui.FACE_SEMIBOLD)})
-    let subtitle=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(15.0,ui.FACE_MONO)})
+    let mix=arrival_mix(s)
+    let title=v.style(ui.Style {opacity:arrival_ink(mix),color:.Some(ink),font:ui.Font.sized(if s.first.returning {28.5} else {30.0},ui.FACE_SEMIBOLD)})
+    let subtitle=v.style(ui.Style {opacity:arrival_ink(mix),color:.Some(dim),font:ui.Font.sized(15.0,ui.FACE_MONO)})
     let section=v.style(ui.Style {color:.Some(red),font:ui.Font.sized(12.0,ui.FACE_MONO)})
     let tiny=v.style(ui.Style {color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
     let fade=v.style(ui.Style {opacity:if intro {1.0-ramp_key(t,0.01,0.14)} else {ramp_key(t,0.82,0.98)}})
@@ -129,8 +155,8 @@ fn draw_welcome(s:State,mut v:ui.View<Msg>) {
     v.stack("welcome",ui.Box {w:.Fill,h:.Fill,style:clip}) {mut v=>
         v.col("intro",ui.Box {pad:ui.Insets {left:32.0,top:20.0,specified:true},style:fade,gap:8.0}) {mut v=>
             v.row("section",ui.Box {h:.Fixed(18.0),align:.Center}) {mut v=>if s.first.returning {v.text("label",if s.first.networkOnly {"СЕТЬ · РЕАЛЬНЫЙ ЗАМЕР"} else if s.first.standalone {"VPN · РЕАЛЬНЫЙ ЗАМЕР"} else {"03 / 03 · VPN"},section)} else if !intro {v.text("label","01 / 03 · РОУТЕР",section)}}
-            v.text("title",if s.first.networkOnly {"Проверка сети"} else if s.first.standalone {"Проверка VPN"} else if s.first.returning && s.work.intent==.Replace {"Профиль заменён"} else if s.first.returning {"Настройка завершена"} else if intro {"VPN для всего дома."} else {"Ищем роутер…"},title)
-            v.row("caption",ui.Box {pad:ui.Insets {top:if s.first.returning {1.0} else if intro {4.0} else {0.0},specified:true}}) {mut v=>v.text("description",if s.first.networkOnly {"Текущее подключение · Cloudflare"} else if s.first.standalone {"${repair_target(s.device.snapshot)} · ${s.device.snapshot.model}"} else if s.first.returning {"Можно пользоваться VPN."} else if intro {"Одно подключение. Все устройства."} else {"Проверяем локальную сеть."},subtitle)}
+            v.text("title",if s.first.networkOnly {"Проверка сети"} else if s.first.standalone {"Проверка VPN"} else if s.first.returning && s.work.intent==.Replace {"Профиль заменён"} else if s.first.returning {"Настройка завершена"} else if intro {"VPN для всего дома."} else if mix>0.5 {"Ваш роутер"} else {"Ищем роутер…"},title)
+            v.row("caption",ui.Box {pad:ui.Insets {top:if s.first.returning {1.0} else if intro {4.0} else {0.0},specified:true}}) {mut v=>v.text("description",if s.first.networkOnly {"Текущее подключение · Cloudflare"} else if s.first.standalone {"${repair_target(s.device.snapshot)} · ${s.device.snapshot.model}"} else if s.first.returning {"Можно пользоваться VPN."} else if intro {"Одно подключение. Все устройства."} else if mix>0.5 {s.device.routerAddress.clone()} else {"Проверяем локальную сеть."},subtitle)}
         }
         v.stack("sky",ui.Box {w:.Fixed(839.0),h:.Fixed(575.0),pad:ui.Insets {left:1.0,specified:true}}) {mut v=>draw_earth(s,mut v)}
         if s.first.returning && t<0.14 {
@@ -211,6 +237,9 @@ fn draw_welcome(s:State,mut v:ui.View<Msg>) {
         if t>0.81 {
             let visible=v.style(ui.Style {opacity:ramp_key(t,0.81,0.97)})
             let panel=v.style(ui.Style {bg:.Some(ui.Color.srgb(24u8,23u8,22u8,1.0)),border:.Some(ui.Color.srgb(55u8,51u8,48u8,1.0)),border_w:1.0,radius:5.0})
+            let firstMix=if first_router(s) {mix} else {0.0}
+            let back=v.style(ui.Style {opacity:1.0-0.88*firstMix})
+            let notice=v.style(ui.Style {opacity:arrival_ink(firstMix),color:.Some(dim),font:ui.Font.sized(12.0,ui.FACE_MONO)})
             let label=v.style(ui.Style {color:.Some(ink),font:ui.Font.sized(15.0,ui.FACE_SEMIBOLD)})
             let rule=v.style(ui.Style {bg:.Some(ui.Color.srgb(55u8,51u8,48u8,1.0))})
             let active=v.style(ui.Style {bg:.Some(red)})
@@ -221,12 +250,17 @@ fn draw_welcome(s:State,mut v:ui.View<Msg>) {
                     v.rect("three",ui.Box {h:.Fixed(2.0),style:rule})
                 }
                 v.row("footer",ui.Box {w:.Fixed(776.0),h:.Fixed(48.0),align:.Center}) {mut v=>
-                    v.row("back",ui.Box {w:.Fixed(208.0),h:.Fixed(48.0),style:panel,align:.Center,justify:.Center}) {mut v=>
-                        if !m.reverse {v.on_click(.Back)}
-                        v.text("label","← Назад",label)
+                    v.row("back-slot",ui.Box {w:.Fixed(208.0),h:.Fixed(48.0),style:back}) {mut v=>
+                        v.row("back",ui.Box {w:.Fill,h:.Fill,style:panel,align:.Center,justify:.Center}) {mut v=>
+                            if !m.reverse {v.on_click(.Back)}
+                            v.text("label","← Назад",label)
+                        }
                     }
-                    v.space();v.text("notice","Прототип · настройки не изменяются",tiny);v.space()
-                    v.row("action",ui.Box {w:.Fixed(208.0),h:.Fixed(48.0),style:panel,align:.Center,justify:.Center}) {mut v=>v.text("label","Поиск…",tiny)}
+                    v.space();v.text("notice",if firstMix>0.5 {first_router_notice(s)} else {"Прототип · настройки не изменяются"},notice);v.space()
+                    let search=v.style(ui.Style {opacity:1.0-mix})
+                    v.row("search",ui.Box {w:.Fixed(208.0),h:.Fixed(48.0),style:search}) {mut v=>
+                        v.row("action",ui.Box {w:.Fill,h:.Fill,style:panel,align:.Center,justify:.Center}) {mut v=>v.text("label","Поиск…",tiny)}
+                    }
                 }
             }
         }
