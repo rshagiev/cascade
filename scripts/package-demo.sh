@@ -8,7 +8,7 @@ bin=$(cd "$2" && pwd)
 art=$(cd "$3" && pwd)
 mkdir -p "$4"
 out=$(cd "$4" && pwd)
-for f in welcome.ink route-catalog.json menu-turn.spans profile-cylinder-14.delta; do test -s "$art/$f"; done
+bash "$project/scripts/check-art.sh" "$art"
 stage=$(mktemp -d "$out/.demo.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 cd "$stage"

@@ -14,14 +14,7 @@ art="$dir/Resources/assets"
 [[ ! -e "$app" && ! -e "$out/$name.zip" ]]
 (cd "$locked"; shasum -a 256 -c "$root/packaging/frm3.sha256")
 mkdir -p "$dir/MacOS" "$art"
-while read -r hash file; do cp -X "$locked/$file" "$art/"; done < packaging/frm3.sha256
-(cd "$art"; shasum -a 256 -c "$root/packaging/frm3.sha256")
-for file in welcome.ink route-catalog.json rockblack-license.txt choice-grain{,-middle,-bottom}.rgba \
-    routes-globe-clean.rgba etch-{long,short,vertical,red,search}.rgba firmware-{base,plate,digit,memory}.rgba \
-    menu-symbols.rgba profile-{bow,body}.rgba; do
-    cp -X "assets/$file" "$art/"
-done
-cp -X packaging/THIRD-PARTY-NOTICES.txt "$art/"
+bash scripts/stage-frm3.sh "$locked" "$art"
 cp -X assets/cascade.icns "$dir/Resources/Cascade.icns"
 python3 - "$dir/Info.plist" <<'PY'
 import plistlib, sys

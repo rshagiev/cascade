@@ -7,8 +7,7 @@ if len(sys.argv)!=7:
  raise SystemExit('assemble.py <version> <darwin|windows|linux> <arm64|amd64> <binary> <compact-assets> <new-output-dir>')
 version,target,cpu=sys.argv[1:4]
 binary,art,out=map(lambda p:Path(p).resolve(),sys.argv[4:])
-for name in ('welcome.ink','profile-cylinder-14.delta','menu-turn.spans','discovery-giga.ink'):
- if not (art/name).is_file():raise SystemExit('Missing compact asset '+name)
+run('bash',here.parent/'scripts/check-art.sh',art)
 if target=='darwin' and platform.system()!='Darwin':raise SystemExit('macOS signing requires a Mac')
 win,mac=target=='windows',target=='darwin'
 out.mkdir(parents=True,exist_ok=False)

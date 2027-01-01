@@ -5,14 +5,14 @@
 
 Cascade настраивает WireGuard или AmneziaWG на роутере Keenetic или Netcraze. Можно выбрать отдельные сервисы, добавить маршруты или заменить профиль. После настройки VPN работает на самом роутере.
 
-Для **Cascade 0.1.1 BETA** используйте [тег v0.1.1](https://github.com/rshagiev/cascade/tree/v0.1.1). Ветка main содержит также обновлённую документацию. Компактная сборка из исходников работает без автообновления. В [четырёх рабочих пакетах выпуска](https://github.com/rshagiev/cascade/releases/tag/v0.1.1) есть подписанный канал обновлений. Windows Demo запускается отдельно и не использует сеть.
+Для **Cascade 0.1.2 BETA** используйте [тег v0.1.2](https://github.com/rshagiev/cascade/tree/v0.1.2). Ветка main содержит также обновлённую документацию. Компактная сборка из исходников работает без автообновления. В [четырёх рабочих пакетах выпуска](https://github.com/rshagiev/cascade/releases/tag/v0.1.2) есть подписанный канал обновлений. Windows Demo запускается отдельно и не использует сеть.
 
 ## Собрать на Mac с Apple Silicon
 
 Нужны [Blood](https://blood-lang.org/) **0.0.25**, его пакеты из `package.lock`, Xcode Command Line Tools и Bash. Если Blood установлен в другом месте, задайте `BLOOD` как полный путь к компилятору. Используйте новую папку вывода.
 
 ```sh
-git clone --branch v0.1.1 https://github.com/rshagiev/cascade.git
+git clone --branch v0.1.2 https://github.com/rshagiev/cascade.git
 cd cascade
 mkdir -p build
 bash scripts/build-compact.sh build/local
@@ -21,7 +21,7 @@ open build/local/Cascade.app --args --preview-welcome
 
 Первый запуск в этом примере открывает автономный просмотр. Для рабочего режима закройте предпросмотр и запустите `Cascade.app` без аргументов. Для локальной сборки не нужны Go, учётная запись GitHub и ключи выпуска. Подпись macOS локальная, без нотариализации.
 
-Локальный скрипт копирует [шаблон Info.plist](packaging/macos/Info.plist) с версией 0.0.1 и номером сборки 2. Поэтому Finder может показать 0.0.1 и для локальной сборки из тега v0.1.1. При упаковке официального приложения [сборщик](app-update/assemble.py) записывает 0.1.1 в оба поля. Для проверки обновления используйте установленный официальный пакет.
+Локальный скрипт копирует [шаблон Info.plist](packaging/macos/Info.plist) с версией 0.0.1 и номером сборки 2. Поэтому Finder может показать 0.0.1 и для локальной сборки из тега v0.1.2. При упаковке официального приложения [сборщик](app-update/assemble.py) записывает 0.1.2 в оба поля. Для проверки обновления используйте установленный официальный пакет.
 
 Перед работой с настоящим роутером сохраните резервную копию. Вход по локальному IP использует HTTP. Работайте в доверенной сети. Изменение маршрутов может прервать доступ в интернет.
 
@@ -43,6 +43,18 @@ CASCADE_OFFSCREEN_SMOKE=1 "$PWD/build/local/Cascade.app/Contents/MacOS/Cascade" 
 
 На macOS ARM64 проверены сборка, автономный запуск без окна, тесты Blood и локальная имитация HTTP API. В проверку не входит запись на физический роутер. Сборки Windows и Linux не запускались на целевых системах. Это проверка сборки из исходников, побайтовое совпадение исполняемых файлов с релизом не заявляется.
 
+## Ресурсы выпуска 0.1.2
+
+Обычная локальная сборка выше оставляет прежнюю упаковку без потерь. Для официальных пакетов используйте исходные файлы из этого тега. Нужны Python 3 с NumPy и clang. В новой папке сборки выполните команды ниже.
+
+```sh
+python3 scripts/pack-frm3.py build/locked
+bash scripts/stage-frm3.sh "$PWD/build/locked" "$PWD/build/art"
+bash scripts/check-art.sh "$PWD/build/art"
+```
+
+Передайте `$PWD/build/art` как каталог ресурсов сборщику с обновлятором или упаковщику демо. Упаковщик сверяет все девять производных файлов с [эталоном](packaging/frm3.sha256). Для проверки пикселей используйте `cascade.frmcheck.main` из [инструкции тестовой сборки](docs/FRM3-MAC.md). Официальное приложение запускается через `cascade.main`.
+
 ## Упаковка
 
 [Обычный вход](src/app/cascade.blood) — `cascade.main`, [демо](src/app/demo-entry.blood) — `cascade.demo.main`. Для рабочего пакета с обновлениями следуйте [инструкции интеграции](app-update/README.md). При кросс-компоновке используйте [отдельный каталог IR](scripts/link-compact.sh) для каждой цели. Демо собирается из исходного дерева без интеграции обновлятора и упаковывается [своим скриптом](scripts/package-demo.sh).
@@ -60,6 +72,6 @@ CASCADE_OFFSCREEN_SMOKE=1 "$PWD/build/local/Cascade.app/Contents/MacOS/Cascade" 
 
 ## English
 
-Build from [tag v0.1.1](https://github.com/rshagiev/cascade/tree/v0.1.1).
+Build from [tag v0.1.2](https://github.com/rshagiev/cascade/tree/v0.1.2).
 
 Cascade is a native VPN setup app for Keenetic and Netcraze routers. [Download the beta](README.en.md) or build on Apple Silicon with Blood 0.0.25 and Xcode Command Line Tools using the commands above. The app UI is in Russian. The preview runs offline. Local builds omit the optional Go updater. Original Cascade code is available under the [MIT license](LICENSE). See [notices](NOTICE.md) for third-party materials.

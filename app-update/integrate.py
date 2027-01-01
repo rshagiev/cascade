@@ -79,7 +79,7 @@ out.mkdir(parents=True,exist_ok=False)
 for f in [src/'package.blood', *(src/'src').rglob('*.blood'),src/'package.lock']:shutil.copyfile(f,out/f.name)
 # Native document providers are package inputs on all desktop targets.
 (out/'packaging').mkdir()
-for name in ('documents.m','documents-stub.c'):
+for name in ('documents.m','documents-stub.c','codec.c'):
  shutil.copyfile(src/'packaging'/name,out/'packaging'/name)
 (out/'cascade.blood').write_text(s)
 (out/'app-release.blood').write_text(Path(__file__).with_name('release.blood.in').read_text().replace('@VERSION@',version))

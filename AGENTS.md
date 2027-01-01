@@ -32,9 +32,9 @@
 - The router remains the VPN client. Once configured, the application need not run in the background. Make changes understandable, verifiable and reversible; preserve the user's existing internet access and unrelated settings.
 - A single source of truth for state and design primitives. Prefer composable architecture to per-screen exceptions and hard-coded patches.
 
-## Cascade 0.1.1 BETA
+## Cascade 0.1.2 BETA
 
-- [Состояние выпуска](docs/RELEASE-0.1.1.md) и [проверки](docs/REPOSITORY-ACCEPTANCE.md) разделяют запуск на Mac, проверки пакетов и сценарии на имитаторе. Обновляй обе локализации публичной страницы вместе.
+- [Состояние выпуска](docs/RELEASE-0.1.2.md) и [проверки](docs/REPOSITORY-ACCEPTANCE.md) разделяют запуск на Mac, проверки пакетов и сценарии на имитаторе. Обновляй обе локализации публичной страницы вместе.
 - Сверяй [манифест](package.blood), [обычный вход](src/app/cascade.blood) и [демо](src/app/demo-entry.blood). Не перемещай код, нужный рабочей сборке, в `src/tests`. После переноса файлов проверь чистую сборку и состав дерева с обновлятором.
 - Проверяй второе добавление в том же сеансе, границу 32/33, сохранение и откат при отказе. Потеря ответа требует чтения состояния. После обновления прошивки проверяй DNS, трафик активных туннелей и выход компьютера, даже если панель уже доступна.
-- У официальных сборок 0.1.1 и 0.1.0 общий подписанный идентификатор `rshagiev/cascade-router-releases`. [Публичный проект](https://github.com/rshagiev/cascade) доступен через перенаправление старого адреса. Не занимай прежнее имя репозитория и не меняй идентификатор без проверенной миграции. Не меняй теги, архивы или манифесты опубликованных версий.
+- У официальных сборок 0.1.2, 0.1.1 и 0.1.0 общий подписанный идентификатор `rshagiev/cascade-router-releases`. [Публичный проект](https://github.com/rshagiev/cascade) доступен через перенаправление старого адреса. Не занимай прежнее имя репозитория и не меняй идентификатор без проверенной миграции. Не меняй теги, архивы или манифесты опубликованных версий.
