@@ -45,7 +45,7 @@ fn earth_pulse_red(i:u64,lap:u64,success:bool)->bool {
 fn earth_pulse_ink(red:bool,a:f32)->ui.Color {
     if red {earth_red(a)} else {earth_stroke(1.85,a).ink}
 }
-fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:bool) {
+fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:bool,meteors:bool) {
     let quiet=1.0-ramp_key(t,0.085,0.35)
     if quiet<=0.0 {return}
     let nodes=earth_nodes();let routes=earth_arcs()
@@ -73,6 +73,7 @@ fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:
             audit_dot(mut c,q.x,q.y,1.42,ui.Color.srgb(234u8,229u8,218u8,quiet))
         }
     }
+    if meteors {return}
     for i in 0u64..7u64 {
         let n=ms/(1800.0+i.to_f32()*91.0)+i.to_f32()*0.437
         let lap=std.f32.floor(n/4.3)
@@ -94,6 +95,72 @@ fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:
         }
     }
 }
+// Alternate long silhouettes with shorter crossings on the engraved
+// network. Times are milliseconds. Each lane rests after its wake lands.
+@derive(Copy) struct Meteor { link:u64, age:f32, span:f32, red:bool, backward:bool }
+fn earth_meteor(ms:f32,i:u64) -> Meteor {
+    // Lower limb, east, west, crown, interior, then a counterpoint
+    // between the two long sweeps. Pair the first and last clocks.
+    let links=[57u64,21u64,57u64, 48u64,36u64,56u64, 51u64,55u64,13u64,
+               52u64,50u64,54u64, 18u64,15u64,40u64, 20u64,47u64,33u64]
+    let period=[3640.0f32,2780.0,3070.0,2570.0,2260.0,3640.0]
+    let offset=[1100.0f32,790.0,2700.0,290.0,590.0,2230.0]
+    let clock=ms+offset[i]
+    let lap=std.f32.floor(clock/period[i])
+    let k=i*3u64+lap.to_u64()%3u64
+    let link=links[k]
+    let span=550.0+earth_arcs()[link].theta*810.0
+    Meteor {link,age:clock-lap*period[i],span,red:i==0u64 || i==4u64,backward:k%2u64==1u64}
+}
+fn meteor_position(m:Meteor,delay:f32)->f32 {
+    let u=unit((m.age-delay)/m.span)
+    let p=flight_mix(u,smooth_unit(u),0.38)
+    if m.backward {1.0-p} else {p}
+}
+fn meteor_ink(red:bool,a:f32) -> ui.Color {
+    if red {earth_red(a)} else {ui.Color.srgb(255u8,237u8,204u8,unit(a))}
+}
+fn meteor_light(mut c:ui.canvas.Ctx,q:ui.canvas.Pt,red:bool,a:f32,k:f32) {
+    for j in 1u64..17u64 {
+        let f=j.to_f32()/17.0
+        audit_dot(mut c,q.x,q.y,(12.6-11.0*f)*k,meteor_ink(red,a*0.215*f*f*f))
+    }
+    audit_dot(mut c,q.x,q.y,2.1*k,meteor_ink(red,a))
+    audit_dot(mut c,q.x,q.y,1.28*k,ui.Color.srgb(255u8,255u8,249u8,a))
+}
+// Two wakes per canvas, at most 2 × (24 × 3 + 18) strokes.
+// Sample the past trajectory so the tail flows into the receiving city.
+fn earth_meteors(mut c:ui.canvas.Ctx,l:EarthLens,ms:f32,t:f32,layer:u64) {
+    let routes=earth_arcs();let nodes=earth_nodes()
+    let fade=1.0-ramp_key(t,0.035,0.21)
+    for i in layer*2u64..(layer*2u64+2u64) {
+        let m=earth_meteor(ms,i)
+        let wake=std.num.min<f32>(480.0,m.span*0.36)
+        if m.age>=m.span+wake {continue}
+        let route=routes[m.link]
+        let k=if m.red {1.0} else {0.81}
+        let prev=e_route(nodes,route,meteor_position(m,wake))
+        for j in 1u64..25u64 {
+            let f=j.to_f32()/24.0
+            let delay=wake*(1.0-f)
+            let p=e_route(nodes,route,meteor_position(m,delay))
+            if m.age>delay && m.age-delay<m.span+wake/24.0 && e_visible(l,p) && e_visible(l,prev) {
+                let b=e_screen(l,prev);let q=e_screen(l,p)
+                let a=fade*f*f*ramp_key(m.age,0.0,95.0)
+                earth_segment(mut c,b,q,ui.canvas.StrokeStyle {width:8.0*k*f,ink:meteor_ink(m.red,a*0.04),caps:ui.CAP_ROUND})
+                earth_segment(mut c,b,q,ui.canvas.StrokeStyle {width:4.2*k*f,ink:meteor_ink(m.red,a*0.18),caps:ui.CAP_ROUND})
+                let core=ui.Color.mix_srgb(meteor_ink(m.red,a),ui.Color.srgb(255u8,255u8,249u8,a),0.66*ramp_key(f,0.79,1.0))
+                earth_segment(mut c,b,q,ui.canvas.StrokeStyle {width:(0.42+1.94*f)*k,ink:core,caps:ui.CAP_ROUND})
+            }
+            prev=p
+        }
+        if e_visible(l,prev) {
+            let tip=fade*ramp_key(m.age,0.0,110.0)*(1.0-ramp_key(m.age-m.span,0.0,wake))
+            meteor_light(mut c,e_screen(l,prev),m.red,tip,k*(1.0+0.36*ramp_key(m.age-m.span,-90.0,40.0)))
+        }
+    }
+}
+
 // The outgoing camera overtakes the packet. On return, launch from the
 // city instead of waiting for that packet to cross the near plane again.
 // Back before the overtake retains the packet already in view.
@@ -109,7 +176,7 @@ fn return_packet(packet:f32,t:f32,turn:f32,fromCity:bool) -> f32 {
     let start=std.num.min<f32>(turn,0.65)
     flight_mix(1.0,packet,ramp_key(start-t,0.0,start-0.49))
 }
-fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64,turn:f32,fromCity:bool) {
+fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64,turn:f32,fromCity:bool,meteors:bool=false) {
     let nodes=earth_nodes();let lead=earth_arcs()[0]
     let center=e_screen(l,nodes[0])
     let r=flight_mix(2.25,std.num.max<f32>(3.0,l.zoom*0.0028),ramp_key(t,0.36,0.6))
@@ -167,6 +234,9 @@ fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64,t
     }
     if layer<2u64 || d<=0.018 || (!returning && t>=0.62) {return}
     let radius=std.num.min<f32>(flight_mix(25.0,8.0,direction),1.8+1.6*l.fly+std.num.max<f32>(0.0,l.zoom/d-1800.0)*0.00083)
+    // Hide the entire wake at the idle phase wrap, not just its tip.
+    let beacon=if meteors {1.0-ramp_key(t,0.0,0.15)} else {0.0}
+    let a=flight_mix(unit(std.num.min<f32>(l.phase,1.0-l.phase)*9.0),1.0,ramp_key(t,0.0,0.1))
     let tail=flight_mix(18.0,86.0,l.fly)+radius*4.0
     let dist=0.0
     last=head
@@ -178,11 +248,13 @@ fn earth_main_arc(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,reverse:bool,layer:u64,t
         if e_depth(l,p)<0.016 {break}
         let z=e_screen(l,p)
         let w=1.85+1.25*l.fly+std.num.max<f32>(0.0,radius-4.0)*0.37
-        earth_segment(mut c,last,z,ui.canvas.StrokeStyle {width:w,ink:earth_red((1.0-dist/tail)*0.96*std.f32.abs(2.0*direction-1.0)),caps:ui.CAP_ROUND})
+        let taper=1.0-dist/tail
+        let strength=taper*0.96*std.f32.abs(2.0*direction-1.0)*flight_mix(1.0,a*a*taper*0.38,beacon)
+        earth_segment(mut c,last,z,ui.canvas.StrokeStyle {width:w*(1.0-beacon*dist/tail*0.76),ink:earth_red(strength),caps:ui.CAP_ROUND})
         let dx=z.x-last.x;let dy=z.y-last.y
         dist+=std.f32.sqrt(dx*dx+dy*dy);last=z
     }
-    let a=flight_mix(unit(std.num.min<f32>(l.phase,1.0-l.phase)*9.0),1.0,ramp_key(t,0.0,0.1))
     for j in 1u64..6u64 {audit_dot(mut c,head.x,head.y,radius+j.to_f32()*l.fly,earth_red(a*l.fly*0.085))}
     audit_dot(mut c,head.x,head.y,radius,earth_red(a))
+    if beacon>0.0 {meteor_light(mut c,head,true,a*beacon,1.0)}
 }

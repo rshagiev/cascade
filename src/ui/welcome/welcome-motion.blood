@@ -4,7 +4,7 @@ namespace cascade
 // may be waiting in Device while the camera is still above the Earth.
 @derive(Copy) struct WelcomeMotion { celebrate:bool=false,
     ready:bool=false, reduced:bool=false, active:bool=false, reverse:bool=false,
-    turn:f32=1.0, fromCity:bool=true, stamp:u64=0u64, idle:f32=0.0, elapsed:u64=0u64, p:f32=0.0, fold:f32=0.0,
+    turn:f32=1.0, fromCity:bool=true, stamp:u64=0u64, idle:f32=0.0, traffic:f32=0.0, elapsed:u64=0u64, p:f32=0.0, fold:f32=0.0,
     meridian:u64=999u64,disk:ui.ImageId=ui.ImageId.none(),cloud:ui.ImageId=ui.ImageId.none()
 }
 fn at_home(s:State) -> bool {s.first.returning || (s.earth.ready && (s.stage==.Welcome || s.earth.active))}
@@ -29,6 +29,8 @@ fn welcome_clock(mut m:WelcomeMotion,now:u64) {
     let delta=if m.stamp==0u64 || now<m.stamp {0u64} else {now-m.stamp}
     let dt=delta.to_f32()/1000000.0
     m.stamp=now
+    // Reversing the camera must not send background traffic tail first.
+    if !m.reduced && !m.celebrate && m.p<0.21 {m.traffic+=dt}
     if !m.active {
         if !m.reduced {m.idle+=dt}
         return
@@ -109,13 +111,21 @@ fn draw_earth(s:State,mut v:ui.View<Msg>) {
         }
         flash_image(mut v,"surface",m.cloud,0.0,0.0,838.0,575.0,detail)
         v.canvas("horizon",size) {mut c,_=>earth_horizon(mut c,lens,detail)}
+        let meteors=!m.celebrate && !s.first.returning && !m.reduced
         if t<0.35 {
             for i in 0u64..11u64 {
-                v.canvas("links-$i",size) {mut c,_=>earth_network(mut c,lens,t,m.idle,i,meter_screen(s))}
+                v.canvas("links-$i",size) {mut c,_=>earth_network(mut c,lens,t,m.idle,i,meter_screen(s),meteors)}
+            }
+        }
+        // Keep the tracking shot on the original camera clock. Background
+        // traffic carries through the cut, then yields to the lead packet.
+        if meteors && t<0.21 {
+            for i in 0u64..3u64 {
+                v.canvas("meteors-$i",size) {mut c,_=>earth_meteors(mut c,lens,m.traffic,t,i)}
             }
         }
         for i in 0u64..3u64 {
-            v.canvas("journey-$i",size) {mut c,_=>earth_main_arc(mut c,lens,t,m.reverse,i,m.turn,m.fromCity)}
+            v.canvas("journey-$i",size) {mut c,_=>earth_main_arc(mut c,lens,t,m.reverse,i,m.turn,m.fromCity,meteors)}
         }
         let ms=meter_time(s)
         if meter_screen(s) && ms>0.0 {
