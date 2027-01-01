@@ -313,3 +313,50 @@ test "welcome traffic continues forward on interrupted flights and fits each can
         }
     }
 }
+
+test "only a committed first setup carries forward the welcome traffic on return" {
+    let s=State {stage:.Connection,earth:WelcomeMotion {ready:true,traffic:420.0}}
+    s.work.intent=.Initial
+    s.work.swap=.Verifying
+    assert !setup_globe(s)
+    s.work.swap=.Applied
+    assert !setup_globe(s)
+    celebrate_vpn(mut s)
+    assert setup_globe(s)
+    welcome_clock(mut s.earth,1u64,true)
+    welcome_clock(mut s.earth,6000000001u64,true)
+    assert !s.earth.active && s.earth.traffic==420.0
+    welcome_clock(mut s.earth,6100000001u64,true)
+    assert s.earth.traffic==520.0
+    s.earth.reduced=true
+    welcome_clock(mut s.earth,6200000001u64,true)
+    assert s.earth.traffic==520.0
+    s.work.swap=.Restored
+    assert !setup_globe(s)
+    s.work.swap=.Applied;s.work.intent=.Replace
+    assert !setup_globe(s)
+    s.work.intent=.Initial;s.first.standalone=true
+    assert !setup_globe(s)
+    s.first.networkOnly=true
+    assert !setup_globe(s)
+}
+
+test "completed globe adds one red lane without moving a single packet" {
+    for step in 0u64..160u64 {
+        let ms=step.to_f32()*83.0
+        let home=0u64;let done=0u64
+        for i in 0u64..6u64 {
+            let a=earth_meteor(ms,i);let b=earth_meteor(ms,i,true)
+            assert a.link==b.link && a.age==b.age && a.span==b.span && a.backward==b.backward
+            if a.red {home+=1u64;assert b.red}
+            if b.red {done+=1u64}
+        }
+        assert home==2u64 && done==3u64
+        let l=earth_lens(ms,0.0,true)
+        for i in 0u64..3u64 {
+            let c=ui.canvas.Ctx.new(ui.Rect {x:0.0,y:0.0,w:838.0,h:575.0},0u64)
+            earth_meteors(mut c,l,ms,0.0,i,true)
+            assert c.dropped()==0u64
+        }
+    }
+}

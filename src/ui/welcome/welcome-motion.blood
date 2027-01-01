@@ -25,12 +25,18 @@ fn return_home(mut s:State) {
     s.earth.fromCity=city_departure(s.earth.idle,s.earth.p)
     s.earth.stamp=0u64;s.earth.active=true;s.earth.reverse=true
 }
-fn welcome_clock(mut m:WelcomeMotion,now:u64) {
+// The same globe also hosts profile replacement and standalone checks.
+// Only a committed first setup earns the extra red route.
+fn setup_globe(s:State) -> bool {
+    setup_screen(s) && s.work.swap==.Applied && s.first.returning && s.earth.celebrate &&
+        !s.first.standalone && !s.first.networkOnly
+}
+fn welcome_clock(mut m:WelcomeMotion,now:u64,completed:bool=false) {
     let delta=if m.stamp==0u64 || now<m.stamp {0u64} else {now-m.stamp}
     let dt=delta.to_f32()/1000000.0
     m.stamp=now
     // Reversing the camera must not send background traffic tail first.
-    if !m.reduced && !m.celebrate && m.p<0.21 {m.traffic+=dt}
+    if !m.reduced && (!m.celebrate || completed) && m.p<0.21 {m.traffic+=dt}
     if !m.active {
         if !m.reduced {m.idle+=dt}
         return
@@ -40,7 +46,10 @@ fn welcome_clock(mut m:WelcomeMotion,now:u64) {
     else {m.elapsed+=std.num.min<u64>(delta,8890000000u64-m.elapsed)}
     m.p=earth_position(m.elapsed.to_f32()/1000000.0)
     if (m.reverse && m.elapsed==0u64) || (!m.reverse && m.elapsed==8890000000u64) {
-        m.active=false;m.stamp=0u64;m.reverse=false
+        // The completed globe stays on screen. Carry its last tick into
+        // the idle shot so the visible wakes never hold for a frame.
+        m.active=false;m.reverse=false
+        if !completed {m.stamp=0u64}
     }
 }
 // Rotate only the result scene for countries beyond the visible hemisphere.
@@ -54,7 +63,8 @@ fn meter_offset(s:State)->f32 {
     delta*(if s.earth.reduced {1.0} else {ramp_key(s.earth.idle-s.first.located,0.0,980.0)})
 }
 fn welcome_host(mut s:State,now:u64,raw:[u8],platePath:str,mut plates:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
-    welcome_clock(mut s.earth,now)
+    let completed=setup_globe(s)
+    welcome_clock(mut s.earth,now,completed)
     if s.first.returning && !s.earth.active && s.first.meterStart<0.0 {s.first.meterStart=s.earth.idle}
     let m=s.earth
     if m.p>=0.65 {
@@ -111,7 +121,8 @@ fn draw_earth(s:State,mut v:ui.View<Msg>) {
         }
         flash_image(mut v,"surface",m.cloud,0.0,0.0,838.0,575.0,detail)
         v.canvas("horizon",size) {mut c,_=>earth_horizon(mut c,lens,detail)}
-        let meteors=!m.celebrate && !s.first.returning && !m.reduced
+        let completed=setup_globe(s)
+        let meteors=!m.reduced && (completed || (!m.celebrate && !s.first.returning))
         if t<0.35 {
             for i in 0u64..11u64 {
                 v.canvas("links-$i",size) {mut c,_=>earth_network(mut c,lens,t,m.idle,i,meter_screen(s),meteors)}
@@ -121,7 +132,7 @@ fn draw_earth(s:State,mut v:ui.View<Msg>) {
         // traffic carries through the cut, then yields to the lead packet.
         if meteors && t<0.21 {
             for i in 0u64..3u64 {
-                v.canvas("meteors-$i",size) {mut c,_=>earth_meteors(mut c,lens,m.traffic,t,i)}
+                v.canvas("meteors-$i",size) {mut c,_=>earth_meteors(mut c,lens,m.traffic,t,i,completed)}
             }
         }
         for i in 0u64..3u64 {

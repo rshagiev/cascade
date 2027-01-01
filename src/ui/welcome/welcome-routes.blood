@@ -98,7 +98,7 @@ fn earth_network(mut c:ui.canvas.Ctx,l:EarthLens,t:f32,ms:f32,layer:u64,success:
 // Alternate long silhouettes with shorter crossings on the engraved
 // network. Times are milliseconds. Each lane rests after its wake lands.
 @derive(Copy) struct Meteor { link:u64, age:f32, span:f32, red:bool, backward:bool }
-fn earth_meteor(ms:f32,i:u64) -> Meteor {
+fn earth_meteor(ms:f32,i:u64,completed:bool=false) -> Meteor {
     // Lower limb, east, west, crown, interior, then a counterpoint
     // between the two long sweeps. Pair the first and last clocks.
     let links=[57u64,21u64,57u64, 48u64,36u64,56u64, 51u64,55u64,13u64,
@@ -110,7 +110,10 @@ fn earth_meteor(ms:f32,i:u64) -> Meteor {
     let k=i*3u64+lap.to_u64()%3u64
     let link=links[k]
     let span=550.0+earth_arcs()[link].theta*810.0
-    Meteor {link,age:clock-lap*period[i],span,red:i==0u64 || i==4u64,backward:k%2u64==1u64}
+    // Warm up the eastern sweep, away from the exit pin. Keep the
+    // same launches, paths and gaps between trips on both globes.
+    let red=i==0u64 || i==4u64 || (completed && i==1u64)
+    Meteor {link,age:clock-lap*period[i],span,red,backward:k%2u64==1u64}
 }
 fn meteor_position(m:Meteor,delay:f32)->f32 {
     let u=unit((m.age-delay)/m.span)
@@ -130,11 +133,11 @@ fn meteor_light(mut c:ui.canvas.Ctx,q:ui.canvas.Pt,red:bool,a:f32,k:f32) {
 }
 // Two wakes per canvas, at most 2 × (24 × 3 + 18) strokes.
 // Sample the past trajectory so the tail flows into the receiving city.
-fn earth_meteors(mut c:ui.canvas.Ctx,l:EarthLens,ms:f32,t:f32,layer:u64) {
+fn earth_meteors(mut c:ui.canvas.Ctx,l:EarthLens,ms:f32,t:f32,layer:u64,completed:bool=false) {
     let routes=earth_arcs();let nodes=earth_nodes()
     let fade=1.0-ramp_key(t,0.035,0.21)
     for i in layer*2u64..(layer*2u64+2u64) {
-        let m=earth_meteor(ms,i)
+        let m=earth_meteor(ms,i,completed)
         let wake=std.num.min<f32>(480.0,m.span*0.36)
         if m.age>=m.span+wake {continue}
         let route=routes[m.link]
