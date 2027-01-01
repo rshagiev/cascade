@@ -26,7 +26,7 @@ fn return_home(mut s:State) {
     s.earth.stamp=0u64;s.earth.active=true;s.earth.reverse=true
 }
 // The same globe also hosts profile replacement and standalone checks.
-// Only a committed first setup earns the extra red route.
+// Only a committed first setup lights the network red.
 fn setup_globe(s:State) -> bool {
     setup_screen(s) && s.work.swap==.Applied && s.first.returning && s.earth.celebrate &&
         !s.first.standalone && !s.first.networkOnly

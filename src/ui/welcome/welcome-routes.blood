@@ -110,9 +110,8 @@ fn earth_meteor(ms:f32,i:u64,completed:bool=false) -> Meteor {
     let k=i*3u64+lap.to_u64()%3u64
     let link=links[k]
     let span=550.0+earth_arcs()[link].theta*810.0
-    // Warm up the eastern sweep, away from the exit pin. Keep the
-    // same launches, paths and gaps between trips on both globes.
-    let red=i==0u64 || i==4u64 || (completed && i==1u64)
+    // On completion keep only the crown in warm white for contrast.
+    let red=if completed {i!=3u64} else {i==0u64 || i==4u64}
     Meteor {link,age:clock-lap*period[i],span,red,backward:k%2u64==1u64}
 }
 fn meteor_position(m:Meteor,delay:f32)->f32 {
