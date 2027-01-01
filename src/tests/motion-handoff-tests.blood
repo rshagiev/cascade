@@ -20,13 +20,17 @@ test "WAN approaches from behind the lid and finishes at the first trace in eith
         let p=wan_pose(i)
         assert p.height<=last.height+0.001 && last.height-p.height<2.5
         assert p.x>=last.x && p.x-last.x<0.5
-        if i<=150u64 || i>=199u64 {assert p.transmission==0.0}
+        if i<=150u64 || i>=199u64 {assert lid_transmission(i,0.0)==0.0}
         if i>=150u64 && i<=198u64 {
-            assert p.elbow>p.height && p.end>p.elbow && p.bendX==p.x
-            assert p.transmission>=last.transmission
+            assert p.end>p.height && p.bendY<p.height && p.bendX>=p.x && p.bendX<=p.x+40.0
+            assert p.end*556.0/580.0>p.jack && p.jack>p.lip
+            for depth in [0.0f32,0.5,1.0] {
+                assert lid_transmission(i,depth)>=lid_transmission(i-1u64,depth)
+            }
+            assert lid_transmission(i,0.0)>=lid_transmission(i,1.0)
         }
         let reverse=wan_pose(router_frame(if i<57u64 {i.to_f32()*1000.0/60.0} else {1720.0+(i-57u64).to_f32()*1000.0/60.0}))
-        assert reverse.x==p.x && reverse.end==p.end && reverse.transmission==p.transmission
+        assert reverse.x==p.x && reverse.end==p.end && reverse.jack==p.jack && reverse.lip==p.lip
         last=p
     }
     assert std.f32.abs(last.x-584.754)<0.001 && std.f32.abs(last.end-142.264)<0.001
@@ -223,4 +227,38 @@ test "two measured Metal stalls consume the closed hold without skipping outline
     }
     assert prior==57u64 && discovery_sample(1720.0,prior)==1720.0
     assert discovery_sample(1450.0,40u64)==1450.0
+}
+
+test "the lid matte reveals the wire while the antennas and port remain solid" {
+    let image:Vec<u8>=[]
+    image.resize_u8(1921536u64,0u8)
+    let cover=(175u64*864u64+531u64)*4u64
+    let near=(225u64*864u64+538u64)*4u64
+    let port=(230u64*864u64+538u64)*4u64
+    let antenna=(175u64*864u64+559u64)*4u64
+    let left=(175u64*864u64+300u64)*4u64
+    for i in [cover,near,port,antenna,left] {
+        image[i+1u64]=15u8;image[i+3u64]=255u8
+    }
+    for frame in [150u64,199u64,204u64] {
+        lid_matte(frame,mut image.slice_mut(0u64,1921536u64))
+        assert image[cover+1u64]==15u8 && image[cover+3u64]==255u8
+    }
+    lid_matte(184u64,mut image.slice_mut(0u64,1921536u64))
+    assert image[cover+3u64]>0u8 && image[cover+3u64]<image[near+3u64] && image[near+3u64]<255u8
+    assert image[cover+1u64]>15u8 && image[cover+7u64]==0u8
+    for i in [port,antenna,left] {
+        assert image[i+3u64]==255u8 && image[i+1u64]==15u8
+    }
+}
+
+test "socket tracks the port in the two owner captures and across the lid cut" {
+    for frame in [184u64,198u64,199u64,204u64] {
+        let p=wan_pose(frame)
+        let edge=if frame==184u64 {230.0f32} else if frame==198u64 {209.0} else if frame==199u64 {207.0} else {200.0}
+        assert std.f32.abs(p.jack-edge)<1.0
+        let tip=p.end*556.0/580.0
+        assert tip>edge && tip<edge+8.0
+    }
+    assert lid_transmission(184u64,0.0)==1.0 && lid_transmission(198u64,1.0)==1.0
 }

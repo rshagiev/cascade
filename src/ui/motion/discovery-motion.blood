@@ -122,14 +122,16 @@ fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.
 }
 fn load_plate(path:str,frame:u64,id:ui.ImageId,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     if std.text.ends_with(path,".frm") {
-        if buf.name==path && buf.prepared==frame {
-            buf.prepared=999u64
-            return sh.replace_image(id,buf.output.view_of(),864u64,556u64)
+        if buf.name!=path || buf.prepared!=frame {
+            if !decode_art(path,frame,864u64,556u64,mut buf) {return id}
         }
-        return upload_frame(path,frame,864u64,556u64,mut buf,id,mut sh)
+        buf.prepared=999u64
+        lid_matte(frame,mut buf.output.slice_mut(0u64,1921536u64))
+        return sh.replace_image(id,buf.output.view_of(),864u64,556u64)
     }
     let pixels=read_plate(path,frame,mut index,mut buf.data)
     if pixels.len()==0u64 {return id}
+    lid_matte(frame,mut pixels.slice_mut(0u64,1921536u64))
     sh.replace_image(id,pixels.view_of(),864u64,556u64)
 }
 // 46..56 are identical. The closed plate (57) loses the outline in
@@ -208,11 +210,10 @@ fn board_tip(mut c:ui.canvas.Ctx,s:BoardSignal,x:f32,y:f32,end:f32) {
     }
 }
 
-// The lid dissolves into black in the engraving, but its matte stays
-// opaque through plate 198. Approach the jack vertically during the lift.
-// Coordinates of both lips measured in the 864 x 556 discovery strip.
+// The engraved cover fades into black, but the master keeps a binary
+// matte until pose 199. Draw one continuous cable behind the plate.
 @derive(Copy) struct WanPose {
-    x:f32, height:f32, bendX:f32, bendY:f32, elbow:f32, end:f32, transmission:f32
+    x:f32, height:f32, bendX:f32, bendY:f32, end:f32, jack:f32, lip:f32
 }
 fn wan_pose(plate:u64) -> WanPose {
     let f=std.num.min<u64>(plate,303u64).to_f32()
@@ -221,14 +222,62 @@ fn wan_pose(plate:u64) -> WanPose {
     let py=338.954+(142.264-338.954)*q
     let lift=ramp_key(f,93.0,150.0)*(1.0-ramp_key(f,200.0,264.0))
     let t=f-180.0
-    let lip=(165.0-2.16*t+0.006*t*t)*580.0/556.0
-    let jack=(235.8-1.54*t)*580.0/556.0
-    let height=306.0-256.0*ramp_key(f,76.0,238.0)
-    let y=377.0+(py-377.0)*q
-    let elbow=flight_mix(y,std.num.max<f32>(lip-6.0,height+18.0),lift)
-    WanPose {x,height,bendX:x-28.0*(1.0-lift),
-        bendY:flight_mix(266.0+(py-389.0)*q,height-38.0,lift),elbow,
-        end:flight_mix(y,jack+6.0,lift),transmission:if plate<199u64 {ramp_key(f,150.0,194.0)} else {0.0}}
+    // Rear lip of the cover and leading edge of the socket in the
+    // 864 × 556 strip. The cable ends just behind the socket.
+    let lip=165.0-2.16*t+0.006*t*t
+    let jack=235.5-1.5*t+0.002*t*t
+    let height=306.0-256.0*q-44.0*ramp_key(f,87.0,152.0)*(1.0-ramp_key(f,170.0,246.0))
+    WanPose {x,height,bendX:x-28.0*(1.0-lift)+40.0*lift*(1.0-ramp_key(f,164.0,188.0)),
+        bendY:flight_mix(266.0+(py-389.0)*q,height-54.0,lift),jack,
+        end:flight_mix(377.0+(py-377.0)*q,(jack+6.0)*580.0/556.0,lift),lip}
+}
+
+// The upper edge clears first. The last rows still obscure the cable
+// near the jack. Both directions use the same material at the same pose.
+fn lid_transmission(frame:u64,depth:f32) -> f32 {
+    if frame<=150u64 || frame>=199u64 {return 0.0}
+    let fade=ramp_key(frame.to_f32()-21.0*unit(depth),150.0,176.0)
+    fade*fade
+}
+
+// The ink is already faded against black. Recover straight sRGB for
+// the new alpha so the unlit part of the engraving keeps its tone.
+fn lid_channel(value:u8,gain:f32,scale:f32) -> u8 {
+    let v=value.to_f32()
+    // IEC sRGB transfer coefficients scaled to eight-bit units.
+    let c=if value>10u8 {(v+14.025)*scale-14.025} else if v*gain<=10.315 {v*gain}
+        else {269.025*std.f32.pow(v*gain/3294.6,1.0/2.4)-14.025}
+    std.num.clamp<f32>(c+0.5,0.0,255.0).to_u8()
+}
+
+// Work on the presentation copy only. The swept area of the cable is
+// between the antennas and ends at the sloping top edge of the sockets.
+fn lid_matte(frame:u64,mut pixels:[u8]) {
+    if frame<=150u64 || frame>=199u64 || pixels.len()!=1921536u64 {return}
+    let pose=wan_pose(frame)
+    let port=pose.x*864.0/900.0
+    for y in (pose.jack.to_u64()-96u64)..pose.jack.to_u64() {
+        let depth=(y.to_f32()-pose.lip)/(pose.jack-pose.lip)
+        let transmission=lid_transmission(frame,depth)
+        if transmission==0.0 {continue}
+        for x in 460u64..(port+15.0).to_u64() {
+            let at=(y*864u64+x)*4u64
+            let dx=x.to_f32()-port
+            let socket=(pose.jack+dx*0.06).to_u64()
+            if pixels[at+3u64]==0u8 || y>=socket {continue}
+            // Feather both sides so linear filtering never interpolates
+            // directly from nearly clear to opaque straight-alpha texels.
+            let weight=ramp_key(x.to_f32(),460.0,472.0)*(1.0-ramp_key(dx,3.0,15.0))
+            let alpha=std.num.max<u64>(12u64,((1.0-transmission*weight)*255.0+0.5).to_u64())
+            if alpha==255u64 {continue}
+            let gain=255.0/alpha.to_f32()
+            let scale=std.f32.pow(gain,1.0/2.4)
+            pixels[at]=lid_channel(pixels[at],gain,scale)
+            pixels[at+1u64]=lid_channel(pixels[at+1u64],gain,scale)
+            pixels[at+2u64]=lid_channel(pixels[at+2u64],gain,scale)
+            pixels[at+3u64]=alpha.to_u8()
+        }
+    }
 }
 fn wan_path(mut c:ui.canvas.Ctx,m:RouterMotion,scanning:bool,center:f32,top:f32,travel:f32,glow:f32) {
     let k=278.0/580.0
@@ -260,10 +309,7 @@ fn wan_path(mut c:ui.canvas.Ctx,m:RouterMotion,scanning:bool,center:f32,top:f32,
         if i==0u64 {st.s1=if scanning {1.0} else {unit((n-449.0)/554.0)}}
         if i==1u64 {st.s0=unit((n-544.0)/554.0);st.s1=unit((n-449.0)/554.0)}
         if st.s1>st.s0 {
-            c.cubic_bezier(joint,ui.canvas.Pt.new(x+188.0*k,cy-26.0*k),ui.canvas.Pt.new(x+pose.bendX*k,top+pose.bendY*k),ui.canvas.Pt.new(px,top+pose.elbow*k),st)
-            if pose.end>pose.elbow {
-                glyph_line(mut c,px,top+(pose.elbow-0.5)*k,px,top+pose.end*k,st)
-            }
+            c.cubic_bezier(joint,ui.canvas.Pt.new(x+188.0*k,cy-26.0*k),ui.canvas.Pt.new(x+pose.bendX*k,top+pose.bendY*k),ui.canvas.Pt.new(px,top+pose.end*k),st)
         }
     }
 }
@@ -286,18 +332,6 @@ fn draw_giga(s:State,mut v:ui.View<Msg>) {
             if m.plate>=46u64 && m.plate<57u64 {
                 let fade=1.0-ramp_key(m.plate.to_f32(),46.0,57.0)
                 flash_image(mut v,"last-outline",m.spare,0.0,0.0,w,278.0,fade)
-            }
-            // Restore only the part seen through the fading lid. Stop at
-            // the back edge of the socket. Antennas and board stay opaque.
-            let pose=wan_pose(m.plate)
-            if pose.transmission>0.0 && !m.image.is_none() {
-                let k=278.0/580.0
-                v.canvas("wan-through-lid",size) {mut c,_=>
-                    let start=pose.elbow+3.0
-                    let tip=flight_mix(start,pose.end-6.0,ramp_key(m.plate.to_f32(),150.0,170.0))
-                    glyph_line(mut c,pose.x*k,start*k,pose.x*k,tip*k,
-                        ui.canvas.StrokeStyle {width:2.4*k,ink:ui.Color.srgb(255u8,48u8,78u8,pose.transmission)})
-                }
             }
             if m.age>5320.0 && !m.image.is_none() {
                 let k=278.0/580.0

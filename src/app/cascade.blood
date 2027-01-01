@@ -781,7 +781,7 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
         }
         let documents = !demo && !previewChoice && !headless && !connectionCheck
         if documents && std.os.macos() {let _=document_event(1i32)}
-        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · Candidate · Astra Flight · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
+        let sh = ui.Window.open(840.0, 620.0, if candidate {"Cascade · Candidate · Astra Arc · Offline"} else if demo {"Cascade Demo"} else {"Cascade"}, ui.tokens.Theme.Dark, if headless { .Headless } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 840.0, min_h_pt: 620.0 } })
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         if documents && std.os.macos() {let _=document_event(2i32)}
