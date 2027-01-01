@@ -92,18 +92,24 @@ fn decode_plate(data:[u8]) -> Vec<u8> {
     }
     move pixels
 }
-// During the short reveal a late wake followed by a short frame used
-// to skip a plate, then repeat one. Spend up to six ticks of the authored
-// hold on catching up. Do not slow a seek, the lid, or any device clock.
-fn reveal_age(age:f32,prior:u64) -> f32 {
-    if age<0.0 || age>=1050.0 || prior>=56u64 {return age}
+// A late wake near a half-frame boundary can skip a pose, then repeat
+// the next one. Advance at most one sample on short slips. The hold
+// absorbs reveal drift. Long pauses and reverse seeks stay absolute.
+fn discovery_sample(age:f32,prior:u64) -> f32 {
+    if age<0.0 || prior>=303u64 {return age}
     let frame=router_frame(age)
     if frame>prior+7u64 {return age}
-    std.num.min<u64>(frame,prior+1u64).to_f32()*1000.0/60.0
+    if age<1050.0 && prior<56u64 {
+        return std.num.min<u64>(frame,prior+1u64).to_f32()*1000.0/60.0
+    }
+    if prior>=57u64 && age>=1720.0 && age<5920.0 && frame>prior+1u64 {
+        return 1720.0+(prior+1u64-57u64).to_f32()*1000.0/60.0
+    }
+    age
 }
 fn router_tick(mut m:RouterMotion,d:Device,now:u64,path:str,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
     router_clock(mut m,d,now)
-    m.age=reveal_age(m.age,m.plate)
+    m.age=discovery_sample(m.age,m.plate)
     router_plate(mut m,path,mut index,mut buf,mut sh)
 }
 fn load_plate(path:str,frame:u64,id:ui.ImageId,mut index:std.bytes.Bytes,mut buf:ArtCache,mut sh:ui.Window) -> ui.ImageId needs {FrameCodec,ui.WindowHost,std.sys.Fs} {
@@ -138,7 +144,7 @@ fn router_plate(mut m:RouterMotion,path:str,mut index:std.bytes.Bytes,mut buf:Ar
 fn prepare_plate(s:State,path:str,mut buf:ArtCache,end:u64) needs {FrameCodec,std.sys.Fs,std.sys.Clock} {
     let m=s.routerMotion
     if !router_screen(s) || at_home(s) || m.found==0u64 || m.plate>=303u64 || buf.name!=path || end<m.found {return}
-    let age=reveal_age((end-m.found).to_f32()/1000000.0,m.plate)
+    let age=discovery_sample((end-m.found).to_f32()/1000000.0,m.plate)
     let next=plate_source(router_frame(age))
     if next<=plate_source(m.plate) || (next==46u64 && !m.edge.is_none()) || std.sys.Clock.now()+7000000u64>end {return}
     if decode_art(path,next,864u64,556u64,mut buf) {buf.prepared=next}

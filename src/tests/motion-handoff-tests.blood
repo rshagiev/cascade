@@ -103,10 +103,23 @@ test "reveal spends short scheduling slips in the hold without slowing the next 
     let prior=0u64
     for i in 1u64..57u64 {
         let age=i.to_f32()*1000.0/60.0+if i==14u64 {12.0} else {0.0}
-        prior=router_frame(reveal_age(age,prior))
+        prior=router_frame(discovery_sample(age,prior))
         assert prior==i
         if i>=47u64 {assert plate_source(i)==57u64}
     }
-    assert reveal_age(-1.0,0u64)==-1.0 && reveal_age(500.0,3u64)==500.0
-    assert reveal_age(1720.0,56u64)==1720.0 && reveal_age(5820.0,201u64)==5820.0
+    assert discovery_sample(-1.0,0u64)==-1.0 && discovery_sample(500.0,3u64)==500.0
+    assert discovery_sample(1720.0,56u64)==1720.0 && discovery_sample(5820.0,201u64)==5820.0
+}
+
+test "lid samples survive alternating late wakes at the rounding boundary" {
+    let last=57u64
+    for i in 1u64..247u64 {
+        let age=1720.0+i.to_f32()*1000.0/60.0+if i%2u64==0u64 {7.4} else {9.0}
+        let frame=router_frame(discovery_sample(age,last))
+        assert frame==57u64+i
+        last=frame
+    }
+    assert discovery_sample(4000.0,66u64)==4000.0
+    assert discovery_sample(6150.0,300u64)==6150.0
+    assert discovery_sample(2800.0,167u64)==2800.0
 }
