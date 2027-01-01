@@ -1,0 +1,166 @@
+namespace cascade
+
+// Only these projections cross stdout. No arbitrary router text or AuthResult.note.
+@derive(std.Json) struct AgentCoverage { id:str, ranges:u64, configured:u64, active:Option<u64>=.None, aligned:bool, conflict:bool }
+@derive(std.Json) struct AgentTunnel { id:str, link:str }
+@derive(std.Json) struct AgentState {
+    router:str, firmware:str, update:str, offer:str, component:str, inventory:bool, tunnels:Vec<AgentTunnel>=[], selected:str="",
+    routes:Option<u64>=.None, mapped:bool, saved:str, ipv4:str, ipv6:str,
+    configKnown:bool, policies:u64, uncertainPolicies:u64, configuredDns:u64, dnsKnown:bool, guideDns:u64, otherDns:u64, viaVpn:u64, doh:u64, dot:u64,
+    coverage:Vec<AgentCoverage>=[], blockers:Vec<str>=[], actions:Vec<str>=[]
+}
+@derive(std.Json) struct AgentSubset { digest:str, items:Vec<str> }
+@derive(std.Json) struct AgentChange {
+    target:str="", effect:str="", count:u64=0u64, digest:str="", offset:u64=0u64, items:Vec<str>=[],
+    ticket:str="", expires:i64=0i64, confirmed:Option<u64>=.None, rollback:str="none", observed:Option<AgentSubset>=.None
+}
+@derive(std.Json) struct AgentReply {
+    schema:str="cascade.agent.v1", code:str, next:str="", source:str="local", sampled:i64=0i64,
+    operation:str="", auth:str="none", state:Option<AgentState>=.None, change:Option<AgentChange>=.None,
+    info:Vec<str>=[]
+}
+struct AgentRequest {
+    verb:str, op:str="", names:Vec<str>=[], target:str="", profile:str="", token:str="",
+    details:bool=false, offset:u64=0u64, catalog:RouteCatalog=RouteCatalog {}
+}
+fn agent_help() -> AgentReply {
+    AgentReply {code:"help",info:[
+        "Cascade --agent COMMAND  (one JSON line, exit 0 success, 2 usage, 3 blocked, 4 uncertain)",
+        "discover | services [query] [--offset N] | status [SERVICE ...] [--target WireguardN]",
+        "plan routes SERVICE ... [--target WireguardN] | plan optimize [routes|dns|both]",
+        "plan setup [SERVICE ...] [--profile /absolute/file.conf] | plan replace [--target WireguardN] [--profile /absolute/file.conf]",
+        "plan update [wireguard|dns-https|dns-tls ...] (toggle). Setup, replace, update require GUI for execution.",
+        "details TICKET [--offset N] | apply TICKET --confirm   (single use, routes and optimize only)",
+        "Read-only except explicit apply. Use --details on status, plans or apply. Login once in Cascade and close it. Never pass secrets."
+    ]}
+}
+fn agent_args(a:Vec<str>) -> Option<AgentRequest> {
+    if a.len()<2u64 || a.len()>24u64 {return .None}
+    let q=AgentRequest {verb:a[1].clone()}
+    let i=2u64
+    if q.verb=="discover" && a.len()==2u64 {return .Some(move q)}
+    if q.verb=="plan" {
+        if i>=a.len() || !swap_contains(["routes","optimize","setup","replace","update"],a[i]) {return .None}
+        q.op=a[i].clone();i+=1u64
+    } else if q.verb=="apply" || q.verb=="details" {
+        if i>=a.len() || a[i].len()!=64u64 {return .None}
+        for b in std.bytes.of_str(a[i]) {if !(b>=48u8 && b<=57u8 || b>=97u8 && b<=102u8) {return .None}}
+        q.token=a[i].clone();i+=1u64
+        if q.verb=="apply" {
+            if i>=a.len() || a[i]!="--confirm" {return .None}
+            i+=1u64
+        } else {q.details=true}
+    } else if q.verb!="services" && q.verb!="status" {return .None}
+    let offset=false
+    while i<a.len() {
+        let v=a[i];i+=1u64
+        if v=="--details" && !q.details && (q.verb=="plan" || q.verb=="apply" || q.verb=="status") {q.details=true;continue}
+        if i<a.len() && v=="--offset" && !offset && (q.verb=="details" || q.verb=="services") {
+            q.offset=std.num.parse_u64(a[i]) ?? return .None
+            if q.offset>100000u64 {return .None}
+            offset=true;i+=1u64;continue
+        }
+        if i<a.len() && v=="--profile" && q.profile=="" && (q.op=="replace" || q.op=="setup") && document_path(a[i]) {
+            q.profile=a[i].clone();i+=1u64;continue
+        }
+        if i<a.len() && v=="--target" && q.target=="" && (q.op=="routes" || q.op=="replace" || q.verb=="status") && wg_id(a[i]) {
+            q.target=a[i].clone();i+=1u64;continue
+        }
+        if v=="" || v.len()>96u64 || std.text.starts_with(v,"-") || q.token!="" || q.op=="replace" || q.names.len()>=12u64 {return .None}
+        q.names.push(v.clone())
+    }
+    if q.op=="routes" && q.names.len()==0u64 || (q.verb=="services" || q.op=="optimize") && q.names.len()>1u64 {return .None}
+    if q.op=="optimize" && q.names.len()==1u64 && !swap_contains(["routes","dns","both"],q.names[0]) {return .None}
+    if q.op=="update" {for name in q.names {if !feature_allowed(name) {return .None}}}
+    .Some(move q)
+}
+fn agent_select(mut q:AgentRequest,cat:RouteCatalog) -> str {
+    if !public_sha(cat.commit) || cat.packs.len()==0u64 {return "catalog_unavailable"}
+    q.catalog=RouteCatalog {commit:cat.commit.clone()}
+    for name in q.names {
+        let key=std.text.ascii_lower_str(name)
+        let found=cat.packs.len()
+        for i in 0u64..cat.packs.len() {
+            let p=cat.packs[i]
+            if key!=std.text.ascii_lower_str(p.id) && key!=std.text.ascii_lower_str(p.name) {continue}
+            if found!=cat.packs.len() {return "ambiguous_service"}
+            found=i
+        }
+        if found==cat.packs.len() {return "unknown_service"}
+        let p=cat.packs[found]
+        for i in 0u64..cat.packs.len() {
+            if i!=found && std.text.ascii_lower_str(cat.packs[i].id)==std.text.ascii_lower_str(p.id) {return "ambiguous_service"}
+        }
+        if p.id.len()>96u64 || p.id=="" || p.ranges.len()==0u64 {return "invalid_service"}
+        for cidr in p.ranges {let r=address_range(cidr) ?? return "invalid_service";if !catalog_public_range(r) {return "invalid_service"}}
+        let seen=false
+        for old in q.catalog.packs {if old.id==p.id {seen=true}}
+        if !seen {q.catalog.packs.push(p.clone())}
+    }
+    ""
+}
+fn agent_services(q:AgentRequest,cat:RouteCatalog) -> AgentReply {
+    if cat.packs.len()==0u64 || !public_sha(cat.commit) {return AgentReply {code:"catalog_unavailable",next:"refresh_in_gui"}}
+    let key=if q.names.len()>0u64 {std.text.ascii_lower_str(q.names[0])} else {""}
+    let r=AgentReply {code:"services",source:"catalog",operation:"services"}
+    let n=0u64
+    for p in cat.packs {
+        if key!="" && !std.text.contains(std.text.ascii_lower_str("${p.id} ${p.name}"),key) {continue}
+        if r.info.len()==20u64 {r.next="--offset $n";break}
+        if n>=q.offset && p.id.len()<=96u64 && p.name.len()<=96u64 {r.info.push("${p.id} · ${p.name}")}
+        n+=1u64
+    }
+    move r
+}
+fn agent_cli(mut q:AgentRequest) -> AgentReply needs {std.sys.Env,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Net} {
+    let home=std.sys.home_dir() ?? return AgentReply {code:"home_unavailable"}
+    if q.verb=="services" || q.names.len()>0u64 && q.op!="update" && q.op!="optimize" {
+        let cat=service_catalog(artwork_root(home),"$home/.cascade-route-catalog.json",false)
+        if q.verb=="services" {return agent_services(q,cat)}
+        let err=agent_select(mut q,cat)
+        if err!="" {return AgentReply {code:err,next:"services"}}
+    }
+    let id=std.sys.Clock.now()
+    let d=discover(id,home)
+    if d.access==.InUse {return AgentReply {code:"session_busy",next:"close_other_session"}}
+    if d.access==.Paused {return AgentReply {code:"auth_paused",next:"wait_one_minute"}}
+    if d.access!=.Active || d.id!=id {return AgentReply {code:if d.access==.Unknown {"panel_unknown"} else {"gateway_unavailable"},next:"check_local_network"}}
+    let pin=known_router(home,d.address,80u16)
+    if pin=="" {return AgentReply {code:"auth_required",source:"discovery",next:"login_in_gui_then_close"}}
+    if q.verb=="discover" {return AgentReply {code:"discovered",source:"discovery",auth:"record_found",next:"status"}}
+    // Cheap negative check before credentials. The session owner verifies
+    // the same ticket again under its lock, after an authenticated re-read.
+    if q.token!="" {
+        let base=auth_gate(home,pin)
+        if base=="" {return AgentReply {code:"storage_unavailable",next:"check_permissions"}}
+        let t=agent_load("$base.review",q.token) ?? return AgentReply {code:"stale_plan",next:"plan_again"}
+        q.op=t.op.clone();q.target=t.target.clone();q.names=t.names.clone()
+        if q.op=="routes" {
+            let cat=service_catalog(artwork_root(home),"$home/.cascade-route-catalog.json",false)
+            if agent_select(mut q,cat)!="" {return AgentReply {code:"stale_plan",next:"plan_again"}}
+        }
+    }
+    let job=AuthJob {agent:.Some(q.clone()),lookup:true,pin:move pin,id,home,address:d.address.clone(),realm:d.name.clone(),port:80u16,user:"",secret:std.bytes.Bytes.new()}
+    let replies=std.sync.Channel.new<AuthResult>(0u64)
+    let controls=std.sync.Channel.new<AuthControl>(1u64)
+    let r=verify_rci(mut job,replies,controls)
+    std.sync.Channel.release(move controls)
+    std.sync.Channel.release(move replies)
+    if job.response is .Some(answer) {return move answer}
+    if r.phase==.Pending || r.fault==.Credentials {return AgentReply {code:"auth_required",next:"login_in_gui_then_close"}}
+    if r.fault==.Rejected {return AgentReply {code:"access_denied",next:"check_session_and_permissions"}}
+    if r.fault==.DeviceChanged || r.fault==.ModelMismatch {return AgentReply {code:"device_changed",next:"discover"}}
+    AgentReply {code:if recoverable(r.fault) {"read_failed"} else {"session_failed"},next:"check_network_then_status"}
+}
+fn agent_main(args:Vec<str>) -> u8 needs {std.sys.Env,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Net} {
+    let r=if args.len()==1u64 || args.len()==2u64 && (args[1]=="help" || args[1]=="--help") {agent_help()}
+        else if agent_args(args) is .Some(q) {agent_cli(mut q)}
+        else {AgentReply {code:"invalid_arguments",next:"help"}}
+    let body=std.json.encode(r)
+    if body.len()>12288u64 {body=std.json.encode(AgentReply {code:"output_limit",next:"status"});r.code="output_limit"}
+    std.sys.Stdio.write_out("$body\n") ?? return 7u8
+    if swap_contains(["help","services","discovered","status","planned","preview","noop","applied","verified_after_loss"],r.code) {return 0u8}
+    if r.code=="invalid_arguments" {return 2u8}
+    if r.code=="partial" || r.code=="unconfirmed" || r.code=="output_limit" {return 4u8}
+    3u8
+}

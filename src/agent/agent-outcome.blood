@@ -1,0 +1,78 @@
+namespace cascade
+
+fn agent_remaining(base:RouteScan,s:Snapshot,p:AgentPlan) -> Option<Vec<str>> {
+    let found=Vec.new<str>()
+    for item in p.delta {
+        let row=route_record(std.text.split_whitespace(route_move(item,p.target,false))) ?? return .None
+        for current in s.routeRecords {
+            if current.range.first==row.range.first && route_key(row)==route_key(current) {found.push(item.clone());break}
+        }
+    }
+    let scan=RouteScan {count:s.routes,records:s.routeRecords.clone(),other:s.proof.fold.outside}
+    if !route_owned(base,scan,found,p.target) {return .None}
+    .Some(move found)
+}
+fn agent_verified(v:AgentState,q:AgentRequest) -> bool {
+    if v.saved!="matched" || v.coverage.len()==0u64 || v.coverage.len()!=q.catalog.packs.len() {return false}
+    for row in v.coverage {
+        let active=row.active ?? return false
+        if row.conflict || !row.aligned || row.configured!=row.ranges || active!=row.ranges {return false}
+    }
+    true
+}
+fn agent_outcome(mut term:RciSession,before:Snapshot,base:RouteScan,q:AgentRequest,p:AgentPlan,change:AgentChange,result:AuthResult,id:u64,identity:Identity,controls:std.sync.Channel<AuthControl>) -> AgentReply needs {std.sys.Process,std.sys.Clock} {
+    let d=change.clone()
+    let r=agent_problem("unconfirmed","status_before_any_new_plan")
+    r.operation=q.op.clone()
+    let routes=q.op=="routes"
+    if result.swap==.Applied && routes && result.confirmed==d.count && result.total==d.count ||
+        !routes && result.step==.Applied && result.confirmed==d.count && result.total==d.count {
+        r.code="applied";r.next=if routes {"verify_service_access"} else {"review_running_changes"}
+        d.confirmed=.Some(d.count)
+        let v=agent_state(result.snapshot,q,term.pin,if routes {"matched"} else {"not_saved_by_operation"})
+        if routes && !agent_verified(v,q) {r.code="partial";r.next="check_active_routes"}
+        r.state=.Some(move v)
+    } else if result.swap==.Restored || result.step==.Restored {
+        r.code="rolled_back";r.next="review_failure";d.rollback="verified";d.confirmed=.Some(0u64)
+        r.state=.Some(agent_state(result.snapshot,q,term.pin,if routes {"matched"} else {"not_checked"}))
+    } else if !term.lost && (result.swap==.Stopped || result.swap==.Drift || result.step==.Changed || result.step==.ProbeFailed || result.step==.BackupFailed) {
+        r.code=if result.swap==.Drift || result.step==.Changed {"stale_plan"} else if result.step==.BackupFailed {"backup_failed"} else {"preflight_failed"}
+        r.next="status";d.confirmed=.Some(0u64)
+    } else {
+        d.rollback="unconfirmed"
+        let check=AuthControl {id,accept:true,inspect:1u64,operation:1u64,checkSaved:true}
+        term.checking=true
+        let read=read_again(mut term,before,check,identity,controls)
+        term.checking=false
+        if read.readback==.Goal || read.readback==.Saved || read.readback==.Unsaved {
+            let now=read.snapshot
+            let saved=if read.readback==.Unsaved {"diverged"} else {"matched"}
+            let v=agent_state(now,q,term.pin,saved)
+            r.state=.Some(v.clone())
+            if routes {
+                if agent_remaining(base,now,p) is .Some(found) {
+                    d.confirmed=.Some(found.len())
+                    if found.len()>0u64 {r.code="partial"}
+                    if found.len()==d.count && read.readback==.Goal && agent_verified(v,q) && swap_policy(mut term,SwapRead {before:found.clone()},p.target,check,controls)==.None {
+                        r.code="verified_after_loss";r.next="verify_service_access";d.rollback="none"
+                    }
+                    if found.len()!=d.count {
+                        let observed=AgentPlan {target:p.target.clone(),effect:"observed_running_subset"}
+                        for item in found {
+                            if fold_range(item) is .Some(net) {observed.items.push(fold_cidr(net))}
+                        }
+                        let subset=agent_change(observed,q)
+                        d.observed=.Some(AgentSubset {digest:subset.digest.clone(),items:subset.items.clone()})
+                    }
+                }
+            } else {
+                for n in 0u64..p.repairs.len()+1u64 {
+                    if matches_delta(before,now,p.repairs,n) {d.confirmed=.Some(n);if n>0u64 {r.code="partial"};break}
+                }
+            }
+        }
+        if term.denied {r.info.push("access_denied")}
+    }
+    r.sampled=agent_time();r.change=.Some(move d)
+    move r
+}

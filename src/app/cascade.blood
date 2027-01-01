@@ -748,6 +748,7 @@ pub fn main() -> u8 {
 pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Net,std.sys.Process,std.sys.Random,std.sys.Stdio,std.os.Libc,std.tasks.Tasks} {
         let headless = (std.sys.Env.var_non_empty("CASCADE_OFFSCREEN_SMOKE") ?? "") == "1"
         let args:Vec<str> = if demo {[]} else {std.os.args()}
+        if args.len()>0u64 && args[0]=="--agent" {return agent_main(args)}
         if args.len()==1u64 && args[0]=="--diagnose" {return diagnose_router()}
         if args.len() > 0u64 && args[0] == "--status" {
             if args.len() < 2u64 || args.len() > 3u64 { return 2u8 }
@@ -787,12 +788,7 @@ pub fn launch(demo:bool) -> u8 needs {Documents,ui.WindowHost,ui.desktop.Host,st
         let globeRgba = if globeClean { cleanGlobeRgba } else if globeOwner { ownerGlobeRgba } else { std.sys.Fs.read("$art/routes-globe.rgba") ?? [] }
         let globe = if globeClean { sh.upload_image(globeRgba.view_of(),870u64,670u64) } else if globeRgba.len() == 2304800u64 { sh.upload_image(globeRgba.view_of(),860u64,670u64) } else { ui.ImageId.none() }
         let catalogPath=if demo {""} else {std.path.join(userHome,".cascade-route-catalog.json")}
-        let catalogData = std.sys.Fs.read("$art/route-catalog.json") ?? []
-        let bundledCatalog = std.json.decode_bytes<RouteCatalog>(catalogData.view_of()) ?? RouteCatalog {}
-        let cachedData = if demo {[]} else {std.sys.Fs.read(catalogPath) ?? []}
-        let cachedCatalog = std.json.decode_bytes<RouteCatalog>(cachedData.view_of()) ?? RouteCatalog {}
-        let routeCatalog = if cachedCatalog.packs.len()>0u64 && cachedCatalog.scopeVersion==2u64 && public_sha(cachedCatalog.commit) { cachedCatalog } else { bundledCatalog }
-        apply_service_sources(mut routeCatalog)
+        let routeCatalog=service_catalog(art,catalogPath,demo)
         let catalogTemp=if std.os.windows() { std.sys.Env.var_non_empty("TEMP") ?? home.clone() } else { std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp" }
         let catalogLicense = std.sys.Fs.read_text("$art/rockblack-license.txt") ?? ""
         if args.len()==1u64 && args[0]=="--catalog-verify-refresh" {

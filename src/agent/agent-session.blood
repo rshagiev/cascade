@@ -1,0 +1,108 @@
+namespace cascade
+
+// One short-lived local review per router. The ticket is a content identifier,
+// not authority to log in. All writes are inside verify_rci's gateway lock.
+@derive(std.Json) struct AgentTicket {
+    generation:str, issued:i64, op:str, names:Vec<str>, target:str, fingerprint:str, delta:str
+}
+fn agent_source() -> str {"rci"}
+fn agent_time() -> i64 needs {std.sys.Clock} {std.sys.Clock.wall().ns/1000000000i64}
+fn agent_fingerprint(term:RciSession,s:Snapshot,q:AgentRequest,v:AgentState) -> str {
+    let h=std.crypto.Sha256.new()
+    h.update("cascade.agent.v1");h.update(term.pin);h.update(term.target.address);h.update(term.source)
+    h.update(s.model);h.update(s.version);h.update(s.stamp);h.update(s.proof.v6Stamp)
+    h.update(s.proof.gateway);h.update(s.proof.otherDns);h.update("${s.proof.active}")
+    h.update(std.json.encode(s.inventory.targets));h.update(std.json.encode(s.proof.fold.active))
+    h.update(std.json.encode(v));h.update(std.json.encode(q.catalog))
+    std.enc.hex_str(h.finish())
+}
+fn agent_load(path:str,token:str) -> Option<AgentTicket> needs {std.sys.Fs,std.sys.Clock} {
+    let data=private_bytes(path) ?? return .None
+    let raw=data.to_str() ?? return .None
+    if agent_hash(raw)!=token {return .None}
+    let t=std.json.decode<AgentTicket>(raw) ?? return .None
+    let now=agent_time()
+    if t.issued>now || t.issued<now-300i64 || (t.op!="routes" && t.op!="optimize") || !wg_id(t.target) {return .None}
+    .Some(move t)
+}
+fn agent_problem(code:str,next:str) -> AgentReply needs {std.sys.Clock} {
+    AgentReply {code:code.clone(),next:next.clone(),source:agent_source(),auth:"verified",sampled:agent_time()}
+}
+fn agent_session(mut term:RciSession,s:Snapshot,q:AgentRequest,home:str,id:u64,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>) -> AgentReply needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Random} {
+    if identity!=.Remembered || term.target.generation!=id || !rci_bound(term) {return agent_problem("device_changed","discover")}
+    let base=auth_gate(home,term.pin)
+    if base=="" {return agent_problem("storage_unavailable","check_permissions")}
+    let path="$base.review"
+    let stale=agent_problem("stale_plan","plan_again")
+    let review:Option<AgentTicket>=if q.token!="" {agent_load(path,q.token)} else {.None}
+    if q.token!="" && review is .None {return move stale}
+    let c=AuthControl {id,accept:true}
+    let startup=SwapRead {}
+    let err=swap_read(mut term,mut startup,true,c,controls)
+    if term.denied {return agent_problem("access_denied","check_session_and_permissions")}
+    if term.lost || term.timedOut {return agent_problem("read_failed","check_network_then_status")}
+    let saved=if err!=.None || s.routeState!=.Counted {"unknown"} else if same_stamp(s.stamp,startup.stamp) {"matched"} else {"diverged"}
+    let v=agent_state(s,q,term.pin,saved)
+    let r=agent_problem("status","")
+    r.state=.Some(v.clone())
+    r.operation=if q.op=="" {"status"} else {q.op.clone()}
+    if q.verb=="status" {
+        if q.details {for row in audit_rows(s) {r.info.push("${row.title} · ${row.value}")}}
+        if q.target!="" && agent_target(s,q)=="" || q.names.len()>0u64 && v.coverage.len()==0u64 {
+            r.code=if s.inventory.targets.len()>1u64 && q.target=="" {"select_target"} else {"coverage_unavailable"}
+            r.next="check_inventory_and_target"
+        } else if v.blockers.len()>0u64 {r.next="review_blockers"}
+        return move r
+    }
+    // Consume before checking drift or entering an executor. Never allow
+    // a failed attempt to become executable again if state later reverts.
+    if (q.verb=="apply" || q.verb=="plan" && (std.sys.Fs.exists(path) ?? true)) && !private_write(path,"consumed") {
+        return agent_problem("storage_unavailable","check_permissions")
+    }
+    if saved!="matched" || !complete_read(s) {
+        if q.token!="" {return move stale}
+        r.code=if saved=="diverged" {"saved_diverged"} else {"snapshot_incomplete"}
+        r.next="reconcile_in_gui";return move r
+    }
+    if q.op=="setup" || q.op=="replace" || q.op=="update" {
+        return agent_preview(mut term,s,q,c,controls,r)
+    }
+    let scan=route_scan_current(mut term,c,controls) ?? return agent_problem("read_failed","status")
+    if !same_stamp(s.stamp,scan.swap.stamp) {return move stale}
+    let p=agent_plan(s,q,v,scan)
+    if p.block!="" {
+        if q.token!="" {return move stale}
+        r.code=p.block.clone();r.next=if p.block=="select_target" {"specify_target"} else {"review_blockers"}
+        return move r
+    }
+    let change=agent_change(p,q)
+    let fingerprint=agent_fingerprint(term,s,q,v)
+    if q.token=="" {
+        if change.count==0u64 {r.code="noop";change.confirmed=.Some(0u64);r.change=.Some(move change);return move r}
+        let nonce=std.sys.Random.bytes(16u64) ?? return agent_problem("storage_unavailable","plan_again")
+        let ticket=AgentTicket {generation:std.enc.hex_str(nonce.view_of()),issued:agent_time(),op:q.op.clone(),names:q.names.clone(),
+            target:p.target.clone(),fingerprint,delta:change.digest.clone()}
+        let raw=std.json.encode(ticket)
+        if raw.len()>4096u64 || !private_write(path,std.bytes.of_str(raw).view_of()) {return agent_problem("storage_unavailable","check_permissions")}
+        change.ticket=agent_hash(raw);change.expires=ticket.issued+300i64
+        r.code="planned";r.next="review_then_confirm";r.change=.Some(move change)
+        return move r
+    }
+    let ticket=review ?? return move stale
+    if ticket.issued<agent_time()-300i64 || ticket.fingerprint!=fingerprint || ticket.delta!=change.digest || ticket.target!=p.target || change.count==0u64 {return move stale}
+    if q.verb=="details" {
+        change.ticket=q.token.clone();change.expires=ticket.issued+300i64
+        r.code="planned";r.next="review_then_confirm";r.change=.Some(move change)
+        return move r
+    }
+    if q.verb!="apply" || !rci_bound(term) {return agent_problem("apply_blocked","plan_again")}
+    let now=s.clone()
+    let result=if q.op=="routes" {
+        let cmd=AuthControl {id,accept:true,apply:true,serial:1u64,target:p.target.clone(),routeDraft:.Some(p.draft.clone()),digest:s.stamp}
+        execute_routes(mut term,mut now,cmd,p.draft,identity,replies,controls)
+    } else {
+        let cmd=AuthControl {id,accept:true,apply:true,auditSerial:1u64,dns:p.dns,routes:p.routes}
+        execute_repairs(mut term,mut now,cmd,identity,replies,controls,home)
+    }
+    agent_outcome(mut term,s,scan,q,p,change,result,id,identity,controls)
+}

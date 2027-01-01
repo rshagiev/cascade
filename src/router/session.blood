@@ -110,6 +110,14 @@ fn inspect_session(mut term: RciSession, realm: str, home:str, id: u64, identity
         if !retry && cmd != .Routes && replies.try_send(AuthResult { id, phase: .Verified, identity, snapshot: snapshot.clone() }) is .Err(_) { return failed(id,.Cancelled) }
     }
     if cancelled(id, controls) { return failed(id, .Cancelled) }
+    if job.agent is .Some(q) {
+        job.secret.truncate_zeroize(0u64)
+        let fault=audit_runtime(mut term,mut snapshot,id,controls)
+        if fault!=.None {return failed(id,fault)}
+        job.response=.Some(agent_session(mut term,snapshot,q,home,id,identity,replies,controls))
+        if term.denied || term.timedOut || term.lost {return failed(id,.Io)}
+        return AuthResult {id,phase:.Verified,identity}
+    }
     if job.diagnose {
         let fault=refresh_audit(mut term,mut snapshot,id,controls)
         if fault!=.None {return failed(id,fault)}
