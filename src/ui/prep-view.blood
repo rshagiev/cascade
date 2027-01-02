@@ -31,6 +31,7 @@ fn review_update(mut s:State,controls:std.sync.Channel<AuthControl>) {
         updateDraft:.Some(s.updateDraft.clone())}
     s.preparation=PrepScreen {open:true,maintenance:true,allowed:true,
         version:chosen.updateCatalog.offered.clone(),install:plan.install.clone()}
+    s.flash.refreshStamp=true
     s.updateDraft=UpdateDraft {};s.flash.details=false
     if rci_draft(chosen,control) is .None {
         prep_stop(mut s,"Состав обновления изменился. Проверьте роутер ещё раз.")

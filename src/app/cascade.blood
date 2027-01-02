@@ -941,7 +941,8 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                     scene.invalidate()
                 }
                 if state.updateOpen {
-                    flash_host(mut state.flash,state.device.snapshot,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
+                    let targetRelease=flash_release(state)
+                    flash_host(mut state.flash,state.device.snapshot.version,targetRelease,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
                     prep_clock(mut state,frameNow)
                     flash_arrive(mut state)
                     scene.invalidate()
@@ -1088,7 +1089,8 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                     scene.invalidate()
                 }
                 if state.updateOpen {
-                    flash_host(mut state.flash,state.device.snapshot,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
+                    let targetRelease=flash_release(state)
+                    flash_host(mut state.flash,state.device.snapshot.version,targetRelease,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
                     prep_clock(mut state,frameNow)
                     flash_arrive(mut state)
                     scene.invalidate()

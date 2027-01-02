@@ -59,7 +59,7 @@ pub fn main() -> u8 {
             }
             f.opened=0u64;f.epoch=0u64;f.phase=.Backup;f.elapsed=0.0
             for ms in [0u64,790u64,1390u64,14605u64,15120u64,15690u64] {
-                cascade.flash_host(mut f,s.device.snapshot,true,now+ms*1000000u64,"$art/firmware",".frm",mut cache,mut sh)
+                cascade.flash_host(mut f,s.device.snapshot.version,s.device.snapshot.offer,true,now+ms*1000000u64,"$art/firmware",".frm",mut cache,mut sh)
                 if ms==14605u64 && (f.contact.is_none() || f.frame!=0u64) {return 15u8}
                 if ms==15120u64 && f.frame!=20u64 {return 16u8}
                 if f.focus.is_none() || (ms<1400u64 && cache.name!="$art/firmware-orbit.frm") {return 13u8}
