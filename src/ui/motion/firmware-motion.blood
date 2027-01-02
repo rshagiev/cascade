@@ -39,6 +39,8 @@ fn flash_arrive(mut s:State) {
     if !s.updateOpen || !s.flash.leaving || s.flash.age>0.0 {return}
     if s.preparation.open {prep_finish(mut s)} else if s.visualPreview && s.flash.phase==.Complete && s.device.snapshot.offer!="" {
         s.device.snapshot.version=s.device.snapshot.offer.clone()
+        s.device.snapshot.updateCatalog.local=s.device.snapshot.version.clone()
+        s.device.snapshot.updateCatalog.localChannel=s.device.snapshot.updateCatalog.channel.clone()
         s.device.snapshot.offer=""
         s.device.snapshot.availability=.Current
     }
@@ -47,7 +49,13 @@ fn flash_arrive(mut s:State) {
     s.updateDraft=UpdateDraft {}
 }
 fn flash_start(mut s:State) {
-    if s.flash.leaving || !s.visualPreview || !s.updateOpen || flash_busy(s.flash) || !make_update_plan(s.device.snapshot,s.updateDraft).valid {return}
+    if !s.visualPreview || !update_available(s) {return}
+    if s.updateDraft.channel!="" {
+        let chosen=update_view(s)
+        s.device.snapshot=move chosen
+        s.device.channels=ChannelOffers {}
+        s.updateDraft.channel="";s.updateDraft.release=""
+    }
     s.flash.details=false;s.flash.epoch=0u64;s.flash.elapsed=0.0;s.flash.phase=.Backup
 }
 // The right column follows the worker. The package moves independently,
@@ -215,8 +223,8 @@ fn flash_art(s:State,mut v:ui.View<Msg>) {
         let y=100.06+89.28*p
         v.canvas_styled("offer-line",size,fade) {mut c,_=>flash_leader(mut c,flash_xy(-59.0,-12.0,z-63.0/0.93),139.13,y,19.16,red)}
         v.col("offer",ui.Box {style:fade,pad:ui.Insets {top:y-18.0,left:19.0,specified:true},gap:12.0}) {mut v=>
-            v.text("version",if f.component {"WireGuard"} else {display_release(if snap.offer!="" {snap.offer}else{snap.version})},active)
-            v.text("state",if f.phase==.Write {"Запись"} else if f.phase==.Reboot {"Перезапуск"} else if f.phase==.Verify {"Проверка"} else if f.component {"Компонент"} else if snap.availability==.Available {"Доступна"} else {"Текущая"},dim)
+            v.text("version",if f.component {"WireGuard"} else if external_notice(s) {display_release(s.updateDraft.release)} else {display_release(if snap.offer!="" {snap.offer}else{snap.version})},active)
+            v.text("state",if f.phase==.Write {"Запись"} else if f.phase==.Reboot {"Перезапуск"} else if f.phase==.Verify {"Проверка"} else if f.component {"Компонент"} else if external_notice(s) || snap.availability==.Available {"Доступна"} else {"Текущая"},dim)
         }
     }
     let lowFade=smooth_unit((f.age-1300.0)/500.0)*(1.0-smooth_unit((f.elapsed-5200.0)/1600.0)+verified)
@@ -274,4 +282,22 @@ fn flash_host(mut f:FlashUI,snap:Snapshot,preview:bool,now:u64,flashRoot:str,str
 // proj(406.5,178.5,10) in the open Giga board. Same anchor on both sides of Update.
 fn flash_footprint(mut v:ui.View<Msg>,id:ui.ImageId,x:f32,y:f32,k:f32,a:f32) {
     flash_image(mut v,"flash-memory",id,x-48.0*k,y-32.0*k,96.0*k,64.0*k,a)
+}
+
+test "demo starts progress for the selected Preview release only when enabled" {
+    let s=State {visualPreview:true,device:preview_device(),stage:.Router}
+    s.device.snapshot.updateCatalog=Catalog {parts:[UpdateComponent {id:"base",version:"1",installed:"1",queued:true,queuedKnown:true}]}
+    demo_update_channels(mut s)
+    updater_open(mut s)
+    pick_update_channel(mut s,"stable")
+    flash_start(mut s)
+    assert s.flash.phase==.Ready
+    pick_update_channel(mut s,"preview")
+    assert update_available(s)
+    flash_start(mut s)
+    assert s.flash.phase==.Backup
+    assert s.device.snapshot.offer=="5.02.C.3.0-0"
+    s.flash.phase=.Complete;s.flash.leaving=true;s.flash.age=0.0
+    flash_arrive(mut s)
+    assert s.device.snapshot.version=="5.02.C.3.0-0" && s.device.snapshot.updateCatalog.localChannel=="preview"
 }

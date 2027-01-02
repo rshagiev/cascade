@@ -6,7 +6,7 @@ struct UpdateComponent { locked:bool=false,conflicts:Vec<str>=[],
     id:str, version:str="", installed:str="", queuedKnown:bool=false, queued:bool=false,
     depends:Vec<str>=[], invalid:bool=false
 }
-struct UpdateDraft { changed:Vec<str>=[], review:bool=false }
+struct UpdateDraft { channel:str="", release:str="", changed:Vec<str>=[], review:bool=false }
 struct UpdatePlan { valid:bool=false, install:Vec<str>=[], remove:Vec<str>=[], reason:str="" }
 fn vpn_component_ids() -> Vec<str> { ["wireguard","dns-https","dns-tls"] }
 fn update_feature_label(id:str) -> str {
@@ -116,7 +116,7 @@ fn make_update_plan(s:Snapshot,d:UpdateDraft) -> UpdatePlan {
     move p
 }
 fn toggle_update_component(mut s:State,id:str) {
-    if !s.updateOpen || s.flash.leaving || s.updateDraft.review || update_lock(s.device.snapshot,id)!="" { return }
+    if !s.updateOpen || s.flash.leaving || s.updateDraft.review || update_lock(update_view(s),id)!="" { return }
     for i in 0u64..s.updateDraft.changed.len() {
         if s.updateDraft.changed[i]==id { let _=s.updateDraft.changed.remove(i) ?? "";return }
     }
@@ -127,6 +127,10 @@ fn updater_open(mut s:State) {
     s.flash.approach=s.routerMotion.age>=5770.0 && !s.routerMotion.image.is_none()
     s.flash.leaving=false;s.flash.returnAt=0u64;s.flash.opened=0u64;s.flash.phase=.Ready;s.flash.details=false;s.flash.elapsed=0.0
     s.updateOpen=true;s.updateDraft=UpdateDraft {};s.preparationHelp=false
+    let best=firmware_notice(s)
+    if best.channel!="" && best.channel!=s.device.snapshot.updateCatalog.channel {
+        pick_update_channel(mut s,best.channel)
+    }
 }
 fn can_manage_components(s:State) -> bool {
     s.stage==.Router && inspected(s.device) && s.device.snapshot.update==.Idle && (s.device.snapshot.availability==.Available || s.device.snapshot.availability==.Current)
@@ -211,4 +215,25 @@ test "firmware staging is typed, excludes unrelated components and rejects any u
     assert !verify_update_queue(c,after,draft,false)
     after.parts[2].queued=false
     assert !verify_update_queue(c,after,draft,true)
+}
+
+fn update_view(s:State) -> Snapshot {
+    let snap=s.device.snapshot.clone()
+    if !select_catalog(mut snap,s.device.channels,s.updateDraft,s.device.authRequest) {return Snapshot {}}
+    move snap
+}
+fn pick_update_channel(mut s:State,name:str) {
+    if !s.updateOpen || s.preparation.open || s.updateDraft.review || s.flash.phase!=.Ready ||
+        s.flash.leaving || s.first.component || update_channel(name) is .None {return}
+    if name==s.device.snapshot.updateCatalog.channel {
+        s.updateDraft=UpdateDraft {};s.flash.details=false;return
+    }
+    for cat in s.device.channels.catalogs {
+        if cat.channel!=name {continue}
+        let d=UpdateDraft {channel:name.clone(),release:cat.offered.clone()}
+        let snap=s.device.snapshot.clone()
+        if !select_catalog(mut snap,s.device.channels,d,s.device.authRequest) {return}
+        s.updateDraft=move d;s.flash.details=false
+        return
+    }
 }

@@ -148,3 +148,32 @@ test "older or ambiguous OS builds never become an update" {
     assert newer_firmware(v,"5.02.C.10.0-0")
     assert newer_firmware(v,"5.02.C.9.0-1")
 }
+
+
+// The diagnostics link compares offers without changing the catalog used by commit.
+struct FirmwareNotice { version:str="", channel:str="" }
+fn firmware_notice(s:State) -> FirmwareNotice {
+    let snap=s.device.snapshot
+    let best=FirmwareNotice {}
+    if snap.availability==.Available && snap.offer!="" {
+        best=FirmwareNotice {version:snap.offer.clone(),channel:snap.updateCatalog.channel.clone()}
+    }
+    let o=s.device.channels
+    if o.id==0u64 || o.id!=s.device.authRequest || o.local!=snap.updateCatalog.channel ||
+        o.version!=snap.version || o.values.len()>o.names.len() ||
+        (snap.availability!=.Available && snap.availability!=.Current) {return move best}
+    // Ties stay on the installed channel, then Stable, Preview, Draft in scan order.
+    for i in 0u64..o.values.len() {
+        let v=o.values[i]
+        if newer_firmware(snap.version,v) && (best.version=="" || newer_firmware(best.version,v)) {
+            best=FirmwareNotice {version:v.clone(),channel:o.names[i].clone()}
+        }
+    }
+    move best
+}
+fn external_notice(s:State) -> bool {
+    s.updateOpen && !s.preparation.open && !s.first.component && s.flash.phase==.Ready && s.updateDraft.channel!=""
+}
+fn channel_title(name:str) -> str {
+    match name {"stable"=>"Stable","preview"=>"Preview","draft"=>"Draft",_=>""}
+}

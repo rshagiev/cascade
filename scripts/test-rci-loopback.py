@@ -112,7 +112,7 @@ FIRMWARE = r'''
 namespace cascade
 test "RCI firmware commit loss refusal saved drift and bounded reconnect" {
     provide {std.sys.Host,std.tasks.PoolTasks} {
-        for i in 1u64..11u64 {
+        for i in 1u64..12u64 {
             let home=std.test.TempDir.new()?
             defer home.close_quiet()
             let root=home.path().clone()
@@ -125,7 +125,7 @@ test "RCI firmware commit loss refusal saved drift and bounded reconnect" {
                     let outcome=verify_rci(mut job,replies,controls)
                     let _=replies.try_send(move outcome)
                 }
-                let sent=false
+                let sent=false;let inspected=Snapshot {}
                 let done=false
                 let reboot=false
                 let verify=false
@@ -134,7 +134,7 @@ test "RCI firmware commit loss refusal saved drift and bounded reconnect" {
                     if r.prep.phase==.Reboot {reboot=true}
                     if r.prep.phase==.Verify {verify=true}
                     if r.prep.phase==.Complete {
-                        done=(i==1u64 || i==6u64) && reboot && verify && r.snapshot.version=="5.02.C.3.0-0" && r.identity==.Remembered
+                        done=(i==1u64 || i==6u64 || i==11u64) && reboot && verify && r.snapshot.version=="5.02.C.3.0-0" && r.identity==.Remembered
                         break
                     }
                     if r.prep.phase==.Stopped || r.phase==.Failed {
@@ -150,6 +150,24 @@ test "RCI firmware commit loss refusal saved drift and bounded reconnect" {
                             _=>false
                         }
                         break
+                    }
+                    if !sent && i==11u64 {
+                        if r.snapshot.routeState==.Counted {inspected=r.snapshot.clone()}
+                        if r.channels.catalogs.len()==0u64 {continue}
+                        let state=State {device:preview_device(),stage:.Router}
+                        state.device.authRequest=i;state.device.routerName="Keenetic Alpha"
+                        state.device.snapshot=inspected.clone();state.device.channels=r.channels.clone()
+                        assert state.device.snapshot.availability==.Current && can_offer(state)
+                        updater_open(mut state)
+                        assert state.updateDraft.channel=="preview" && update_available(state)
+                        pick_update_channel(mut state,"stable")
+                        assert !update_available(state)
+                        pick_update_channel(mut state,"preview")
+                        review_update(mut state,controls)
+                        assert state.updateDraft.review && !state.preparation.open
+                        review_update(mut state,controls)
+                        assert state.preparation.open && !state.preparation.stopped
+                        sent=true;continue
                     }
                     if !sent && r.snapshot.routeState==.Counted {
                         assert r.snapshot.availability==.Available
@@ -228,9 +246,10 @@ class Panel(BaseHTTPRequestHandler):
                     body['login']='admin'
             if path=='/rci/components/commit':
                 assert self.command=='POST' and s.queue and body=={'reason':'manual'}
+                if s.mode==11:assert s.selected=="preview" and s.previewed=="preview"
                 s.writes.append(s.mode)
                 if s.mode==2: return self.reply(dict(status=[dict(status='error')]))
-                if s.mode in (1,6):
+                if s.mode in (1,6,11):
                     s.flashed=True
                     s.offline=2
                     time.sleep(1.3)  # commit accepted, response exceeds test transport deadline
@@ -311,14 +330,19 @@ class Panel(BaseHTTPRequestHandler):
         if path=='/ci/startup-config.txt': return self.reply('\r\n'.join(header+s.saved+['!'])+'\r\n')
         if path=='/ci/firmware': return self.reply(bytes(range(256))*4096)
         if path=='/rci/components/list':
-            ver=dict(sandbox='stable',version=version)
+            cross=getattr(s,'firmware',False) and s.mode==11
+            local='preview' if cross and s.flashed else 'stable'
+            selected=body.get('sandbox',local) if cross else local
+            s.selected=selected
+            ver=dict(sandbox=local,version=version)
             installed=dict(installed='2' if s.flashed else '1',version='2',queued=True)
             parts={'base':installed,'wireguard':installed,'dns-tls':installed if s.flashed else dict(version='2',queued=s.queue)}
             if keep:
                 parts.update({'dns-tls':installed,'dns-https':installed})
                 parts.update({f'extra-{i}':dict(version='2',queued=False) for i in range(104)})
-            return self.reply(dict(sandbox='stable',firmware=dict(sandbox='stable',version='5.02.C.3.0-0'),local=ver,component=parts))
+            return self.reply(dict(sandbox=selected,firmware=dict(sandbox=selected,version=version if cross and selected=='stable' else '5.02.C.3.0-0'),local=ver,component=parts))
         if path=='/rci/components/preview':
+            s.previewed=s.selected
             assert self.command=='POST' and body=={}
             if keep:
                 assert s.queue
@@ -439,8 +463,8 @@ def main():
             server.wan=False;server.network=[]
             subprocess.run([str(Path.home()/'.blood/bin/blood'),'--db',str(temp/'db'),'test','firmware-loop.blood','--timeout','60'],
                 check=True,cwd=src,timeout=600)
-            assert server.writes==[1,2,3,5,6,8,9,10] and server.removed==1
-            assert server.logins==[1,1,2,3,3,4,5,6,6,7,8,8,9,9,10,10] and server.probes==25
+            assert server.writes==[1,2,3,5,6,8,9,10,11] and server.removed==1
+            assert server.logins==[1,1,2,3,3,4,5,6,6,7,8,8,9,9,10,10,11,11] and server.probes==29
             assert server.wan and server.network.count((6,"vpn"))==6 and server.network.count((6,"client"))==5,server.network
             assert server.network.count((8,"dns"))==10 and (8,"client") not in server.network
             assert server.network.count((9,"client"))==10 and (9,"proxy") in server.network

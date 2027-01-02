@@ -180,6 +180,10 @@ fn inspect_session(mut term: RciSession, realm: str, home:str, id: u64, identity
         if job.saved {job.secret.truncate_zeroize(0u64)}
         if replies.try_send(AuthResult { id, phase: .Verified, identity, sessionPin:job.pin.clone(),snapshot: snapshot.clone() }) is .Err(_) { return failed(id, .Cancelled) }
     }
+    let channels=if retry || term.fixture is .Some(_) {ChannelScan {}} else {channel_scan(id,snapshot)}
+    if channels.offers.names.len()>0u64 {
+        let _=replies.try_send(AuthResult {id,phase:.Verified,channels:channels.offers.clone()})
+    }
     let heartbeat=std.sys.Clock.now()
     let lastMeter=0u64
     let inspectedTicket=0u64
@@ -221,8 +225,16 @@ fn inspect_session(mut term: RciSession, realm: str, home:str, id: u64, identity
                 if paused {continue}
                 term.saveGoal=.None;term.saveSerial=0u64;term.saveTarget=""
                 if c.prepare {
-                    let outcome=rci_prepare(mut term,snapshot,c,identity,replies,controls,home)
-                    if outcome.componentPending {job.resume=.Some(c.clone());job.prior=snapshot.clone();return move outcome}
+                    let selected=snapshot.clone()
+                    if c.updateDraft is .Some(d) {
+                        if !select_catalog(mut selected,channels.offers,d,id) {
+                            if replies.try_send(component_stop(c,snapshot,identity,"Канал изменился. Проверьте обновления снова.")) is .Err(_) {return failed(id,.Cancelled)}
+                            continue
+                        }
+                    }
+                    channels.next=18446744073709551615u64
+                    let outcome=rci_prepare(mut term,selected,c,identity,replies,controls,home)
+                    if outcome.componentPending {job.resume=.Some(c.clone());job.prior=move selected;return move outcome}
                     if term.firmwareStep=="plan" || term.firmwareStep=="backup" || term.firmwareStep=="snapshot" {
                         firmware_debug(home,term.firmwareStep,0u64,.Unexpected)
                     }
@@ -276,7 +288,9 @@ fn inspect_session(mut term: RciSession, realm: str, home:str, id: u64, identity
                 }
             }
             .Err(.Closed) => return failed(id,.Cancelled)
-            .Err(.Empty) => {}
+            .Err(.Empty) => if !paused && !term.lost && channels.offers.version==snapshot.version {
+                channel_tick(mut channels,mut term,replies)
+            }
         }
         if !paused && std.sys.Clock.now()-heartbeat>30000000000u64 {
             let check=rci_http(mut term,"/rci/show/version","") ?? {

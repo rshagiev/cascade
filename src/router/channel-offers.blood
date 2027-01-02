@@ -1,0 +1,84 @@
+namespace cascade
+
+// Keep each authenticated catalog separate until a channel is chosen.
+struct ChannelOffers { catalogs:Vec<Catalog>=[],
+    id:u64=0u64, local:str="", version:str="", names:Vec<str>=[], values:Vec<str>=[]
+}
+struct ChannelScan { offers:ChannelOffers=ChannelOffers {}, polls:u64=0u64, next:u64=0u64 }
+fn channel_scan(id:u64,s:Snapshot) -> ChannelScan {
+    let c=s.updateCatalog
+    if s.update!=.Idle || c.local!=s.version || c.channel!=c.localChannel ||
+        update_channel(c.channel) is .None || !update_catalog_complete(c) {return ChannelScan {}}
+    let offers=ChannelOffers {id,local:c.channel.clone(),version:s.version.clone()}
+    for name in ["stable","preview","draft"] {
+        if name!=c.channel {offers.names.push(name.clone())}
+    }
+    ChannelScan {offers:move offers}
+}
+fn channel_catalog(raw:str,name:str,offers:ChannelOffers) -> Catalog {
+    if name==offers.local || update_channel(name) is .None {return Catalog {}}
+    let c=rci_catalog_from(raw,offers.version,offers.local) ?? return Catalog {}
+    if c.channel!=name || c.local!=offers.version || c.localChannel!=offers.local {return Catalog {}}
+    move c
+}
+fn channel_version(raw:str,name:str,offers:ChannelOffers) -> str {
+    channel_catalog(raw,name,offers).offered.clone()
+}
+// One request per idle turn. Pending lists are continued with GET, never
+// resubmitted. Other work and cancellation take priority between requests.
+fn channel_tick(mut scan:ChannelScan,mut term:RciSession,replies:std.sync.Channel<AuthResult>) needs {std.sys.Process,std.sys.Clock} {
+    let i=scan.offers.values.len()
+    if i>=scan.offers.names.len() || std.sys.Clock.now()<scan.next {return}
+    let name=scan.offers.names[i].clone()
+    let request=if scan.polls==0u64 {"{\"sandbox\":\"$name\"}"} else {""}
+    let body=channel_request(mut term,request)
+    scan.next=std.sys.Clock.now()+1000000000u64
+    if channel_waiting(body) && scan.polls<31u64 {scan.polls+=1u64;return}
+    let cat=channel_catalog(body,name,scan.offers)
+    scan.offers.values.push(cat.offered.clone())
+    scan.offers.catalogs.push(move cat)
+    scan.polls=0u64
+    let _=replies.try_send(AuthResult {id:scan.offers.id,phase:.Verified,channels:scan.offers.clone()})
+}
+fn channel_waiting(body:str) -> bool {
+    let doc=std.json.Doc.parse(body) ?? return false
+    component_result(doc.root())==.Waiting
+}
+fn channel_request(mut term:RciSession,request:str) -> str needs {std.sys.Process} {
+    let bytes=rci_fetch(mut term,"/rci/components/list",request,false) ?? return ""
+    defer bytes.truncate_zeroize(0u64)
+    bytes.to_str() ?? ""
+}
+
+// Select a verified release for this installation only. Never edit auto-update.
+fn select_catalog(mut s:Snapshot,o:ChannelOffers,d:UpdateDraft,id:u64) -> bool {
+    if d.channel=="" {return d.release==""}
+    if id==0u64 || o.id!=id || o.local!=s.updateCatalog.channel || s.updateCatalog.localChannel!=o.local ||
+        s.version!=o.version || d.channel==o.local || update_channel(d.channel) is .None ||
+        !newer_firmware(s.version,d.release) {return false}
+    for cat in o.catalogs {
+        if cat.channel!=d.channel || cat.offered!=d.release || cat.localChannel!=o.local ||
+            cat.local!=s.version || !update_catalog_complete(cat) {continue}
+        for old in s.updateCatalog.parts {
+            if old.installed=="" {continue}
+            let found=component_for(cat,old.id) ?? return false
+            if found.installed!=old.installed {return false}
+        }
+        for item in cat.parts {
+            if item.installed=="" {continue}
+            let old=component_for(s.updateCatalog,item.id) ?? return false
+            if old.installed!=item.installed {return false}
+        }
+        s.updateCatalog=cat.clone();s.offer=d.release.clone();s.availability=.Available
+        return true
+    }
+    false
+}
+fn rci_plan_list(mut term:RciSession,cat:Catalog) -> Option<Catalog> needs {std.sys.Process,std.sys.Clock} {
+    if cat.channel==cat.localChannel {return rci_list(mut term)}
+    if update_channel(cat.channel) is .None {return .None}
+    let body=component_poll_body(mut term,"/rci/components/list","{\"sandbox\":\"${cat.channel}\"}") ?? return .None
+    let fresh=rci_catalog_from(body,cat.local,cat.localChannel) ?? return .None
+    if fresh.channel!=cat.channel || fresh.offered!=cat.offered {return .None}
+    .Some(move fresh)
+}

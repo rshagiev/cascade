@@ -15,13 +15,18 @@ fn toggle_backup(mut s:State) {
         s.work.backup=!s.work.backup
     }
 }
+fn reviewing_save(s:State) -> bool {
+    s.stage==.Connection && s.work.intent==.Replace && s.work.swap==.Stopped && s.work.saveReview is .Some(_)
+}
 fn start_swap(mut s:State,undo:bool,controls:std.sync.Channel<AuthControl>) {
     if !live_replace_ready(s) || undo!=(s.work.swap==.Applied) {return}
     s.swapSerial+=1u64
     let cmd=AuthControl {id:s.device.authRequest,accept:true,apply:true,serial:s.swapSerial,undo,
         target:s.work.target.clone(),backup:s.work.backup,path:if undo {""} else {s.profile.selectedPath.clone()},digest:s.profile.digest}
+    if !undo && reviewing_save(s) {cmd.saveReview=s.work.saveReview.clone()}
     if controls.try_send(move cmd) is .Err(_) {s.work.swap=.Attention;return}
     if !undo {s.work.backupPath=""}
+    s.work.saveReview=.None
     s.work.swapNote=""
     s.work.swap=if undo {.Undoing} else {.Preparing}
     s.work.keyStamp=0u64;s.work.turnStart=0u64
@@ -52,6 +57,7 @@ fn swap_message(s:State) -> str {
 }
 fn accept_swap(mut s:State,r:AuthResult) {
     if r.id!=s.device.authRequest || r.serial!=s.swapSerial || !swap_busy(s.work.swap) || r.swap==.Idle {return}
+    s.work.saveReview=r.saveReview.clone()
     s.work.swapNote=r.note.clone()
     s.work.swap=r.swap
     let step=match r.swap {

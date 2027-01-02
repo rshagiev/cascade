@@ -1,0 +1,52 @@
+namespace cascade
+
+test "other channels report verified versions separately from the active firmware plan" {
+    let v="5.02.C.2.0-1"
+    let s=Snapshot {version:v.clone(),update:.Idle}
+    let catalog=Catalog {local:v.clone(),offered:v.clone(),channel:"stable",localChannel:"stable",
+        parts:[UpdateComponent {id:"base",version:"1",installed:"1",queued:true,queuedKnown:true}]}
+    assess_catalog(mut s,catalog)
+    let o=channel_scan(7u64,s).offers
+    assert o.id==7u64 && o.names.len()==2u64 && o.names[0]=="preview" && o.names[1]=="draft"
+    let raw="{\"sandbox\":\"preview\",\"firmware\":{\"version\":\"5.02.C.3.0-0\"},\"component\":{\"base\":{\"installed\":\"1\",\"version\":\"2\",\"queued\":true}}}"
+    assert channel_waiting("{\"continued\":true}") && !channel_waiting(raw)
+    let offer=channel_version(raw,"preview",o)
+    assert offer=="5.02.C.3.0-0" && newer_firmware(v,offer)
+    o.catalogs.push(channel_catalog(raw,"preview",o))
+    o.values.push(move offer)
+    assert display_release(o.values[0])=="5.2.3"
+    assert channel_version(raw,"draft",o)=="" && channel_version(raw,"stable",o)==""
+    for bad in ["{}","invalid","{\"continued\":true}",std.text.replace(raw,"5.02.C.3.0-0","invalid"),std.text.replace(raw,"\"firmware\":","\"sandbox\":\"preview\",\"firmware\":")] {
+        assert channel_version(bad,"preview",o)==""
+    }
+    let state=State {device:preview_device(),stage:.Router}
+    state.device.authRequest=7u64
+    state.device.snapshot.version=v.clone()
+    state.device.snapshot.update=.Idle
+    assess_catalog(mut state.device.snapshot,catalog)
+    state.device.channels=o.clone()
+    assert can_offer(state) && firmware_notice(state).channel=="preview"
+    state.device.channels.values.push("5.02.C.3.0-0")
+    assert firmware_notice(state).channel=="preview"
+    updater_open(mut state)
+    assert external_notice(state) && update_view(state).updateCatalog.channel=="preview"
+    assert state.device.snapshot.updateCatalog.channel=="stable"
+    pick_update_channel(mut state,"stable")
+    assert !external_notice(state) && !update_available(state)
+    pick_update_channel(mut state,"preview")
+    assert external_notice(state)
+    assert std.text.contains(flash_description(state),"5.2.3") && std.text.contains(flash_description(state),"Preview")
+    state.device.channels.values[1]="5.02.C.4.0-0"
+    assert firmware_notice(state).channel=="draft"
+    state.device.snapshot.availability=.Available;state.device.snapshot.offer="5.02.C.4.0-0"
+    assert firmware_notice(state).channel=="stable"
+    state.device.snapshot.offer="5.02.C.3.0-0"
+    assert firmware_notice(state).channel=="draft"
+    state.device.authRequest+=1u64
+    assert firmware_notice(state).channel=="stable"
+    state.device.snapshot.availability=.Current;state.device.snapshot.offer=""
+    assert !can_offer(state)
+    assert s.availability==.Current && s.offer=="" && !make_update_plan(s,UpdateDraft {}).valid
+    s.update=.Running
+    assert channel_scan(7u64,s).offers.names.len()==0u64
+}

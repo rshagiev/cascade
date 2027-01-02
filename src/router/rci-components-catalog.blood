@@ -109,7 +109,10 @@ fn rci_catalog_from(body:str,release:str,sandbox:str) -> Option<Catalog> {
     .Some(move c)
 }
 fn component_poll(mut term:RciSession,path:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
-    let response=rci_http(mut term,path,"{}") ?? return .None
+    component_poll_body(mut term,path,"{}")
+}
+fn component_poll_body(mut term:RciSession,path:str,body:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    let response=rci_http(mut term,path,body) ?? return .None
     let start=std.sys.Clock.now()
     for i in 0u64..32u64 {
         let doc=std.json.Doc.parse(response) ?? return .None
