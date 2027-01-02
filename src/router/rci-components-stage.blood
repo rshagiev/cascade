@@ -14,9 +14,14 @@ fn rci_selected(part:UpdateComponent,d:UpdateDraft) -> bool {
     (part.installed!="")!=draft_changed(d,part.id)
 }
 fn rci_set_valid(s:Snapshot,d:UpdateDraft) -> bool {
+    let catalog=s.updateCatalog
+    if catalog.channel!=catalog.localChannel {
+        if d.channel!=catalog.channel || d.release!=catalog.offered || update_channel(catalog.localChannel) is .None ||
+            !newer_firmware(s.version,catalog.offered) {return false}
+    } else if d.channel!="" || d.release!="" {return false}
     if s.version!=s.updateCatalog.offered && !newer_firmware(s.version,s.updateCatalog.offered) {return false}
     if !make_update_plan(s,d).valid || s.updateCatalog.local!=s.version ||
-        s.updateCatalog.channel!=s.updateCatalog.localChannel || update_channel(s.updateCatalog.channel) is .None ||
+        update_channel(s.updateCatalog.channel) is .None ||
         status_version(s.version)=="" || status_version(s.updateCatalog.offered)=="" {return false}
     for i in 0u64..d.changed.len() {
         for j in i+1u64..d.changed.len() {if d.changed[i]==d.changed[j] {return false}}
@@ -82,13 +87,13 @@ fn rci_delta(mut term:RciSession,id:str,install:bool) -> bool needs {std.sys.Pro
 fn rci_unstage(mut term:RciSession,s:Snapshot,d:UpdateDraft) -> bool needs {std.sys.Process,std.sys.Clock} {
     let prior=d.clone()
     while prior.changed.len()>0u64 {
-        let now=rci_list(mut term) ?? return false
+        let now=rci_plan_list(mut term,s.updateCatalog) ?? return false
         if !rci_queue_matches(s.updateCatalog,now,prior) {return false}
         let id=prior.changed.remove(prior.changed.len()-1u64) ?? return false
         let p=component_for(s.updateCatalog,id) ?? return false
         if !rci_delta(mut term,id,p.installed!="") {return false}
     }
-    let final=rci_list(mut term) ?? return false
+    let final=rci_plan_list(mut term,s.updateCatalog) ?? return false
     rci_queue_matches(s.updateCatalog,final,UpdateDraft {})
 }
 // The firmware server builds a preview for this device and queue. A refused
@@ -121,7 +126,7 @@ fn rci_check_staged(mut term:RciSession,s:Snapshot,d:UpdateDraft,c:AuthControl,c
         if !same_stamp(current.stamp,s.stamp) {return .Unexpected}
     }
     term.firmwareStep="queue-final"
-    let final=rci_list(mut term) ?? return .Io
+    let final=rci_plan_list(mut term,s.updateCatalog) ?? return .Io
     if !rci_queue_matches(s.updateCatalog,final,d) {return .Unexpected}
     if cancelled(c.id,controls) {return .Cancelled}
     .None
@@ -133,7 +138,7 @@ fn rci_stage(mut term:RciSession,s:Snapshot,d:UpdateDraft,c:AuthControl,controls
         if !swap_same(d.changed,approved.changed) {return .Rejected}
     } else if c.serial==0u64 || !setup_component(s) || d.changed.len()!=1u64 || d.changed[0]!="wireguard" {return .Rejected}
     term.firmwareStep="queue"
-    let now=rci_list(mut term) ?? return .Io
+    let now=rci_plan_list(mut term,s.updateCatalog) ?? return .Io
     let staged=UpdateDraft {}
     if !rci_queue_matches(s.updateCatalog,now,staged) {return .Unexpected}
     for id in d.changed {
@@ -145,7 +150,7 @@ fn rci_stage(mut term:RciSession,s:Snapshot,d:UpdateDraft,c:AuthControl,controls
         term.firmwareStep="delta"
         let ack=rci_delta(mut term,id,p.installed=="")
         let deltaCode=term.firmwareCode
-        let current=rci_list(mut term) ?? return .Io
+        let current=rci_plan_list(mut term,s.updateCatalog) ?? return .Io
         if rci_queue_matches(s.updateCatalog,current,staged) {
             if staged.changed.len()>0u64 && !rci_unstage(mut term,s,staged) {return .Unexpected}
             term.firmwareCode=deltaCode

@@ -387,6 +387,7 @@ fn accept_profile(mut s:State,move job:ProfileJob) {
     s.profile=move job.profile;s.profileBusy=false
     if setup_screen(s) {s.work.swap=.Idle;s.work.backupPath=""}
     if s.work.intent==.Replace {
+        s.work.saveReview=.None
         s.work.swap=.Idle;s.work.backupPath=""
         s.device.plan=if s.profile.evidence.scanned && s.profile.selectedName!="" {
             replacement_draft(s.device,s.profile,s.profileJob,s.work.target)

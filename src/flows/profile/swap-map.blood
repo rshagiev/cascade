@@ -2,7 +2,7 @@ namespace cascade
 
 // The previous interface and all its private material remain on the device.
 // Only validated route arguments and policy IDs can appear in the inverse.
-struct SwapRead { oldOrder:str="",newOrder:str="",setup:SetupScan=SetupScan {}, marker:str="",
+struct SwapRead { oldOffline:bool=false, oldOrder:str="",newOrder:str="",setup:SetupScan=SetupScan {}, marker:str="",
     old:str="", fresh:str="", section:u64=0u64, policy:str="", bad:bool=false,
     stamp:[u8;32]=std.crypto.sha256("configuration"), guard:[u8;32]=std.crypto.sha256("protected"),
     oldUp:bool=false, oldSeen:bool=false, newSeen:bool=false,newUp:bool=false,

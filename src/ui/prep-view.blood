@@ -11,10 +11,11 @@ struct PrepScreen {
 // from this inspected session. The worker re-reads membership before writing.
 fn update_available(s:State) -> bool {
     if !s.updateOpen || s.preparation.open || s.flash.leaving || flash_busy(s.flash) {return false}
-    let plan=make_update_plan(s.device.snapshot,s.updateDraft)
+    let chosen=update_view(s)
+    let plan=make_update_plan(chosen,s.updateDraft)
     if !plan.valid || plan.remove.len()!=0u64 {return false}
     if s.visualPreview {return true}
-    let snap=s.device.snapshot
+    let snap=chosen
     can_manage_components(s) && s.device.authRequest>0u64 && s.flash.phase==.Ready && s.device.prep.phase==.Idle &&
         inventory_known(snap.inventory) && snap.auditConfig.known && snap.routeState==.Counted && snap.routeMappingKnown &&
         snap.updateCatalog.local==snap.version && snap.updateCatalog.offered!="" &&
@@ -24,13 +25,15 @@ fn update_available(s:State) -> bool {
 fn review_update(mut s:State,controls:std.sync.Channel<AuthControl>) {
     if s.visualPreview || !update_available(s) {return}
     if !s.updateDraft.review {s.updateDraft.review=true;return}
-    let plan=make_update_plan(s.device.snapshot,s.updateDraft)
+    let chosen=update_view(s)
+    let plan=make_update_plan(chosen,s.updateDraft)
     let control=AuthControl {id:s.device.authRequest,accept:true,apply:true,prepare:true,digest:s.device.snapshot.stamp,
         updateDraft:.Some(s.updateDraft.clone())}
     s.preparation=PrepScreen {open:true,maintenance:true,allowed:true,
-        version:s.device.snapshot.updateCatalog.offered.clone(),install:plan.install.clone()}
+        version:chosen.updateCatalog.offered.clone(),install:plan.install.clone()}
+    s.flash.refreshStamp=true
     s.updateDraft=UpdateDraft {};s.flash.details=false
-    if rci_draft(s.device.snapshot,control) is .None {
+    if rci_draft(chosen,control) is .None {
         prep_stop(mut s,"Состав обновления изменился. Проверьте роутер ещё раз.")
         return
     }

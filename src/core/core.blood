@@ -10,7 +10,7 @@ namespace cascade
 struct Snapshot { routeGuards:Vec<AddressRange>=[],unknownEndpoint:bool=false, stamp:[u8;32]=std.crypto.sha256("unknown"), proof:Proof=Proof {}, updateCatalog:Catalog=Catalog {},auditConfig:AuditConfig=AuditConfig {},auditRuntime:AuditRuntime=AuditRuntime {},inventory: Inventory = Inventory {}, routeState: RouteEvidence = .Pending, routes: u64 = 0u64, routeMappingKnown:bool = false, routeRecords:Vec<RouteRecord> = [], availability: Availability = .Pending, offer: str = "", wgCatalog: bool = false, wgComponent: bool = false, wgInterface: bool = false, vpn: u64 = 0u64, wireguard: ComponentEvidence = .Unknown, model: str = "", version: str = "", interfaces: u64 = 0u64, update: UpdateState = .Unknown }
 enum Reply { AuditDns { guide:u64,other:u64 },AuditIPv6 { defaultRoute:bool },AuditDefault { vpn:bool },Routes { scan: RouteScan }, Catalog { data: Catalog }, Version { value: str, model: str, wireguard: ComponentEvidence }, Interfaces { count: u64, vpn: u64, wg: bool, inventory: Inventory }, Components { state: UpdateState }, Failure { fault: Fault } }
 
-struct Device { prep:PrepProgress=PrepProgress {}, failedCommand: Option<ReadCommand> = .None,
+struct Device { channels:ChannelOffers=ChannelOffers {}, prep:PrepProgress=PrepProgress {}, failedCommand: Option<ReadCommand> = .None,
     plan: ChangePlan = ChangePlan {},
     port: u16 = 80u16, generation: u64 = 0u64, routerName: str = "", routerAddress: str = "", access: AccessState = .Pending,
     authRequest: u64 = 0u64, authPhase: AuthPhase = .Pending, authNote: str = "",

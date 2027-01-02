@@ -37,7 +37,12 @@ test "profile migration session with optional backup automatic rollback explicit
                 assert out.swap==.Restored && !history.available && out.swapTarget=="Wireguard1"
             } else if mode=="lost" {assert result.swap==.Attention && result.phase==.Failed}
             else if mode=="backup" {assert result.swap==.BackupError}
-            else if mode=="drift" {assert result.swap==.Drift}
+            else if mode=="drift" {
+                assert result.swap==.Stopped && result.saveReview is .Some(_) && result.backupPath=="" && !history.available
+                c.saveReview=.Some(std.crypto.sha256("stale"))
+                let stale=execute_swap(mut term,mut s,mut history,c,.Remembered,replies,controls,dir.path())
+                assert stale.swap==.Stopped && stale.saveReview is .None && stale.backupPath=="" && !history.available
+            }
             else {assert result.swap==.Restored && !history.available}
             rci_close(move term)
             std.sync.Channel.release(move replies)

@@ -131,6 +131,7 @@ fn observe_interface(mut inv: Inventory, key: str, value: str) {
         if key=="tunnel-link" {
             inv.details[i].linkKnown=value=="online" || value=="offline"
             inv.details[i].active=value=="online"
+            inv.details[i].offline=value=="offline"
             inv.details[i].link=if value=="online" {"В сети"} else if value=="offline" {"Отключён"} else {"Нет данных"}
         }
     } else if key=="state" && wg_id(inv.current) { inv.wgUp=value=="up"
@@ -171,7 +172,7 @@ test "route inventory retains only normalized destination and verified interface
     assert scan.mappingUnknown
 }
 
-struct TunnelDetail { id:str, linkKnown:bool=false, active:bool=false, label:str="", link:str="Нет данных" }
+struct TunnelDetail { offline:bool=false, id:str, linkKnown:bool=false, active:bool=false, label:str="", link:str="Нет данных" }
 fn tunnel_label(name:str) -> bool {
     if name.len()>64u64 || std.text.grapheme_count(name)>30u64 || std.text.trim(name)=="" || wg_id(name) {return false}
     for b in std.bytes.of_str(name) {

@@ -1,7 +1,7 @@
 namespace cascade
 
 enum DiscoveryRequest { Visit { name:str }, Reveal {path:str}, Scan { id: u64 }, OpenPasswords }
-enum Msg { ShowPartial, MeasureExit,RecentProfile, DomainLine {index:u64,value:str}, DomainNext {index:u64}, ExtraSetup,ExampleSetup,VisitSite, SetupChoice { mode:SetupMode }, RevealBackup, ToggleBackup, UndoProfile, FlashDetails, AuditToggle { index:u64 }, AuditRepeat, AuditApply, ToggleUpdateComponent { id:str }, ReviewUpdate, ApplyUpdate, ApplyRoutes, RefreshCatalog, FocusCatalog, CatalogQuery { change:ui.FieldChange }, CatalogFilter { filter:CatalogFilter }, CatalogSort { sort:CatalogSort }, TogglePack { index:u64 }, PickTask { intent: Intent }, PickTarget { index: u64 }, EditRoute { change: ui.FieldChange }, AddRoute, RemoveRoute { index: u64 }, ShowUpdate, Later, RepeatInspection, PreparationHelp, LoginRouter, AuthPoll { id: u64 }, OpenPasswords, Next, Back, Restart, SearchPoll { id: u64 }, AuthUser { change: ui.FieldChange }, AuthPasswordPreview { change: ui.FieldChange }, BrowseProfile, ProfileUp, ProfileHome, ProfileDownloads, ProfileDesktop, ProfileDocuments, ProfileHistoryBack, ProfileHistoryForward, ProfileSortName, ProfileSortDate, CloseProfileBrowser, ChooseProfile { index: u64 } }
+enum Msg { PickUpdateChannel {name:str}, ShowPartial, MeasureExit,RecentProfile, DomainLine {index:u64,value:str}, DomainNext {index:u64}, ExtraSetup,ExampleSetup,VisitSite, SetupChoice { mode:SetupMode }, RevealBackup, ToggleBackup, UndoProfile, FlashDetails, AuditToggle { index:u64 }, AuditRepeat, AuditApply, ToggleUpdateComponent { id:str }, ReviewUpdate, ApplyUpdate, ApplyRoutes, RefreshCatalog, FocusCatalog, CatalogQuery { change:ui.FieldChange }, CatalogFilter { filter:CatalogFilter }, CatalogSort { sort:CatalogSort }, TogglePack { index:u64 }, PickTask { intent: Intent }, PickTarget { index: u64 }, EditRoute { change: ui.FieldChange }, AddRoute, RemoveRoute { index: u64 }, ShowUpdate, Later, RepeatInspection, PreparationHelp, LoginRouter, AuthPoll { id: u64 }, OpenPasswords, Next, Back, Restart, SearchPoll { id: u64 }, AuthUser { change: ui.FieldChange }, AuthPasswordPreview { change: ui.FieldChange }, BrowseProfile, ProfileUp, ProfileHome, ProfileDownloads, ProfileDesktop, ProfileDocuments, ProfileHistoryBack, ProfileHistoryForward, ProfileSortName, ProfileSortDate, CloseProfileBrowser, ChooseProfile { index: u64 } }
 @derive(Copy, Eq) enum Stage { Choice, Target, Routes, Optimize, Welcome, Searching, NotFound, Router, Connection, Review, Done }
 struct State { pulseStart:u64=0u64,pulse:f32=0.0,recovery:Recovery=Recovery {}, meterSerial:u64=0u64, incoming:str="", demo:DemoRouter=DemoRouter {},routeReview:RouteReview=RouteReview {},preparation:PrepScreen=PrepScreen {}, first:FirstUI=FirstUI {}, earth:WelcomeMotion=WelcomeMotion {}, flight:KeyFlight=KeyFlight {},menu:MenuCamera=MenuCamera {}, swapSerial:u64=0u64, profileSolid:ui.ImageId=ui.ImageId.none(),profileKey:ui.ImageId=ui.ImageId.none(),profileLock:ui.ImageId=ui.ImageId.none(),flash:FlashUI=FlashUI {}, routerMotion:RouterMotion=RouterMotion {}, auditUi:AuditUI=AuditUI {},auditSerial:u64=0u64,auditPending:bool=false,auditStep:u8=0u8,catalogRefreshBusy:bool = false,catalogRefreshRequested:bool = false,catalogRefreshNotice:str = "",catalogRefreshAngle:f32 = 0.0,etchLong:ui.ImageId = ui.ImageId.none(),etchShort:ui.ImageId = ui.ImageId.none(),etchVertical:ui.ImageId = ui.ImageId.none(),etchRed:ui.ImageId = ui.ImageId.none(),etchSearch:ui.ImageId = ui.ImageId.none(),routeCatalog: RouteCatalog = RouteCatalog {}, globe:ui.ImageId = ui.ImageId.none(), globeOwner:bool = false, globeClean:bool = false, visualPreview: bool = false, work: Work = Work {}, updateOpen: bool = false, updateDraft:UpdateDraft=UpdateDraft {}, preparationHelp: bool = false, focusedControl: ui.Id = ui.Id.none(), device: Device = Device {}, authSecret: std.bytes.Bytes = std.bytes.Bytes.new(), authUser: ui.TextField = ui.TextField {}, authMask: ui.TextField = ui.TextField {}, diagnosticStep: u8 = 0u8, profileJob: u64 = 0u64, profileBusy: bool = false, profile: ProfilePicker = ProfilePicker {}, stage: Stage = .Welcome, image: ui.ImageId = ui.ImageId.none(), discovery: ui.ImageId = ui.ImageId.none(), discoveryChoice:ui.ImageId = ui.ImageId.none(), discoveryOutline: ui.ImageId = ui.ImageId.none(), choiceGrain: ui.ImageId = ui.ImageId.none(), choiceGrainMiddle: ui.ImageId = ui.ImageId.none(), choiceGrainBottom: ui.ImageId = ui.ImageId.none() }
 
@@ -47,7 +47,7 @@ fn can_login(s: State) -> bool {
 
 fn can_offer(s: State) -> bool {
     s.stage == .Router && inspected(s.device) && s.device.snapshot.update == .Idle &&
-        s.device.snapshot.availability == .Available && s.device.snapshot.offer != ""
+        firmware_notice(s).version!=""
 }
 
 fn can_continue(s: State) -> bool {
@@ -251,11 +251,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.row("notice-slot", ui.Box { align: .Center, justify: .Center }) { mut v =>
                 if (replacement || setup_screen(s)) && s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {v.on_click(.RevealBackup)}
-                v.text("notice", if s.recovery.note!="" {s.recovery.note.clone()} else if loginVisible {if s.visualPreview {"Предпросмотр · без сети"} else {"Вход на роутер"}} else if route_review(s) || s.stage==.Routes && !first {if s.visualPreview {"Предпросмотр · без сети"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if swap_busy(s.work.swap) {route_message(s)} else if route_retry(s) {"Нужна проверка"} else {"Добавление маршрутов"}} else if prep_needed(s) {"Для AmneziaWG нужна ОС 5.2+"} else if s.preparation.open && !s.visualPreview {if flash_busy(s.flash) {"Не отключайте питание"} else {"Обновление роутера"}} else if first_router(s) {first_router_notice(s)} else if first {first_notice(s)} else if replacement {if s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {"Показать копию в Finder ↗"} else if s.visualPreview {"Предпросмотр · без записи на роутер"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if s.work.swap==.Undoing {"Возврат настроек"} else if s.work.swap==.Attention {"Связь требует проверки"} else if !s.work.backup {"Без копии на диске"} else {"Копия привязок на диске"}} else if s.stage==.Connection && !s.profile.opened {if std.os.macos() {"⌘ O  ·  Выбрать файл"} else {"Ctrl + O  ·  Выбрать файл"}} else if s.updateOpen {if s.visualPreview {"Демонстрация · без записи на роутер"} else if s.updateDraft.review {"Роутер перезапустится"} else {"Настройки не изменены"}} else if s.stage==.Optimize && !s.visualPreview {if s.auditUi.applying {"Проверяем на роутере"} else if s.auditUi.done {"Текущая конфигурация"} else if s.auditUi.selected.len()>0u64 {"Изменения до перезагрузки"} else {"Только чтение"}} else {"Прототип · настройки не изменяются"}, small)
+                v.text("notice", if reviewing_save(s) {"Есть несохранённые изменения."} else if s.recovery.note!="" {s.recovery.note.clone()} else if loginVisible {if s.visualPreview {"Предпросмотр · без сети"} else {"Вход на роутер"}} else if route_review(s) || s.stage==.Routes && !first {if s.visualPreview {"Предпросмотр · без сети"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if swap_busy(s.work.swap) {route_message(s)} else if route_retry(s) {"Нужна проверка"} else {"Добавление маршрутов"}} else if prep_needed(s) {"Для AmneziaWG нужна ОС 5.2+"} else if s.preparation.open && !s.visualPreview {if flash_busy(s.flash) {"Не отключайте питание"} else {"Обновление роутера"}} else if first_router(s) {first_router_notice(s)} else if first {first_notice(s)} else if replacement {if s.work.backupPath!="" && !swap_busy(s.work.swap) && std.os.macos() {"Показать копию в Finder ↗"} else if s.visualPreview {"Предпросмотр · без записи на роутер"} else if s.work.swap==.Applied {"Сохранено на роутере"} else if s.work.swap==.Undoing {"Возврат настроек"} else if s.work.swap==.Attention {"Связь требует проверки"} else if !s.work.backup {"Без копии на диске"} else {"Копия привязок на диске"}} else if s.stage==.Connection && !s.profile.opened {if std.os.macos() {"⌘ O  ·  Выбрать файл"} else {"Ctrl + O  ·  Выбрать файл"}} else if s.updateOpen {if s.visualPreview {"Демонстрация · без записи на роутер"} else if s.updateDraft.review {"Роутер перезапустится"} else {"Настройки не изменены"}} else if s.stage==.Optimize && !s.visualPreview {if s.auditUi.applying {"Проверяем на роутере"} else if s.auditUi.done {"Текущая конфигурация"} else if s.auditUi.selected.len()>0u64 {"Изменения до перезагрузки"} else {"Только чтение"}} else {"Прототип · настройки не изменяются"}, small)
             }
             v.row("action", ui.Box { w: .Fixed(208.0), h: .Fixed(48.0), style: if offer || savedRoutes {secondary} else if flying {planetAction} else if s.recovery.blocked {if canNext {primary} else {secondary}} else if menu || s.flight.active || loginVisible {actionFade} else if canNext { if s.stage==.Optimize {auditPrimary} else {primary} } else { secondary }, align: .Center, justify: .Center }) { mut v =>
                 if offer {v.on_click(.MeasureExit)} else if canNext { v.on_click(if s.recovery.blocked {.RepeatInspection} else if pickFile {.BrowseProfile} else if s.stage==.Optimize {.AuditApply} else if prep_retry(s) || route_retry(s) {.RepeatInspection} else if s.updateOpen {if s.updateDraft.review {.ApplyUpdate} else {.ReviewUpdate}} else if s.stage==.Routes && s.work.intent==.AddRoutes && !s.visualPreview {.ApplyRoutes} else if s.stage == .Done { .Restart } else { .Next }) }
-                v.text("label", if offer {"Проверить VPN  →"} else if s.recovery.blocked {if s.recovery.waiting {"Проверяем…"} else {"Проверить ещё раз"}} else if pickFile {if s.demo.active {"Взять пример.conf"} else {"Выбрать файл  →"}} else if s.stage==.Connection && s.work.intent==.Replace && !s.profileBusy {if s.work.swap==.Undoing {"Откат…"} else if replacing(s) {"Заменяем…"} else if applied {"Далее  →"} else {"Заменить профиль"}} else if s.stage==.Connection && s.profileBusy {"Проверяем…"} else {action}, if offer || savedRoutes {secondaryText} else if canNext || (s.flight.active && !flying) { primaryText } else { small })
+                v.text("label", if offer {"Проверить VPN  →"} else if s.recovery.blocked {if s.recovery.waiting {"Проверяем…"} else {"Проверить ещё раз"}} else if pickFile {if s.demo.active {"Взять пример.conf"} else {"Выбрать файл  →"}} else if s.stage==.Connection && s.work.intent==.Replace && !s.profileBusy {if s.work.swap==.Undoing {"Откат…"} else if replacing(s) {"Заменяем…"} else if applied {"Далее  →"} else if reviewing_save(s) {"Сохранить всё"} else {"Заменить профиль"}} else if s.stage==.Connection && s.profileBusy {"Проверяем…"} else {action}, if offer || savedRoutes {secondaryText} else if canNext || (s.flight.active && !flying) { primaryText } else { small })
             }
         }
         }
@@ -359,6 +359,7 @@ fn preview_reduce(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cm
         .AddRoute => if s.stage == .Routes { add_destination(mut s.work) }
         .RemoveRoute { index } => if s.stage == .Routes && index < s.work.destinations.len() { let _ = s.work.destinations.remove(index) ?? "" }
         .Back => { if route_review(s) {if !route_retry(s) {route_leave(mut s)};return move cmds};if s.preparation.open {flash_close(mut s);return move cmds};if setup_screen(s) && s.first.exceptions && !s.profile.opened {s.first.exceptions=false;return move cmds};return_home(mut s);if s.work.swap==.Applied {return move cmds};if s.work.swap==.Attention {if s.work.reconnect is .None {s.work=Work {}};s.stage=.Router;s.diagnosticStep=3u8;return move cmds};if s.stage==.Optimize && s.auditUi.applying {return move cmds}; if reverse_planet(mut s) {return move cmds}; if s.stage==.Connection && (profile_back(mut s) || reverse_key(mut s)) {return move cmds}; if s.updateOpen { flash_back(mut s) } else { s.stage = previous(s) } }
+        .PickUpdateChannel {name} => pick_update_channel(mut s,name)
         .FlashDetails => if s.updateOpen && !s.flash.leaving && s.flash.phase==.Ready {s.flash.details=!s.flash.details}
         .ShowUpdate => if !present_prep(mut s) {updater_open(mut s)}
         .ToggleUpdateComponent { id } => if can_add_component(s,id) {toggle_update_component(mut s,id)}
@@ -500,6 +501,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
         .EditRoute { change } => if s.stage == .Routes || setup_screen(s) { let _ = s.work.input.apply_change(change); s.work.error = "" }
         .AddRoute => if s.stage == .Routes { add_destination(mut s.work) }
         .RemoveRoute { index } => if s.stage == .Routes && index < s.work.destinations.len() { let _ = s.work.destinations.remove(index) ?? "" }
+        .PickUpdateChannel {name} => pick_update_channel(mut s,name)
         .FlashDetails => if s.updateOpen && !s.flash.leaving && s.flash.phase==.Ready {s.flash.details=!s.flash.details}
         .ShowUpdate => if !present_prep(mut s) {updater_open(mut s)}
         .ToggleUpdateComponent { id } => if can_add_component(s,id) {toggle_update_component(mut s,id)}
@@ -630,6 +632,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
             loop {
                 match authresults.try_recv() {
                     .Ok(result) => if result.id == id {
+                        if result.channels.id!=0u64 {
+                            if result.channels.id==id && result.channels.version==s.device.snapshot.version &&
+                                result.channels.local==s.device.snapshot.updateCatalog.channel {
+                                s.device.channels=result.channels.clone()
+                            }
+                            continue
+                        }
                         if result.meter>0u64 {
                             if meter_screen(s) && result.meter==s.meterSerial && s.first.sample.phase==.Checking {
                                 accept_meter_point(mut s,result.sample)
@@ -643,7 +652,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, requests: std.sync.C
                             if pending && result.phase==.Verified && (s.work.swap==.Drift || route_retry(s) && !swap_busy(s.work.swap)) {
                                 query_work(mut s,authcontrols)
                             }
-                            if result.note!="" && result.swap==.Stopped {s.recovery.note=result.note.clone()}
+                            if !reviewing_save(s) && result.note!="" && result.swap==.Stopped {s.recovery.note=result.note.clone()}
                             continue
                         }
                         if prep_busy(s.device.prep.phase) && (result.prep.phase!=.Idle || result.phase==.Failed) {
@@ -892,7 +901,11 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                     state.routerMotion.start=now;state.routerMotion.generation=state.device.generation
                     state.routerMotion.verified=now-3000000000u64;state.routerMotion.found=now-6000000000u64
                     if args[0]=="--preview-welcome" {state.stage=.Welcome}
-                    if args[0]=="--preview-update" {updater_open(mut state);state.flash.approach=true}
+                    if args[0]=="--preview-update" {
+                        demo_update_channels(mut state)
+                        updater_open(mut state)
+                        state.flash.approach=true
+                    }
                 }
             }
             }
@@ -928,7 +941,8 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                     scene.invalidate()
                 }
                 if state.updateOpen {
-                    flash_host(mut state.flash,state.device.snapshot,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
+                    let targetRelease=flash_release(state)
+                    flash_host(mut state.flash,state.device.snapshot.version,targetRelease,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
                     prep_clock(mut state,frameNow)
                     flash_arrive(mut state)
                     scene.invalidate()
@@ -1075,7 +1089,8 @@ pub fn launch(demo:bool,candidate:bool=false) -> u8 needs {FrameCodec,Documents,
                     scene.invalidate()
                 }
                 if state.updateOpen {
-                    flash_host(mut state.flash,state.device.snapshot,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
+                    let targetRelease=flash_release(state)
+                    flash_host(mut state.flash,state.device.snapshot.version,targetRelease,state.visualPreview,frameNow,flashRoot,strips,mut frames,mut sh)
                     prep_clock(mut state,frameNow)
                     flash_arrive(mut state)
                     scene.invalidate()
@@ -1214,4 +1229,21 @@ test "back and forward preserve authenticated router session" {
     std.sync.Channel.release(move authjobs)
     std.sync.Channel.release(move authresults)
     std.sync.Channel.release(move authcontrols)
+}
+
+fn demo_update_channels(mut s:State) {
+    s.device.authRequest=1u64
+    s.device.snapshot.version="5.02.C.2.0-1"
+    let c=s.device.snapshot.updateCatalog.clone()
+    c.channel="stable";c.localChannel="stable"
+    c.local=s.device.snapshot.version.clone();c.offered=c.local.clone()
+    assess_catalog(mut s.device.snapshot,c)
+    let o=channel_scan(s.device.authRequest,s.device.snapshot).offers
+    for name in o.names {
+        let alt=c.clone()
+        alt.channel=name.clone();alt.offered="5.02.C.3.0-0"
+        o.values.push(alt.offered.clone())
+        o.catalogs.push(move alt)
+    }
+    s.device.channels=move o
 }

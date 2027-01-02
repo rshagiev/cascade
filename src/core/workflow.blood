@@ -1,7 +1,7 @@
 namespace cascade
 
 @derive(Copy, Eq) enum Intent { Initial, AddRoutes, Optimize, Replace }
-struct Work { swapNote:str="",memory:RouteMemory=RouteMemory {}, conflicts:Vec<u64>=[],partialOnly:bool=false, reconnect:Option<SetupReconnect>=.None, mode:SetupMode=.Services, backupPath:str="",backup:bool=true,swap:SwapState=.Idle,
+struct Work { saveReview:Option<[u8;32]>=.None, swapNote:str="",memory:RouteMemory=RouteMemory {}, conflicts:Vec<u64>=[],partialOnly:bool=false, reconnect:Option<SetupReconnect>=.None, mode:SetupMode=.Services, backupPath:str="",backup:bool=true,swap:SwapState=.Idle,
     previewReplacement:u64=0u64, replacementStart:u64=0u64, profilePercent:u64=0u64,keyStamp:u64=0u64,turnStart:u64=0u64,keyDepth:f32=0.0, keyTurn:u64=0u64,
     intent: Intent = .Initial, target: str = "", input: ui.TextField = ui.TextField {},
     destinations: Vec<str> = [], error: str = "",

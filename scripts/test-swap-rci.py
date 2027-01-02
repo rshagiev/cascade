@@ -1,8 +1,9 @@
 """Loopback replacement with synthetic secrets. Never send a user's profile."""
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json, tempfile, subprocess, threading, shutil, ipaddress
+import sys, json, tempfile, subprocess, threading, shutil, ipaddress
 
+OFFLINE="--offline" in sys.argv
 ROOT=Path(__file__).resolve().parents[1]
 OLD,NEW='Wireguard1','Wireguard0'
 DNS=['8.8.8.8','8.8.4.4','1.1.1.1','1.0.0.1','9.9.9.9']
@@ -41,7 +42,7 @@ WORKER=r'''
 namespace cascade
 test "replacement from picker to RCI saved state and undo" {
     provide {std.sys.Host} {
-        for scenario in 0u64..3u64 {
+        for scenario in 0u64..@COUNT@u64 {
             let home=std.test.TempDir.new()?
             defer home.close_quiet()
             let controls=std.sync.Channel.new<AuthControl>(4u64)
@@ -70,6 +71,15 @@ test "replacement from picker to RCI saved state and undo" {
             let h=SwapHistory {}
             let snap=s.device.snapshot.clone()
             let result=execute_swap(mut term,mut snap,mut h,c,.Remembered,replies,controls,home.path())
+            if @OFFLINE@ {
+                assert result.swap==.Stopped && result.saveReview is .Some(_) && result.backupPath==""
+                accept_swap(mut s,result)
+                assert reviewing_save(s) && live_replace_ready(s)
+                start_swap(mut s,false,controls)
+                let approved=match controls.try_recv() {.Ok(value)=>move value,_=>AuthControl {id:0u64,accept:false}}
+                assert approved.saveReview is .Some(_) && !reviewing_save(s)
+                result=execute_swap(mut term,mut snap,mut h,approved,.Remembered,replies,controls,home.path())
+            }
             loop {
                 let update=match replies.try_recv() {.Ok(value)=>move value,_=>break}
                 accept_swap(mut s,update)
@@ -82,7 +92,13 @@ test "replacement from picker to RCI saved state and undo" {
                 assert std.text.contains(log,"stage=create") && std.text.contains(log,"code=12345") && std.text.contains(log,"outcome=unchanged")
                 accept_swap(mut s,result)
                 assert std.text.contains(swap_message(s),"Без изменений")
-            } else if scenario==1u64 {
+            } else if @OFFLINE@ && scenario==1u64 {
+                assert std.text.contains(log,"stage=probe") && std.text.contains(log,"outcome=restored")
+                assert result.swap==.Restored && !h.available
+            } else if @OFFLINE@ && scenario==2u64 {
+                assert std.text.contains(log,"stage=remove-routes") && std.text.contains(log,"outcome=restored")
+                assert result.swap==.Restored && !h.available
+            } else if scenario==1u64 || @OFFLINE@ && scenario==3u64 {
                 assert std.text.contains(log,"stage=verify") && std.text.contains(log,"outcome=restored")
                 assert result.swap==.Restored && !h.available
                 assert result.swapTarget=="Wireguard1"
@@ -117,6 +133,10 @@ class Router:
         self.saves=0
         self.saved=self.config()
         self.start=self.saved.copy()
+        if OFFLINE:
+            self.saved=[r for r in self.saved if not r.startswith('known host ')]
+        self.initial_saved=self.saved.copy()
+        self.proved=False
     def config(self):
         rows=['! $$$ Model: Giga','! $$$ Version: 5.2','interface GigabitEthernet1','    rename ISP','    ip global 32767','    ip no name-servers','    up','interface Bridge0','    up','interface Bridge2','    up','ip nat Bridge0','ip nat Bridge2']
         for target in [OLD,NEW]:
@@ -131,10 +151,12 @@ class Router:
         rows+=['    dns-proxy route object-group Example ISP auto','ip hotspot','    policy Bridge2 Policy0']
         for t in [OLD,NEW]:
             rows+=[f'ip route {r} {t}'+(' auto' if r!=self.items[-1] else '') for r in self.items if r in self.routes[t]]
+        if OFFLINE:rows+=['known host Example 02:00:00:00:00:01']
         return rows+['!']
     def write(self,line):
         w=line.split()
         if line.startswith(('ip route ','no ip route ')):
+            assert self.proved
             add=w[0]=='ip'
             if w[-1]=='auto':w=w[:-1]
             item=' '.join(w[2 if add else 3:-1])
@@ -142,6 +164,11 @@ class Router:
             if add:self.routes[w[-1]].add(item)
             else:
                 assert item in self.routes[OLD if w[-1]==NEW else NEW]
+                if OFFLINE and w[-1]==OLD and not self.saves:
+                    # Same negative reply for a partial batch and a fully applied one.
+                    if self.creates!=3 or item!=self.items[17]:
+                        self.routes[OLD].remove(item)
+                    return {'status':[{'status':'error','code':268239279,'message':'file exists'}]}
                 self.routes[w[-1]].remove(item)
         elif line.startswith('interface '):
             t=w[1]; arg=' '.join(w[2:])
@@ -178,6 +205,7 @@ class Router:
             assert not self.new and self.config()==self.start
             assert set(data)=={'name','description','up'} and data['name']==NEW and data['up'] is False
             assert data['description'].startswith('Cascade-')
+            self.proved=False
             self.creates+=1
             if self.creates==1:
                 return {'status':[{'status':'error','code':12345,'message':'sensitive text must never be logged'}]}
@@ -188,11 +216,16 @@ class Router:
         if path=='/ci/startup-config.txt':return ('\r\n'.join(self.saved)+'\r\n').encode()
         if path=='/rci/tools/ping':
             assert self.up[data['source']]
+            if OFFLINE and not self.saves:assert data['source']==NEW
             return dict(message=['84 bytes from one.one.one.one (1.1.1.1): time=8 ms','1 packets transmitted, 1 packets received, 0% packet loss,'])
         cmd=path.removeprefix('/rci/show/')
         if cmd=='version':return dict(title='5.02.C.3.0-0',model='Giga',ndw=dict(components='base,wireguard'))
         if cmd=='components/status':return dict(update=dict(state='idle'))
-        if cmd=='running-config':return dict(message=self.config())
+        if cmd=='running-config':
+            if OFFLINE and not self.new and not self.saves and self.creates in (2,3,4):
+                assert self.config()==self.start and self.saved==self.initial_saved
+                if self.creates==4:self.verified=True
+            return dict(message=self.config())
         if cmd=='ip/name-server':return dict(server=[dict(address=x) for x in DNS])
         if cmd=='ipv6/route':return dict(route6=[dict(destination='fd12:3456::/64',interface='Home',gateway='::',flags='U',rejecting=False,proto='kernel',floating=False,static=False)])
         if cmd in ['ip/route','ip/policy']:
@@ -202,6 +235,7 @@ class Router:
             for dst,bridge in [('172.16.0.0/24','Bridge0'),('172.16.2.0/24','Bridge2'),('192.0.2.0/24','ISP')]:
                 table.append(dict(destination=dst,interface=bridge,gateway='0.0.0.0',flags='U',metric=10))
             for t in (OLD,NEW):
+                if OFFLINE and t==OLD and not self.saves:continue
                 for item in self.routes[t]:
                     dst=str(ipaddress.ip_network(item.replace(' ','/')))
                     table.append(dict(destination=dst,interface=t,gateway='0.0.0.0',flags='U',metric=10))
@@ -214,6 +248,12 @@ class Router:
             return dict(Policy0=dict(route4=dict(route=table),route6=self.read("/rci/show/ipv6/route",None))) if policy else table
         if cmd.startswith('interface'):
             wg={t:dict(id=t,type='Wireguard',state='up' if self.up[t] else 'down',connected=self.up[t],wireguard=dict(peer=[dict(online=True,rxbytes=100,txbytes=100,**{'last-handshake':1})])) for t in self.up if t==OLD or self.new}
+            if OFFLINE and not self.saves:
+                wg[OLD]['connected']=False
+                wg[OLD]['wireguard']['peer'][0].update(online=False,rxbytes=0)
+            if OFFLINE and self.creates==2 and NEW in wg:
+                wg[NEW]['wireguard']['peer'][0].update(online=False,rxbytes=0)
+            elif cmd=='interface/'+NEW:self.proved=True
             return wg if cmd=='interface' else wg[cmd.split('/')[-1]]
         raise AssertionError('unexpected read')
 
@@ -240,11 +280,11 @@ def main():
         p=src/'bootstrap-web.blood';s=p.read_text();assert s.count('::${t.address}:$port')==1
         p.write_text(s.replace('::${t.address}:$port',f'::127.0.0.1:{server.server_port}'))
         profile=temp/'sample.conf';profile.write_text(PROFILE)
-        (src/'swap-loop.blood').write_text(WORKER.replace('@PROFILE@',profile.as_posix()))
+        (src/'swap-loop.blood').write_text(WORKER.replace('@COUNT@','5' if OFFLINE else '3').replace('@PROFILE@',profile.as_posix()).replace('@OFFLINE@',str(OFFLINE).lower()))
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
             subprocess.run([str(Path.home()/'.blood/bin/blood'),'--db',str(temp/'db'),'test','swap-loop.blood','--timeout','180'],cwd=src,check=True,timeout=420)
-            assert server.router.creates==3 and server.router.verified and server.router.saves==2 and server.router.start==server.router.saved
-            print('581 routes, 5 DNS, local IPv6, ordered policy, automatic recovery, saved replacement and saved undo OK')
+            assert server.router.creates==(5 if OFFLINE else 3) and server.router.verified and server.router.saves==2 and server.router.start==server.router.saved
+            print('offline' if OFFLINE else 'online','581 routes, 5 DNS, local IPv6, ordered policy, automatic recovery, saved replacement and saved undo OK')
         finally:server.shutdown();thread.join()
 if __name__=='__main__':main()

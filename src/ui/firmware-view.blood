@@ -1,6 +1,7 @@
 namespace cascade
 
 fn flash_title(s:State) -> str {
+    if external_notice(s) {return "Обновление KeeneticOS"}
     if flash_finishing(s.flash) {return "Обновление KeeneticOS"}
     if s.preparation.open && s.flash.phase==.Ready {
         if s.preparation.stopped {return if std.text.starts_with(s.preparation.reason,"ОС установлена.") {"Проверка связи"} else {"Обновление прервано"}}
@@ -11,6 +12,9 @@ fn flash_title(s:State) -> str {
     if s.flash.phase==.Complete {"Роутер обновлён"} else if flash_busy(s.flash) {"Обновление KeeneticOS"} else if s.updateDraft.review {"План обновления"} else if s.device.snapshot.availability==.Current {"Компоненты KeeneticOS"} else {"Обновить KeeneticOS"}
 }
 fn flash_description(s:State) -> str {
+    if external_notice(s) {
+        return "Версия ${display_release(s.updateDraft.release)} · канал ${channel_title(s.updateDraft.channel)}"
+    }
     if flash_finishing(s.flash) {return "Завершаем обновление."}
     if s.preparation.open && s.flash.phase==.Ready {return if s.preparation.maintenance {"Проверьте состояние роутера."} else {"AmneziaWG 3.1 · рекомендуем ОС 5.2 или новее."}}
     if s.preparation.open && s.flash.phase==.Complete {return "Версия и связь проверены."}
@@ -56,11 +60,11 @@ fn flash_status(phase:UpdatePhase) -> u64 {
 }
 fn can_add_component(s:State,id:str) -> bool {
     if s.visualPreview || !s.updateOpen || s.preparation.open || s.updateDraft.review || s.flash.phase!=.Ready || s.flash.leaving {return false}
-    let part=component_for(s.device.snapshot.updateCatalog,id) ?? return false
-    part.installed=="" && !part.locked && update_lock(s.device.snapshot,id)==""
+    let part=component_for(update_view(s).updateCatalog,id) ?? return false
+    part.installed=="" && !part.locked && update_lock(update_view(s),id)==""
 }
 fn flash_component(s:State,id:str) -> str {
-    let part=component_for(s.device.snapshot.updateCatalog,id) ?? return "Нет данных"
+    let part=component_for(update_view(s).updateCatalog,id) ?? return "Нет данных"
     if draft_changed(s.updateDraft,id) && part.installed=="" {"Добавить"}
     else if part.installed!="" {"Сохранить"} else {"Не устанавливать"}
 }
@@ -74,6 +78,12 @@ fn flash_summary(s:State,i:u64) -> str {
     ""
 }
 fn flash_note(s:State) -> str {
+    if external_notice(s) {
+        let local=channel_title(s.device.snapshot.updateCatalog.channel)
+        let remote=channel_title(s.updateDraft.channel)
+        let kind=if s.updateDraft.channel=="draft" {"Тестовая сборка."} else if s.updateDraft.channel=="preview" {"Предварительная версия."} else {"Основной канал."}
+        return "$local → $remote. $kind После установки роутер перезапустится."
+    }
     if flash_finishing(s.flash) {return "Проверки пройдены. Завершаем обновление."}
     if s.preparation.open && s.flash.phase==.Ready {
         if !s.preparation.allowed {return if !s.preparation.stopped && !s.visualPreview {"${s.preparation.reason} После ручного обновления войдите снова."} else {s.preparation.reason.clone()}}
@@ -127,9 +137,31 @@ fn draw_updater(s:State,mut v:ui.View<Msg>) {
         }
         v.rect("gap",ui.Box {w:.Fixed(16.0)})
         v.col("components",ui.Box {style:exitFade,w:.Fixed(w),h:.Fill}) {mut v=>
+            if ready && !s.preparation.open && !s.updateDraft.review && !s.first.component && s.device.channels.names.len()>0u64 {
+                let selected=if s.updateDraft.channel!="" {s.updateDraft.channel.clone()} else {s.device.snapshot.updateCatalog.channel.clone()}
+                let draftVisible=show_draft_channel(s)
+                let tabWidth=if draftVisible {(w-10.0)/3.0} else {(w-5.0)/2.0}
+                v.row("channels",ui.Box {h:.Fixed(40.0),align:.Center,gap:5.0}) {mut v=>
+                    for name in ["stable","preview","draft"] {
+                        if name=="draft" && !draftVisible {continue}
+                        let current=name==selected
+                        let available=name==s.device.snapshot.updateCatalog.channel
+                        for cat in s.device.channels.catalogs {
+                            if cat.channel==name && newer_firmware(s.device.snapshot.version,cat.offered) && update_catalog_complete(cat) {available=true}
+                        }
+                        let tab=v.style(ui.Style {bg:.Some(ui.Color.srgb(44u8,20u8,24u8,1.0)),radius:4.0})
+                        v.row(name,ui.Box {w:.Fixed(tabWidth),h:.Fixed(30.0),align:.Center,justify:.Center,style:if current {tab} else if available {hint} else {idle}}) {mut v=>
+                            if available && !current {v.on_click(.PickUpdateChannel {name:name.clone()});v.describe_click_label(channel_title(name))}
+                            let text=channel_title(name)
+                            v.text("name",if current {"✓ $text"} else {text.clone()},if current {accent} else if available {normal} else {faint})
+                        }
+                    }
+                }
+            } else {
             v.row("header",ui.Box {h:.Fixed(40.0),align:.Center}) {mut v=>
                 v.text("caption",if !ready {"УСТАНОВКА"} else if s.preparation.maintenance {"ОБНОВЛЕНИЕ"} else if s.preparation.open {"ОБНОВЛЕНИЕ ДЛЯ VPN"} else if s.updateDraft.review {"ПЛАН ИЗМЕНЕНИЙ"} else if more {"СОСТАВ ОБНОВЛЕНИЯ"} else {"ПОДГОТОВКА К ОБНОВЛЕНИЮ"},normal)
                 if !ready {v.space();v.text("version",if s.preparation.open {display_release(s.preparation.version)} else if s.first.component {"WIREGUARD"} else {"KEENETICOS ${display_release(s.device.snapshot.offer)}"},faint)}
+            }
             }
             v.rect("line",ui.Box {h:.Fixed(1.0),style:divider})
             let labels=if s.first.component {["Резервная копия","Проверка копии","Установка компонентов","Перезагрузка","Проверка компонентов"]} else if !ready {["Резервная копия","Проверка копии","Запись прошивки","Перезагрузка","Проверка связи и ОС"]} else if s.preparation.open {["Версия ОС","Резервная копия","Компоненты","Для VPN",""]} else if more {["WireGuard","DNS-over-HTTPS","DNS-over-TLS","",""]} else {["Резервная копия","Подключение VPN","Защищённый DNS","",""]}
@@ -236,4 +268,29 @@ test "reverse orbit keeps the offered release on Back and accepts only preview s
     s.device.snapshot.offer="5.4"
     flash_arrive(mut s)
     assert s.device.snapshot.version=="5.3"
+}
+
+fn show_draft_channel(s:State) -> bool {
+    let c=s.device.snapshot.updateCatalog
+    // Keep the installed channel accessible so the user can undo a selection.
+    if c.channel=="draft" {return true}
+    let preview=if c.channel=="preview" {c.offered.clone()} else {""}
+    let draft=""
+    for cat in s.device.channels.catalogs {
+        if !update_catalog_complete(cat) {continue}
+        if cat.channel=="preview" {preview=cat.offered.clone()}
+        if cat.channel=="draft" {draft=cat.offered.clone()}
+    }
+    newer_firmware(s.device.snapshot.version,draft) && (preview=="" || newer_firmware(preview,draft))
+}
+
+test "Draft tab only adds a distinct newer update" {
+    let s=State {device:preview_device(),stage:.Router}
+    s.device.snapshot.updateCatalog=Catalog {parts:[UpdateComponent {id:"base",version:"1",installed:"1",queued:true,queuedKnown:true}]}
+    demo_update_channels(mut s)
+    assert s.device.channels.catalogs.len()==2u64 && !show_draft_channel(s)
+    s.device.channels.catalogs[0].offered="5.02.C.4.0-0"
+    assert !show_draft_channel(s)
+    s.device.channels.catalogs[1].offered="5.02.C.5.0-0"
+    assert show_draft_channel(s)
 }

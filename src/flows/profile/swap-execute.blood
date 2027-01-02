@@ -115,9 +115,12 @@ fn swap_undo(mut term:RciSession,mut trace:SwapTrace,b:SwapRead,base:Snapshot,mu
     }
     fault=swap_restore_routes(mut term,add,c,controls)
     if fault!=.None {return fault}
-    // Never cut the replacement out from under a user until the old path works.
-    fault=swap_probe(mut term,b.old,c,controls)
-    if fault!=.None {return fault}
+    // A failed installation can restore an offline baseline. Explicit undo
+    // must still prove the old path before withdrawing the working one.
+    if !b.oldOffline || c.undo {
+        fault=swap_probe(mut term,b.old,c,controls)
+        if fault!=.None {return fault}
+    }
     let restored=SwapRead {old:b.old.clone(),fresh:b.fresh.clone()}
     fault=swap_read(mut term,mut restored,false,c,controls)
     if fault!=.None {return fault}
@@ -150,8 +153,10 @@ fn swap_undo(mut term:RciSession,mut trace:SwapTrace,b:SwapRead,base:Snapshot,mu
     fault=refresh_audit(mut term,mut s,c.id,controls)
     if fault!=.None {return fault}
     if !same_stamp(s.stamp,n.stamp) || !swap_runtime(base,s) {return .Rejected}
-    fault=swap_policy(mut term,b,b.old,c,controls)
-    if fault!=.None {return fault}
+    if !b.oldOffline || c.undo {
+        fault=swap_policy(mut term,b,b.old,c,controls)
+        if fault!=.None {return fault}
+    }
     if c.undo {return swap_save(mut term,n,c,controls)}
     .None
 }
@@ -203,6 +208,20 @@ fn swap_forward(mut term:RciSession,mut trace:SwapTrace,b:SwapRead,base:Snapshot
             let batch=Vec.new<str>()
             for k in offset..end {batch.push(route_move(b.before[k],if remove {b.old} else {id},remove))}
             fault=rci_routes_batch(mut term,batch,c,controls)
+            // On an offline interface the kernel can reject removal even when
+            // the configuration changed. Never replay a batch. Verify both sets.
+            if remove && b.oldOffline && fault==.Rejected {
+                let check=SwapRead {old:b.old.clone(),fresh:id.clone()}
+                let read=swap_read(mut term,mut check,false,c,controls)
+                if read!=.None {return read}
+                let remaining=Vec.new<str>()
+                for k in end..b.before.len() {remaining.push(b.before[k].clone())}
+                if !swap_intact(b,check) || !check.oldUp || !check.newUp ||
+                    check.oldPriority!=b.oldPriority || check.newPriority!=p ||
+                    !swap_same(b.policies,check.policies) || check.migrated.len()!=0u64 ||
+                    !swap_same(remaining,check.before) || !swap_same(b.before,check.after) {return .Rejected}
+                fault=.None
+            }
             if fault!=.None {return fault}
             index+=end-offset
             offset=end
@@ -255,6 +274,12 @@ fn swap_forward(mut term:RciSession,mut trace:SwapTrace,b:SwapRead,base:Snapshot
     trace.stage="probe-final"
     fault=swap_probe(mut term,id,c,controls)
     if fault!=.None {return fault}
+    if c.saveReview is .Some(review) {
+        let saved=SwapRead {}
+        fault=swap_read(mut term,mut saved,true,c,controls)
+        if fault!=.None {return fault}
+        if !same_stamp(review,save_review(saved.stamp,b.stamp,c)) {return .Rejected}
+    }
     trace.stage="save"
     swap_report(c,.Saving,0u64,0u64,replies)
     swap_save(mut term,n,c,controls)
@@ -274,6 +299,10 @@ fn swap_stop(c:AuthControl,s:Snapshot,identity:Identity,note:str) -> AuthResult 
     result.note=note.clone()
     move result
 }
+// Approval applies only to this startup/running pair, file and tunnel.
+fn save_review(saved:[u8;32],live:[u8;32],c:AuthControl) -> [u8;32] {
+    mark_line(mark_line(mark_line(saved,live),c.digest),std.bytes.of_str("${c.id}/${c.target}").view_of())
+}
 fn execute_swap(mut term:RciSession,mut s:Snapshot,mut history:SwapHistory,c:AuthControl,identity:Identity,replies:std.sync.Channel<AuthResult>,controls:std.sync.Channel<AuthControl>,home:str) -> AuthResult needs {std.sys.Process,std.sys.Clock,std.sys.Fs} {
     if !c.accept || !c.apply || c.serial==0u64 || !wg_id(c.target) || identity==.Unverified {return swap_finish(c,.Stopped,s,identity)}
     let trace=SwapTrace {}
@@ -288,7 +317,12 @@ fn execute_swap(mut term:RciSession,mut s:Snapshot,mut history:SwapHistory,c:Aut
     err=swap_read(mut term,mut startup,true,c,controls)
     if err==.Rejected {return swap_finish(c,.Stopped,s,identity)}
     if err!=.None {return failed(c.id,err)}
-    if !same_stamp(startup.stamp,s.stamp) {return swap_finish(c,.Drift,s,identity)}
+    let unsaved= !same_stamp(startup.stamp,s.stamp)
+    if c.saveReview is .Some(review) {
+        if c.undo || !unsaved || !same_stamp(review,save_review(startup.stamp,s.stamp,c)) {
+            return swap_stop(c,s,identity,"Настройки изменились. Проверьте снова.")
+        }
+    } else if unsaved && c.undo {return swap_finish(c,.Drift,s,identity)}
     if c.undo {
         if !history.available || c.target!=history.prior.fresh || !same_stamp(s.stamp,history.installed) {return swap_finish(c,.Drift,s,identity)}
         history.available=false
@@ -315,11 +349,21 @@ fn execute_swap(mut term:RciSession,mut s:Snapshot,mut history:SwapHistory,c:Aut
     b.marker="Cascade-${std.sys.Clock.now()}"
     let check=check_tunnel(s,c.target,evidence)
     if !swap_layout_valid(b,s,check) {return swap_stop(c,s,identity,"У VPN есть неподдерживаемые привязки.")}
-    err=swap_policy(mut term,b,b.old,c,controls)
+    // Disconnected interfaces may have no effective routes. Only explicit
+    // offline evidence permits using the reviewed configuration as source.
+    for detail in s.inventory.details {
+        if detail.id==b.old && detail.offline && !detail.active {b.oldOffline=true}
+    }
+    if !b.oldOffline {err=swap_policy(mut term,b,b.old,c,controls)}
     if err==.Rejected {return swap_stop(c,s,identity,"Активные маршруты не совпали с политикой VPN.")}
-    if err==.None {err=swap_probe(mut term,b.old,c,controls)}
+    if !b.oldOffline && err==.None {err=swap_probe(mut term,b.old,c,controls)}
     if err==.Rejected {return swap_stop(c,s,identity,"Старый VPN не ответил. Замена отменена.")}
     if err!=.None {return failed(c.id,err)}
+    if unsaved && c.saveReview is .None {
+        let prompt=swap_stop(c,s,identity,"Заменим VPN и сохраним все настройки.")
+        prompt.saveReview=.Some(save_review(startup.stamp,s.stamp,c))
+        return move prompt
+    }
     let path=if c.backup {"$home/.cascade-profile-${std.os.current_pid()}-${std.sys.Clock.now()}.txt"} else {""}
     if c.backup && (home=="" || !swap_backup(path,b)) {return swap_finish(c,.BackupError,s,identity)}
     let gate=SwapRead {}
@@ -355,7 +399,7 @@ fn execute_swap(mut term:RciSession,mut s:Snapshot,mut history:SwapHistory,c:Aut
     swap_debug(home,trace,reason,if trace.unchanged {"unchanged"} else {"restored"})
     let result=swap_finish(c,if trace.unchanged {.Stopped} else {.Restored},s,identity)
     let detail=swap_why(trace)
-    result.note=if trace.unchanged {"$detail Без изменений."} else {"$detail Старый VPN восстановлен."}
+    result.note=if trace.unchanged {"$detail Без изменений."} else if b.oldOffline {"$detail Возвращены настройки."} else {"$detail Старый VPN восстановлен."}
     result.backupPath=path.clone();result.swapTarget=b.old.clone()
     move result
 }

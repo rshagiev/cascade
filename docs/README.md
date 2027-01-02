@@ -1,6 +1,6 @@
 # Как устроен Cascade
 
-[0.1.2 BETA · установка и результаты проверок](RELEASE-0.1.2.md)
+[0.1.3 BETA · установка и результаты проверок](RELEASE-0.1.3.md)
 
 [Философия продукта](PRODUCT-PHILOSOPHY.md) · [Карта экранов](SCREEN-GUIDE.md) · [Визуальный язык](DESIGN-LANGUAGE.md)
 
